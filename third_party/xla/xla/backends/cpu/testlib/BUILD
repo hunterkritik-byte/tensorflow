@@ -13,8 +13,8 @@
 # limitations under the License.
 # ==============================================================================
 
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
-load("//xla:pytype.bzl", "pytype_strict_library")
 load("//xla:xla.default.bzl", "xla_cc_test")
 load("//xla/tsl:tsl.default.bzl", "tsl_pybind_extension")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
@@ -47,6 +47,7 @@ cc_library(
         "//xla/backends/cpu/codegen:ir_compiler",
         "//xla/backends/cpu/codegen:jit_compiler",
         "//xla/backends/cpu/codegen:kernel_api_ir_builder",
+        "//xla/backends/cpu/codegen:target_machine_features",
         "//xla/backends/cpu/runtime:function_library",
         "//xla/backends/cpu/runtime:kernel",
         "//xla/backends/cpu/runtime:kernel_c_api",
@@ -79,13 +80,18 @@ xla_cc_test(
     deps = [
         ":kernel_runner",
         ":llvm_ir_kernel_emitter",
+        ":mlir_kernel_emitter",
         "//xla:literal",
         "//xla:literal_util",
         "//xla:shape_util",
+        "//xla:types",
         "//xla:xla_data_proto_cc",
         "//xla/backends/cpu/codegen:jit_compiler",
+        "//xla/backends/cpu/codegen:target_machine_features",
+        "//xla/codegen:device_spec",
         "//xla/codegen:kernel_definition",
         "//xla/codegen:llvm_kernel_source",
+        "//xla/codegen:mlir_kernel_source",
         "//xla/codegen/testlib:kernel_runner",
         "//xla/hlo/testlib:test",
         "//xla/runtime:buffer_use",
@@ -163,20 +169,19 @@ tsl_pybind_extension(
         ":mlir_kernel_emitter",
         # placeholder for index annotation deps  # buildcleaner: keep
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@llvm-project//mlir:IR",
         "@nanobind",
         "@rules_python//python/cc:current_py_cc_headers",  # buildcleaner: keep
-        "//xla/backends/cpu/codegen:computation_kernel_emitter",
         "//xla/backends/cpu/codegen:fusion_compiler",
         "//xla/backends/cpu/codegen:fusion_emitter",
         "//xla/backends/cpu/codegen:jit_compiler",
         "//xla/backends/cpu/codegen:target_machine_features",
-        "//xla/backends/cpu/codegen/dot:dot_kernel_emitter",
-        "//xla/backends/cpu/codegen/elemental:concatenate_kernel_emitter",
-        "//xla/backends/cpu/codegen/elemental:elemental_kernel_emitter",
         "//xla/backends/cpu/codegen/emitters:cpu_fusion_emitters",
+        "//xla/backends/cpu/transforms:fusion_wrapper",
+        "//xla/codegen:device_spec",
         "//xla/codegen:kernel_definition",
         "//xla/codegen:kernel_emitter",
         "//xla/codegen:llvm_kernel_source",
@@ -187,17 +192,17 @@ tsl_pybind_extension(
         "//xla/service:buffer_assignment",
         "//xla/service:hlo_module_config",
         "//xla/service/cpu:cpu_compiler_pure",
-        "//xla/service/cpu:fusion_wrapper",
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "testlib",
     testonly = 1,
     srcs = [
         "__init__.py",
         "utilities.py",
     ],
+    type_checking = True,
     deps = [
         ":_extension",
         "//xla/codegen/testlib",  # buildcleaner: keep
@@ -219,7 +224,7 @@ xla_cc_test(
         "//xla/tsl/platform:test_main",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest",
-        "@llvm-project//llvm:JITLink",
+        "@llvm-project//llvm:OrcJIT",
         "@llvm-project//llvm:ir_headers",
     ],
 )
@@ -237,23 +242,5 @@ py_test(
         "//third_party/py/numpy",
         "//xla/codegen/testlib",
         "@absl_py//absl/testing:absltest",
-    ],
-)
-
-py_test(
-    name = "elemental_kernel_emitter_test",
-    srcs = ["elemental_kernel_emitter_test.py"],
-    main = "elemental_kernel_emitter_test.py",
-    strict_deps = True,
-    tags = [
-        "no_oss",
-    ],
-    deps = [
-        ":testlib",
-        "//third_party/py/numpy",
-        "//xla/codegen/testlib",
-        "//xla/python:xla_extension",
-        "@absl_py//absl/testing:absltest",
-        "@absl_py//absl/testing:parameterized",
     ],
 )

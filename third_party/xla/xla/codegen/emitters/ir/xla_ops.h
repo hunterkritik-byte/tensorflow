@@ -18,18 +18,24 @@ limitations under the License.
 #include <optional>
 #include <utility>
 
+#include "absl/strings/string_view.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"  // IWYU pragma: keep
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // IWYU pragma: keep
 #include "mlir/IR/Attributes.h"  // IWYU pragma: keep
+#include "mlir/IR/Builders.h"  // IWYU pragma: keep
 #include "mlir/IR/BuiltinTypes.h"  // IWYU pragma: keep
 #include "mlir/IR/Dialect.h"  // IWYU pragma: keep
 #include "mlir/IR/MLIRContext.h"  // IWYU pragma: keep
 #include "mlir/IR/OpDefinition.h"  // IWYU pragma: keep
 #include "mlir/IR/OpImplementation.h"  // IWYU pragma: keep
+#include "mlir/IR/PatternMatch.h"  // IWYU pragma: keep
+#include "mlir/IR/ValueRange.h"  // IWYU pragma: keep
 #include "mlir/Interfaces/CallInterfaces.h"  // IWYU pragma: keep
+#include "mlir/Interfaces/DestinationStyleOpInterface.h"  // IWYU pragma: keep
 #include "mlir/Interfaces/InferTypeOpInterface.h"  // IWYU pragma: keep
+#include "mlir/Interfaces/LoopLikeInterface.h"  // IWYU pragma: keep
 #include "mlir/Interfaces/SideEffectInterfaces.h"  // IWYU pragma: keep
 #include "xla/codegen/emitters/ir/xla_dialect.h"  // IWYU pragma: keep
 #include "xla/hlo/analysis/indexing_map.h"  // IWYU pragma: keep
@@ -77,6 +83,39 @@ std::optional<Interval> GetIVRange(mlir::Value iv);
 std::optional<xla::BackendKind> GetBackendKind(mlir::func::FuncOp fn);
 void SetBackendKind(mlir::MLIRContext* context, mlir::func::FuncOp fn,
                     xla::BackendKind backend_kind);
+
+// Replaces `indexing_op` with a new `ApplyIndexingOp` with the given operands
+// and indexing map, preserving the `xla.range` attribute if present.
+void ReplaceApplyIndexingOp(mlir::PatternRewriter& rewriter,
+                            ApplyIndexingOp indexing_op,
+                            mlir::ValueRange operands,
+                            const IndexingMap& indexing_map);
+
+namespace emitters {
+inline constexpr absl::string_view kXlaInvariantAttr = "xla.invariant";
+inline constexpr absl::string_view kXlaAliasedAttr = "xla.aliased";
+
+// Facts for the ROCm non-temporal hints, set by the GPU emitter on the entry
+// function and its arguments. LowerGpuTensors uses and removes them.
+
+// Read exactly once per output element, with no reuse.
+inline constexpr absl::string_view kXlaStreamedOnceAttr = "xla.streamed_once";
+
+// No map reads an element of the operand more than once.
+inline constexpr absl::string_view kXlaNotBroadcastAttr = "xla.not_broadcast";
+
+// Another instruction, or another operand of the fusion, reads the buffer too;
+// its loads stay temporal below 64x L2.
+inline constexpr absl::string_view kXlaReadElsewhereAttr = "xla.read_elsewhere";
+
+// A wavefront load reads part of a 128-byte line; other loads read the rest.
+inline constexpr absl::string_view kXlaPiecewiseReadsAttr =
+    "xla.piecewise_reads";
+
+// Each output element is written once, as loop and concatenate emitters do.
+inline constexpr absl::string_view kXlaContiguousOutputAttr =
+    "xla.contiguous_output";
+}  // namespace emitters
 
 }  // namespace xla
 

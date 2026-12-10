@@ -18,6 +18,7 @@ limitations under the License.
 #include <utility>
 
 #include <gtest/gtest.h>
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -37,7 +38,6 @@ class BaseClass : public tsl::ReferenceCounted<BaseClass> {
   bool operator==(const BaseClass& other) const {
     return name() == other.name();
   }
-  bool operator!=(const BaseClass& other) const { return !(*this == other); }
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const BaseClass& obj) {
@@ -199,6 +199,13 @@ TEST(RCReferenceWrapperTest, Swap) {
   ref1.swap(ref2);
   EXPECT_EQ(ref1->name(), "test2");
   EXPECT_EQ(ref2->name(), "test1");
+}
+
+TEST(RCReferenceWrapperTest, NullabilityAnnotations) {
+  absl_nonnull DerivedClassRef nonnull_ref(tsl::MakeRef<DerivedClass>("test"));
+  absl_nullable DerivedClassRef nullable_ref;
+  EXPECT_EQ(nonnull_ref->name(), "test");
+  EXPECT_EQ(nullable_ref, nullptr);
 }
 
 }  // namespace

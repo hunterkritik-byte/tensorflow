@@ -24,6 +24,9 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/casts.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -34,19 +37,23 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ExecutionEngine/Orc/ThreadSafeModule.h"
 #include "llvm/IR/Module.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "xla/backends/cpu/alignment.h"
-#include "xla/backends/cpu/codegen/computation_kernel_emitter.h"
-#include "xla/backends/cpu/codegen/dot/dot_kernel_emitter.h"
-#include "xla/backends/cpu/codegen/elemental/concatenate_kernel_emitter.h"
-#include "xla/backends/cpu/codegen/elemental/elemental_kernel_emitter.h"
+#include "xla/backends/cpu/codegen/computation_kernel_arguments.h"
+#include "xla/backends/cpu/codegen/emitters/pad_to_static_kernel_emitter.h"
+#include "xla/backends/cpu/codegen/emitters/slice_to_dynamic_kernel_emitter.h"
 #include "xla/backends/cpu/codegen/fusion_compiler.h"
 #include "xla/backends/cpu/codegen/fusion_emitter.h"
 #include "xla/backends/cpu/codegen/ir_compiler.h"
+#include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
+#include "xla/backends/cpu/codegen/symbol_name_util.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
+#include "xla/backends/cpu/codegen/thunk_sequence_kernel_emitter.h"
+#include "xla/backends/cpu/custom_fusion_configs.h"
 #include "xla/backends/cpu/runtime/all_gather_thunk.h"
 #include "xla/backends/cpu/runtime/all_reduce_thunk.h"
 #include "xla/backends/cpu/runtime/all_to_all_thunk.h"
@@ -65,14 +72,15 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/outfeed_thunk.h"
 #include "xla/backends/cpu/runtime/reduce_scatter_thunk.h"
 #include "xla/backends/cpu/runtime/rng_seed_thunk.h"
+#include "xla/backends/cpu/runtime/rng_state_resource.h"
 #include "xla/backends/cpu/runtime/rng_state_thunk.h"
 #include "xla/backends/cpu/runtime/sort_thunk.h"
 #include "xla/backends/cpu/runtime/thunk.h"
+#include "xla/backends/cpu/runtime/thunk_executor.h"
 #include "xla/backends/cpu/runtime/topk_thunk.h"
 #include "xla/backends/cpu/runtime/while_thunk.h"
 #include "xla/backends/cpu/runtime/ynnpack/ynn_fusion_thunk.h"
 #include "xla/backends/cpu/runtime/ynnpack/ynn_interop.h"
-#include "xla/backends/cpu/transforms/library_fusion_kinds.h"
 #include "xla/backends/cpu/ynn_emitter.h"
 #include "xla/backends/cpu/ynn_support.h"
 #include "xla/codegen/emitters/computation_fingerprint.h"
@@ -90,7 +98,10 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
+#include "xla/hlo/utils/sort_utils.h"
 #include "xla/layout_util.h"
+#include "xla/primitive_util.h"
+#include "xla/runtime/execution_graph.h"
 #include "xla/runtime/resource_use.h"
 #include "xla/runtime/work_group.h"
 #include "xla/service/buffer_assignment.h"
@@ -99,7 +110,7 @@ limitations under the License.
 #include "xla/service/cpu/cpu_options.h"
 #include "xla/service/cpu/dot_op_emitter.h"
 #include "xla/service/cpu/ir_emission_utils.h"
-#include "xla/service/cpu/ir_emitter2.h"
+#include "xla/service/decision.h"
 #include "xla/service/dump.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
@@ -116,6 +127,7 @@ limitations under the License.
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/cpu_info.h"
 #include "tsl/profiler/lib/traceme.h"
 
 #ifdef XLA_ONEDNN
@@ -141,46 +153,219 @@ absl::StatusOr<std::string> GetFusionFingerprint(
                                                    buffer_alignment, &fusion));
 
   return emitters::GetComputationFingerprint(
-      fusion.fused_instructions_computation(), args.args());
+      fusion.fused_instructions_computation(), args.args(),
+      fusion.raw_backend_config_string());
+}
+
+// Minimum buffer bytes touched by each of two independent kernels in a
+// concurrent ThunkExecutor before falling back from single kernel lowering to
+// preserve inter op concurrency.
+constexpr int64_t kConcurrentKernelMinBytes = 256 * 1024;
+
+bool HasMultipleWorkGroups(const NumWorkGroups& num_workgroups) {
+  return num_workgroups.x > 0 && num_workgroups.y > 0 && num_workgroups.z > 0 &&
+         (num_workgroups.x > 1 || num_workgroups.y > 1 || num_workgroups.z > 1);
+}
+
+int64_t KernelTouchedBytes(const KernelThunkBase& kernel) {
+  int64_t bytes = 0;
+  for (const ShapedSlice& buffer : kernel.arguments_buffers()) {
+    bytes += buffer.slice.size();
+  }
+  for (const ShapedSlice& buffer : kernel.results_buffers()) {
+    bytes += buffer.slice.size();
+  }
+  return bytes;
+}
+
+// Returns true if `graph` has a directed path from `src` to `dst`.
+// ExecutionGraph nodes are topologically ordered (`u < v` for every edge), so
+// any path from `src` to `dst` stays inside `[src, dst]`.
+bool IsReachable(const ExecutionGraph& graph, ExecutionGraph::NodeId src,
+                 ExecutionGraph::NodeId dst) {
+  if (src == dst) {
+    return true;
+  }
+  if (src > dst) {
+    return false;
+  }
+  std::vector<bool> visited(dst - src + 1, false);
+  std::vector<ExecutionGraph::NodeId> stack = {src};
+  visited[0] = true;
+  while (!stack.empty()) {
+    const ExecutionGraph::NodeId node = stack.back();
+    stack.pop_back();
+    for (const ExecutionGraph::NodeEdge& edge : graph.out_edges(node)) {
+      if (edge.id == dst) {
+        return true;
+      }
+      if (edge.id > dst) {
+        break;
+      }
+      if (!visited[edge.id - src]) {
+        visited[edge.id - src] = true;
+        stack.push_back(edge.id);
+      }
+    }
+  }
+  return false;
+}
+
+// Returns true if `executor` runs concurrently and has at least two independent
+// kernels that each touch at least `kConcurrentKernelMinBytes`.
+bool HasConcurrentHeavyKernels(const ThunkExecutor& executor) {
+  if (executor.is_sequential()) {
+    return false;
+  }
+  const ThunkSequence& thunks = executor.thunk_sequence();
+  std::vector<ExecutionGraph::NodeId> heavy_kernels;
+  for (ExecutionGraph::NodeId i = 0;
+       i < static_cast<ExecutionGraph::NodeId>(thunks.size()); ++i) {
+    if (thunks[i]->kind() != Thunk::Kind::kKernel) {
+      continue;
+    }
+    const auto& kernel = absl::down_cast<const KernelThunkBase&>(*thunks[i]);
+    if (KernelTouchedBytes(kernel) >= kConcurrentKernelMinBytes) {
+      heavy_kernels.push_back(i);
+    }
+  }
+  if (heavy_kernels.size() < 2) {
+    return false;
+  }
+  const ExecutionGraph& graph = executor.execution_graph();
+  // In a topologically ordered DAG, a subset of nodes has an independent pair
+  // if and only if consecutive sorted nodes do not form a chain.
+  for (size_t i = 0; i + 1 < heavy_kernels.size(); ++i) {
+    if (!IsReachable(graph, heavy_kernels[i], heavy_kernels[i + 1])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Checks whether lowering `thunks` into a single workgroup kernel would
+// serialize multi workgroup kernels, parallel copies, or concurrent heavy
+// kernels in nested ThunkExecutors.
+Decision CheckSmallCallParallelism(const ThunkSequence& thunks) {
+  auto check_executor = [](const ThunkExecutor& executor,
+                           absl::string_view label,
+                           absl::string_view op_name) -> Decision {
+    if (HasConcurrentHeavyKernels(executor)) {
+      return Decision::Forbid(absl::StrCat(
+          label, " ", op_name, " executes independent kernels concurrently"));
+    }
+    return CheckSmallCallParallelism(executor.thunk_sequence());
+  };
+
+  for (const std::unique_ptr<Thunk>& thunk : thunks) {
+    switch (thunk->kind()) {
+      case Thunk::Kind::kKernel: {
+        const auto& kernel = absl::down_cast<const KernelThunkBase&>(*thunk);
+        const NumWorkGroups& wg = kernel.num_workgroups();
+        if (HasMultipleWorkGroups(wg)) {
+          return Decision::Forbid(absl::StrCat(
+              "Nested kernel ", kernel.kernel_name(),
+              " uses multiple workgroups (", wg.x, "x", wg.y, "x", wg.z, ")"));
+        }
+        break;
+      }
+      case Thunk::Kind::kCopy: {
+        const auto& copy = absl::down_cast<const CopyThunk&>(*thunk);
+        if (copy.src_buffer() != copy.dst_buffer() && copy.is_parallel()) {
+          return Decision::Forbid(absl::StrCat(
+              "Nested copy ", copy.info().op_name, " runs in parallel"));
+        }
+        break;
+      }
+      case Thunk::Kind::kWhile: {
+        const auto& while_thunk = absl::down_cast<const WhileThunk&>(*thunk);
+        if (!while_thunk.trip_count().has_value()) {
+          if (Decision d =
+                  check_executor(while_thunk.cond_executor(), "While condition",
+                                 while_thunk.info().op_name);
+              d.IsForbidden()) {
+            return d;
+          }
+        }
+        if (Decision d =
+                check_executor(while_thunk.body_executor(), "While body",
+                               while_thunk.info().op_name);
+            d.IsForbidden()) {
+          return d;
+        }
+        break;
+      }
+      case Thunk::Kind::kConditional: {
+        const auto& cond_thunk =
+            absl::down_cast<const ConditionalThunk&>(*thunk);
+        for (const ThunkExecutor& branch : cond_thunk.branch_executors()) {
+          if (Decision d = check_executor(branch, "Conditional branch",
+                                          cond_thunk.info().op_name);
+              d.IsForbidden()) {
+            return d;
+          }
+        }
+        break;
+      }
+      case Thunk::Kind::kCall: {
+        const auto& call_thunk = absl::down_cast<const CallThunk&>(*thunk);
+        if (Decision d =
+                check_executor(call_thunk.called_executor(), "Nested call",
+                               call_thunk.info().op_name);
+            d.IsForbidden()) {
+          return d;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return Decision::Allow();
 }
 
 }  // namespace
 
 static FusionCompiler::Options FusionCompilerOptions(
-    const HloModuleConfig& config) {
+    const HloModuleConfig& config,
+    const TargetMachineFeatures& target_machine_features) {
   const DebugOptions& debug_options = config.debug_options();
   return FusionCompiler::Options{
       debug_options.xla_cpu_prefer_vector_width(),
       debug_options.xla_cpu_emitter_verification_level(),
       debug_options.xla_cpu_enable_fast_min_max(),
       llvm_ir::GetCpuFastMathFlags(config),
-      debug_options.xla_cpu_use_new_xtile_lowering(),
+      target_machine_features.get_target_feature_string(),
+      target_machine_features.cpu_device_spec(),
       options::IsMsanEnabled(config)};
 }
 
-static FusionCompiler FusionCompilerFactory(mlir::MLIRContext* context,
-                                            const HloModule& hlo_module) {
-  FusionCompiler::Options options = FusionCompilerOptions(hlo_module.config());
+static FusionCompiler FusionCompilerFactory(
+    mlir::MLIRContext* context, const HloModule& hlo_module,
+    const TargetMachineFeatures& target_machine_features) {
+  FusionCompiler::Options options =
+      FusionCompilerOptions(hlo_module.config(), target_machine_features);
   return FusionCompiler(context, std::move(options), &hlo_module);
 }
 
-ThunkEmitter::ThunkEmitter(IrEmitter2& ir_emitter,
-                           tsl::thread::ThreadPool& thread_pool,
+ThunkEmitter::ThunkEmitter(tsl::thread::ThreadPool& thread_pool,
                            const BufferAssignment& buffer_assignment,
                            const TargetMachineFeatures& target_machine_features,
                            const HloModule& hlo_module, const Options& options)
-    : ir_emitter_(ir_emitter),
-      buffer_assignment_(buffer_assignment),
+    : buffer_assignment_(buffer_assignment),
       target_machine_features_(target_machine_features),
       hlo_module_config_(hlo_module.config()),
       options_(options),
       communicator_resource_(
           Resource::Create(Resource::kCollectiveCommunicator)),
+      rng_state_(std::make_shared<RngStateResource>()),
       mlir_context_(FusionCompiler::CreateContext()),
-      fusion_compiler_(FusionCompilerFactory(mlir_context_.get(), hlo_module)),
+      fusion_compiler_(FusionCompilerFactory(mlir_context_.get(), hlo_module,
+                                             target_machine_features)),
       parallel_fusion_emitter_(
-          thread_pool, FusionCompilerOptions(hlo_module_config_), &hlo_module,
-          &buffer_assignment,
+          thread_pool,
+          FusionCompilerOptions(hlo_module_config_, target_machine_features),
+          &hlo_module, &buffer_assignment,
           hlo_module_config_.debug_options()
               .xla_cpu_generate_unique_c_style_kernel_entry_points(),
           options::EnableTiledEmitter(hlo_module_config_)) {}
@@ -191,10 +376,10 @@ static Thunk::Info ThunkInfo(const HloInstruction* instruction) {
   std::string module_name(module->name());
 
   // Use the submodule name if available:
-  auto it = instruction->frontend_attributes().map().find("compilation_unit");
-  if (it != instruction->frontend_attributes().map().end()) {
-    module_name = it->second;
-    absl::StrAppend(&op_name, " (", it->second, ")");
+  if (std::optional<std::string> compilation_unit =
+          instruction->get_frontend_attribute("compilation_unit")) {
+    module_name = *compilation_unit;
+    absl::StrAppend(&op_name, " (", *compilation_unit, ")");
   }
 
   return Thunk::Info{std::move(op_name), std::move(module_name),
@@ -207,7 +392,49 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitEntryComputation(
     return absl::InternalError("HLO module must be scheduled to emit thunks");
   }
   tsl::profiler::TraceMe trace("ThunkEmitter::EmitEntryComputation");
-  return EmitHloComputation(module.entry_computation());
+  ABSL_ASSIGN_OR_RETURN(ThunkSequence thunks,
+                   EmitHloComputation(module.entry_computation()));
+  thunks.ForEach([&](const Thunk& thunk) {
+    if (thunk.kind() == Thunk::Kind::kKernel) {
+      entry_kernels_.insert(std::string(
+          absl::down_cast<const KernelThunkBase&>(thunk).kernel_name()));
+    }
+  });
+  return thunks;
+}
+
+void ThunkEmitter::AddKernel(absl::string_view name,
+                             llvm::orc::ThreadSafeModule module) {
+  linkable_kernels_.insert(std::string(name));
+  reserved_kernel_names_.insert(std::string(name));
+  kernels_.push_back({name, std::move(module)});
+}
+
+absl::Status ThunkEmitter::ReserveKernelNames(const HloModule& module) {
+  kernel_names_reserved_ = true;
+  KernelApiIrBuilder::Options options =
+      KernelApiIrBuilder::Options::FromHloModuleConfig(hlo_module_config_);
+  for (const HloComputation* computation : module.computations()) {
+    std::string comparator_name(computation->name());
+    if (options.generate_unique_c_style_kernel_entry_points) {
+      ABSL_ASSIGN_OR_RETURN(comparator_name,
+                       ConvertToCName(absl::StrCat(module.name(), "_",
+                                                   computation->name())));
+    }
+    reserved_kernel_names_.insert(std::move(comparator_name));
+    for (const HloInstruction* instr : computation->instructions()) {
+      ABSL_ASSIGN_OR_RETURN(std::string bare_name,
+                       KernelApiIrBuilder::GetKernelName(options, instr, ""));
+      reserved_kernel_names_.insert(std::move(bare_name));
+      if (instr->opcode() != HloOpcode::kCall) {
+        ABSL_ASSIGN_OR_RETURN(
+            std::string kernel_name,
+            KernelApiIrBuilder::GetKernelName(options, instr, "_kernel"));
+        reserved_kernel_names_.insert(std::move(kernel_name));
+      }
+    }
+  }
+  return absl::OkStatus();
 }
 
 absl::StatusOr<std::vector<ThunkEmitter::EmittedKernel>>
@@ -224,7 +451,47 @@ ThunkEmitter::ConsumeKernels() {
     kernels_.push_back({name, std::move(source).thread_safe_module()});
   }
 
-  return std::move(kernels_);
+  // Link nested kernels into small call kernels. A nested small call comes
+  // first, so it is complete when the enclosing call links it.
+  absl::flat_hash_map<std::string, const llvm::Module*> modules;
+  for (EmittedKernel& kernel : kernels_) {
+    TF_RET_CHECK(
+        modules.emplace(kernel.kernel_name, kernel.module.getModuleUnlocked())
+            .second)
+        << "Duplicate kernel " << kernel.kernel_name;
+  }
+  for (SmallCallKernel& small_call : small_call_kernels_) {
+    std::vector<ThunkSequenceKernelEmitter::KernelModule> nested;
+    for (const std::string& name : small_call.nested_kernels) {
+      auto it = modules.find(name);
+      TF_RET_CHECK(it != modules.end()) << "Missing kernel " << name;
+      nested.push_back({name, it->second});
+    }
+    ABSL_RETURN_IF_ERROR(ThunkSequenceKernelEmitter::LinkKernels(
+        *small_call.module.getModuleUnlocked(), nested));
+    TF_RET_CHECK(
+        modules.emplace(small_call.name, small_call.module.getModuleUnlocked())
+            .second)
+        << "Duplicate kernel " << small_call.name;
+  }
+
+  // Only kernels the entry computation launches are entry points. Those used
+  // only by small calls are linked into them, and those used by nothing (such
+  // as the condition of a loop with a known trip count) are dropped.
+  std::vector<EmittedKernel> kernels;
+  for (EmittedKernel& kernel : kernels_) {
+    if (entry_kernels_.contains(kernel.kernel_name)) {
+      kernels.push_back(std::move(kernel));
+    }
+  }
+  for (SmallCallKernel& small_call : small_call_kernels_) {
+    if (entry_kernels_.contains(small_call.name)) {
+      kernels.push_back({small_call.name, std::move(small_call.module)});
+    }
+  }
+  kernels_.clear();
+  small_call_kernels_.clear();
+  return kernels;
 }
 
 absl::StatusOr<BufferAllocation::Slice> ThunkEmitter::GetAllocationSlice(
@@ -265,29 +532,11 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHloComputation(
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHloInstruction(
     const HloInstruction* instruction) {
+  if (EmitsNoThunks(*instruction)) {
+    return ThunkSequence::Empty();
+  }
+
   switch (instruction->opcode()) {
-    // Instructions that do not have a thunk implementation and instead fully
-    // defined by the corresponding buffer assignment.
-    case HloOpcode::kBitcast:
-    case HloOpcode::kGetTupleElement:
-    case HloOpcode::kParameter:
-    case HloOpcode::kTuple:
-      return ThunkSequence::Empty();
-
-    // No-op operations that are used to provide more metadata about the HLO
-    // dataflow graph.
-    case HloOpcode::kAfterAll:             // Defines an execution order.
-    case HloOpcode::kAddDependency:        // Defines an execution order.
-    case HloOpcode::kDomain:               // Defines an HLO domain.
-    case HloOpcode::kOptimizationBarrier:  // Prevents moving ops past barrier.
-      return ThunkSequence::Empty();
-
-    // Allocations for constants owned by the executable, and resolved at run
-    // time according to the buffer assignment (using allocation index). We do
-    // not need to emit any thunks for constant instructions.
-    case HloOpcode::kConstant:
-      return ThunkSequence::Empty();
-
     // Call operations are simply converted to a ThunkSequence emitted from the
     // called computation and embedded into the "main" one.
     case HloOpcode::kCall:
@@ -311,73 +560,6 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHloInstruction(
     case HloOpcode::kBatchNormTraining:
       return EmitBatchNormTrainingThunk(instruction);
 
-    // Simple HLO instructions lowered to elemental host kernels (plain loops
-    // behind the HostKernel API).
-    case HloOpcode::kAbs:
-    case HloOpcode::kAcos:
-    case HloOpcode::kAcosh:
-    case HloOpcode::kAsin:
-    case HloOpcode::kAsinh:
-    case HloOpcode::kAdd:
-    case HloOpcode::kAnd:
-    case HloOpcode::kAtan2:
-    case HloOpcode::kAtanh:
-    case HloOpcode::kBroadcast:
-    case HloOpcode::kBitcastConvert:
-    case HloOpcode::kCbrt:
-    case HloOpcode::kCeil:
-    case HloOpcode::kClamp:
-    case HloOpcode::kClz:
-    case HloOpcode::kCompare:
-    case HloOpcode::kComplex:
-    case HloOpcode::kConvert:
-    case HloOpcode::kCos:
-    case HloOpcode::kCosh:
-    case HloOpcode::kDivide:
-    case HloOpcode::kDynamicUpdateSlice:
-    case HloOpcode::kErf:
-    case HloOpcode::kExp:
-    case HloOpcode::kExpm1:
-    case HloOpcode::kFloor:
-    case HloOpcode::kGather:
-    case HloOpcode::kImag:
-    case HloOpcode::kIota:
-    case HloOpcode::kIsFinite:
-    case HloOpcode::kLog1p:
-    case HloOpcode::kLog:
-    case HloOpcode::kMap:
-    case HloOpcode::kMaximum:
-    case HloOpcode::kMinimum:
-    case HloOpcode::kMultiply:
-    case HloOpcode::kMulhi:
-    case HloOpcode::kNegate:
-    case HloOpcode::kNot:
-    case HloOpcode::kOr:
-    case HloOpcode::kPopulationCount:
-    case HloOpcode::kPower:
-    case HloOpcode::kReal:
-    case HloOpcode::kReducePrecision:
-    case HloOpcode::kRemainder:
-    case HloOpcode::kReshape:
-    case HloOpcode::kReverse:
-    case HloOpcode::kRoundNearestAfz:
-    case HloOpcode::kRoundNearestEven:
-    case HloOpcode::kRsqrt:
-    case HloOpcode::kSelect:
-    case HloOpcode::kShiftLeft:
-    case HloOpcode::kShiftRightArithmetic:
-    case HloOpcode::kShiftRightLogical:
-    case HloOpcode::kSign:
-    case HloOpcode::kSin:
-    case HloOpcode::kSinh:
-    case HloOpcode::kSqrt:
-    case HloOpcode::kSubtract:
-    case HloOpcode::kTan:
-    case HloOpcode::kTanh:
-    case HloOpcode::kTranspose:
-    case HloOpcode::kXor:
-      return EmitElementalKernelThunk(instruction);
-
     // ReplicaId and PartitionId identify the location of the current device in
     // a logical grid of communicating devices.
     case HloOpcode::kReplicaId:
@@ -395,16 +577,6 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHloInstruction(
       return EmitAllToAllThunk(instruction);
     case HloOpcode::kCollectivePermute:
       return EmitCollectivePermuteThunk(instruction);
-
-    case HloOpcode::kPad:
-      return EmitPadKernelThunk(instruction);
-
-    case HloOpcode::kSlice:
-    case HloOpcode::kDynamicSlice:
-      return EmitSliceThunk(instruction);
-
-    case HloOpcode::kConcatenate:
-      return EmitConcatenateKernelThunk(instruction);
 
     case HloOpcode::kFusion:
       if (instruction->fusion_kind() == HloInstruction::FusionKind::kCustom) {
@@ -431,10 +603,6 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHloInstruction(
       }
       return EmitFusionKernelThunk(instruction);
 
-    case HloOpcode::kReduce:
-    case HloOpcode::kReduceWindow:
-      return EmitReductionKernelThunk(instruction);
-
     case HloOpcode::kRng:
       return EmitRngThunk(instruction);
 
@@ -456,15 +624,8 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHloInstruction(
     case HloOpcode::kConvolution:
       return EmitConvolutionThunk(instruction);
 
-    case HloOpcode::kCopy: {
-      // The copy thunk does not support sub-byte data types.
-      bool has_byte_strides =
-          ShapeUtil::ByteStrides(instruction->shape()).has_value();
-      if (!has_byte_strides || options_.compile_copy_as_llvm_kernel) {
-        return EmitElementalKernelThunk(instruction);
-      }
+    case HloOpcode::kCopy:
       return EmitCopyThunk(instruction);
-    }
 
     case HloOpcode::kDot:
       return EmitDotThunk(instruction);
@@ -482,9 +643,11 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitHloInstruction(
       return EmitSortThunk(instruction);
 
     default:
-      return absl::UnimplementedError(
-          absl::StrCat("HLO opcode `", HloOpcodeString(instruction->opcode()),
-                       "` is not supported by XLA:CPU ThunkEmitter"));
+      return absl::UnimplementedError(absl::StrCat(
+          "HLO opcode `", HloOpcodeString(instruction->opcode()),
+          "` is not supported by XLA:CPU ThunkEmitter. Standalone elemental "
+          "and reduction operations must be wrapped into fusions by "
+          "FusionWrapper."));
   }
 }
 
@@ -501,9 +664,7 @@ template <typename CollectiveInstruction>
 static absl::StatusOr<CollectiveThunk::OpParams> GetCollectiveOpParams(
     const CollectiveInstruction* instruction) {
   return CollectiveThunk::OpParams{
-      /*op_id=*/instruction->channel_id().has_value()
-          ? instruction->channel_id().value()
-          : instruction->GetModule()->unique_id(),
+      /*op_id=*/instruction->unique_id(),
       /*has_channel_id=*/instruction->channel_id().has_value(),
       /*use_global_device_ids=*/instruction->use_global_device_ids(),
       /*replica_groups=*/instruction->replica_groups(),
@@ -516,9 +677,7 @@ static absl::StatusOr<CollectiveThunk::OpParams> GetCollectiveOpParams(
 static absl::StatusOr<CollectiveThunk::OpParams> GetCollectiveOpParams(
     const HloAllToAllInstruction* instruction) {
   return CollectiveThunk::OpParams{
-      /*op_id=*/instruction->channel_id().has_value()
-          ? instruction->channel_id().value()
-          : instruction->GetModule()->unique_id(),
+      /*op_id=*/instruction->unique_id(),
       /*has_channel_id=*/instruction->channel_id().has_value(),
       /*use_global_device_ids=*/std::nullopt,
       /*replica_groups=*/instruction->replica_groups(),
@@ -531,9 +690,7 @@ static absl::StatusOr<CollectiveThunk::OpParams> GetCollectiveOpParams(
 static absl::StatusOr<CollectiveThunk::OpParams> GetCollectiveOpParams(
     const HloCollectivePermuteInstruction* instruction) {
   return CollectiveThunk::OpParams{
-      /*op_id=*/instruction->channel_id().has_value()
-          ? instruction->channel_id().value()
-          : instruction->GetModule()->unique_id(),
+      /*op_id=*/instruction->unique_id(),
       /*has_channel_id=*/instruction->channel_id().has_value(),
       /*use_global_device_ids=*/std::nullopt,
       /*replica_groups=*/{},  // CollectivePermute does not have replica groups
@@ -658,53 +815,105 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitReduceScatterThunk(
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCallThunk(
     const HloInstruction* instruction) {
-  if (std::optional<std::string> maybe_small_call =
-          instruction->get_frontend_attribute("xla_cpu_small_call");
-      maybe_small_call.has_value() && *maybe_small_call == "true") {
-    ComputationKernelEmitter emitter(instruction, &buffer_assignment_,
-                                     &target_machine_features_);
-    ABSL_ASSIGN_OR_RETURN(KernelDefinition kernel_definition,
-                     emitter.EmitKernelDefinition());
-
-    auto kernel_spec = kernel_definition.spec();
-    auto kernel_source = std::move(kernel_definition).TakeSource();
-
-    kernels_.push_back(
-        {kernel_spec.name(), std::move(kernel_source).thread_safe_module()});
-
-    return MakeKernelThunkSequence(instruction, std::move(kernel_spec),
-                                   /*min_alignment=*/MinAlign());
-  } else {
-    ABSL_ASSIGN_OR_RETURN(
-        ThunkSequence called_sequence,
-        EmitHloComputation(instruction->called_computations().front()));
-    return ThunkSequence::Of<CallThunk>(ThunkInfo(instruction),
-                                        std::move(called_sequence));
+  if (instruction->get_frontend_attribute("xla_cpu_small_call") == "true") {
+    return EmitSmallCallThunk(instruction);
   }
+  ABSL_ASSIGN_OR_RETURN(ThunkSequence called_sequence,
+                   EmitHloComputation(instruction->to_apply()));
+  return ThunkSequence::Of<CallThunk>(ThunkInfo(instruction),
+                                      std::move(called_sequence));
 }
 
-absl::StatusOr<ThunkSequence> ThunkEmitter::EmitConcatenateKernelThunk(
+absl::StatusOr<ThunkSequence> ThunkEmitter::EmitSmallCallThunk(
     const HloInstruction* instruction) {
-  ConcatenateKernelEmitter emitter(instruction, &buffer_assignment_,
-                                   &target_machine_features_);
+  ABSL_ASSIGN_OR_RETURN(ComputationKernelArguments arguments,
+                   ComputationKernelArguments::Create(*instruction->to_apply(),
+                                                      buffer_assignment_));
+
+  // Hoisted loops are often clones of each other, so compile each distinct
+  // kernel once. The prefix keeps keys apart from fusion fingerprints.
+  std::string cache_key = absl::StrCat("small_call:", arguments.fingerprint());
+  if (auto it = kernel_spec_cache_.find(cache_key);
+      it != kernel_spec_cache_.end()) {
+    const KernelSpec& cached_spec = it->second;
+    VLOG(1) << "Reusing kernel: " << cached_spec.name()
+            << " for call: " << instruction->name();
+    // Kernel parameters are positional, matching the order of `arguments`.
+    KernelSpec kernel_spec(cached_spec.name(), cached_spec.work_dimensions(),
+                           arguments.arguments(), arguments.results(),
+                           cached_spec.invariant_arguments());
+    return MakeKernelThunkSequence(instruction, kernel_spec,
+                                   /*min_alignment=*/MinAlign());
+  }
+
+  ABSL_ASSIGN_OR_RETURN(ThunkSequence thunks,
+                   EmitHloComputation(instruction->to_apply()));
+
+  if (Decision decision = ThunkSequenceKernelEmitter::CanEmit(
+          thunks, linkable_kernels_, arguments.arguments(),
+          arguments.results());
+      decision.IsForbidden()) {
+    VLOG(1) << "Emitting small call " << instruction->name()
+            << " as a call thunk: " << decision.Explain();
+    return ThunkSequence::Of<CallThunk>(ThunkInfo(instruction),
+                                        std::move(thunks));
+  }
+
+  const int64_t max_parallelism =
+      hlo_module_config_.intra_op_parallelism_threads() > 0
+          ? hlo_module_config_.intra_op_parallelism_threads()
+          : tsl::port::NumSchedulableCPUs();
+  if (!options_.is_aot_compilation && max_parallelism > 1) {
+    if (Decision decision = CheckSmallCallParallelism(thunks);
+        decision.IsForbidden()) {
+      VLOG(1) << "Emitting small call " << instruction->name()
+              << " as a call thunk: " << decision.Explain();
+      return ThunkSequence::Of<CallThunk>(ThunkInfo(instruction),
+                                          std::move(thunks));
+    }
+  }
+
+  std::vector<std::string> nested_kernels;
+  absl::flat_hash_set<std::string> seen;
+  thunks.ForEach([&](const Thunk& thunk) {
+    if (thunk.kind() == Thunk::Kind::kKernel) {
+      std::string name(
+          absl::down_cast<const KernelThunkBase&>(thunk).kernel_name());
+      if (seen.insert(name).second) {
+        nested_kernels.push_back(std::move(name));
+      }
+    }
+  });
+
+  if (!kernel_names_reserved_) {
+    ABSL_RETURN_IF_ERROR(ReserveKernelNames(*instruction->GetModule()));
+  }
+  KernelApiIrBuilder::Options options =
+      KernelApiIrBuilder::Options::FromHloModuleConfig(hlo_module_config_);
+  ABSL_ASSIGN_OR_RETURN(std::string base_name, KernelApiIrBuilder::GetKernelName(
+                                              options, instruction, "_kernel"));
+  std::string name = base_name;
+  for (int64_t suffix = 1; !reserved_kernel_names_.insert(name).second;
+       ++suffix) {
+    name = absl::StrCat(base_name, "_", suffix);
+  }
+  ThunkSequenceKernelEmitter emitter(
+      name,
+      BuildModuleMemoryRegionName("thunk_sequence_kernel_emitter", instruction),
+      arguments.arguments(), arguments.results(), &thunks,
+      &target_machine_features_, options);
   ABSL_ASSIGN_OR_RETURN(KernelDefinition kernel_definition,
                    emitter.EmitKernelDefinition());
 
-  auto kernel_spec = kernel_definition.spec();
-  auto kernel_source = std::move(kernel_definition).TakeSource();
+  KernelSpec kernel_spec = kernel_definition.spec();
+  small_call_kernels_.push_back(
+      {std::string(kernel_spec.name()),
+       std::move(kernel_definition).TakeSource().thread_safe_module(),
+       std::move(nested_kernels)});
+  linkable_kernels_.insert(std::string(kernel_spec.name()));
+  kernel_spec_cache_.insert({std::move(cache_key), kernel_spec});
 
-  ABSL_ASSIGN_OR_RETURN(auto backend_config,
-                   instruction->backend_config<BackendConfig>());
-
-  kernels_.push_back(
-      {kernel_spec.name(), std::move(kernel_source).thread_safe_module()});
-
-  if (backend_config.has_llvm_kernel_options()) {
-    SetXlaCpuBackendOptions(*kernels_.back().module.getModuleUnlocked(),
-                            backend_config.llvm_kernel_options());
-  }
-
-  return MakeKernelThunkSequence(instruction, std::move(kernel_spec),
+  return MakeKernelThunkSequence(instruction, kernel_spec,
                                  /*min_alignment=*/MinAlign());
 }
 
@@ -741,41 +950,26 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitConvolutionThunk(
       /*supported_types=*/
       {PRED, S8, U8, S16, U16, S32, U32, S64, U64, F16, F32, F64, C64, C128}));
 
-  // TODO(tonywy): Add PotentiallyImplementedAsMKLConvolution to support
-  // different data layouts.
-  if (PotentiallyImplementedAsEigenConvolution(*instruction,
-                                               target_machine_features_)) {
+  if (CanUseEigenConvolution(*instruction, target_machine_features_)) {
     const Shape& input_shape = input->shape();
     const Shape& kernel_shape = kernel->shape();
     const Shape& output_shape = instruction->shape();
 
-    // The input, kernel and output agree with respect to layout.
-    if (LayoutUtil::IsMonotonicWithDim0Major(input_shape.layout()) &&
-        LayoutUtil::IsMonotonicWithDim0Major(kernel_shape.layout()) &&
-        LayoutUtil::IsMonotonicWithDim0Major(output_shape.layout())) {
-      ABSL_ASSIGN_OR_RETURN(auto input_buffer, GetAllocationSlice(input));
+    ABSL_ASSIGN_OR_RETURN(auto input_buffer, GetAllocationSlice(input));
 
-      ABSL_ASSIGN_OR_RETURN(auto kernel_buffer, GetAllocationSlice(kernel));
+    ABSL_ASSIGN_OR_RETURN(auto kernel_buffer, GetAllocationSlice(kernel));
 
-      ABSL_ASSIGN_OR_RETURN(auto output_buffer, GetAllocationSlice(instruction));
+    ABSL_ASSIGN_OR_RETURN(auto output_buffer, GetAllocationSlice(instruction));
 
-      ConvolutionThunk::Options options;
-      return ThunkSequence::Of<ConvolutionThunk>(
-          ThunkInfo(instruction), options, input_buffer, input_shape,
-          kernel_buffer, kernel_shape, output_buffer, output_shape,
-          instruction->convolution_dimension_numbers(), instruction->window(),
-          instruction->feature_group_count());
-    }
+    ConvolutionThunk::Options options;
+    return ThunkSequence::Of<ConvolutionThunk>(
+        ThunkInfo(instruction), options, input_buffer, input_shape,
+        kernel_buffer, kernel_shape, output_buffer, output_shape,
+        instruction->convolution_dimension_numbers(), instruction->window(),
+        instruction->feature_group_count());
   }
 
-  // This is a completely un-optimized version of convolution just to
-  // have an early version that works. E.g. the input index and
-  // padding calculation is not hoisted out of the inner loop.
-  //
-  // See the description of convolution in the XLA documentation for the pseudo
-  // code for convolution.
-  VLOG(2) << "Falling back to unoptimized convolution: " << instruction->name();
-  return EmitElementalKernelThunk(instruction);
+  return Unimplemented("Unoptimized convolution is not supported");
 }
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCopyThunk(
@@ -788,38 +982,11 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCopyThunk(
                                       instruction->shape());
 }
 
-absl::StatusOr<ThunkSequence> ThunkEmitter::EmitElementalKernelThunk(
-    const HloInstruction* instruction) {
-  ElementalKernelEmitter emitter(instruction, &buffer_assignment_,
-                                 &target_machine_features_);
-  ABSL_ASSIGN_OR_RETURN(KernelDefinition kernel_definition,
-                   emitter.EmitKernelDefinition());
-
-  auto kernel_spec = kernel_definition.spec();
-  auto kernel_source = std::move(kernel_definition).TakeSource();
-
-  kernels_.push_back(
-      {kernel_spec.name(), std::move(kernel_source).thread_safe_module()});
-
-  return MakeKernelThunkSequence(instruction, std::move(kernel_spec),
-                                 /*min_alignment=*/MinAlign());
-}
-
-absl::StatusOr<ThunkSequence> ThunkEmitter::EmitPadKernelThunk(
-    const HloInstruction* instruction) {
-  const HloPadInstruction* padInstr = Cast<HloPadInstruction>(instruction);
-  ABSL_ASSIGN_OR_RETURN(auto kernel, ir_emitter_.EmitPadHostKernel(padInstr));
-  ABSL_ASSIGN_OR_RETURN(auto buffers, GetHostKernelAllocationSlices(padInstr));
-
-  return MakeKernelThunkSequence(padInstr, buffers, kernel,
-                                 /*min_alignment=*/MinAlign());
-}
-
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitFusionKernelThunk(
     const HloInstruction* instruction) {
   auto* fusion = Cast<HloFusionInstruction>(instruction);
 
-  if (FusionRoutesToMlirEmitter(hlo_module_config_, fusion)) {
+  if (FusionRoutesToMlirEmitter(fusion)) {
     ABSL_ASSIGN_OR_RETURN(std::string fingerprint,
                      GetFusionFingerprint(*fusion, buffer_assignment_,
                                           GetDefaultBufferAlignment()));
@@ -840,32 +1007,25 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitFusionKernelThunk(
     ABSL_ASSIGN_OR_RETURN(KernelSpec kernel_spec,
                      parallel_fusion_emitter_.AddFusion(fusion));
 
+    linkable_kernels_.insert(std::string(kernel_spec.name()));
     kernel_spec_cache_.insert({fingerprint, kernel_spec});
 
     return MakeKernelThunkSequence(instruction, std::move(kernel_spec),
                                    /*min_alignment=*/MinAlign());
   }
 
-  ABSL_ASSIGN_OR_RETURN(auto kernel, ir_emitter_.EmitFusionHostKernel(fusion));
-  ABSL_ASSIGN_OR_RETURN(auto buffers, GetHostKernelAllocationSlices(instruction));
-
-  return MakeKernelThunkSequence(instruction, buffers, kernel,
-                                 /*min_alignment=*/MinAlign());
+  return Unimplemented("Unsupported fusion instruction: %s",
+                       fusion->ToString());
 }
 
-bool FusionRoutesToMlirEmitter(const HloModuleConfig& config,
-                               const HloFusionInstruction* fusion) {
+bool FusionRoutesToMlirEmitter(const HloFusionInstruction* fusion) {
   if (fusion->fused_expression_root()->opcode() == HloOpcode::kScatter) {
     return true;
   }
-  return options::UseExperimentalLoopFusion(config) &&
-         fusion->fusion_kind() == HloFusionInstruction::FusionKind::kLoop;
-}
-
-absl::StatusOr<ThunkSequence> ThunkEmitter::EmitReductionKernelThunk(
-    const HloInstruction* instruction) {
-  // TODO(ezhulenev): Port vectorized reduction emitter from IrEmitter.
-  return EmitElementalKernelThunk(instruction);
+  // Output fusions are add(dot, addend) fusions created by
+  // CpuInstructionFusion. They are emitted like loop fusions.
+  return fusion->fusion_kind() == HloFusionInstruction::FusionKind::kLoop ||
+         fusion->fusion_kind() == HloFusionInstruction::FusionKind::kOutput;
 }
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitRngThunk(
@@ -883,7 +1043,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitRngGetAndUpdateStateThunk(
   ABSL_ASSIGN_OR_RETURN(auto state_buffer, GetAllocationSlice(instruction));
   auto* rng_state = Cast<HloRngGetAndUpdateStateInstruction>(instruction);
   return ThunkSequence::Of<RngGetAndUpdateStateThunk>(
-      ThunkInfo(instruction), state_buffer, rng_state->delta());
+      ThunkInfo(instruction), state_buffer, rng_state->delta(), rng_state_);
 }
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitRngSeedThunk(
@@ -1017,24 +1177,14 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitDotThunk(
       /*allow_runtime_calls=*/true);
 
   switch (strategy) {
-    // Emit host kernel implementing dot instruction.
+    // Code-generated dots must be wrapped into fusions by FusionWrapper.
     case DotImplementationStrategy::kNaiveLlvmIr:
     case DotImplementationStrategy::kTiledLlvmIrGemm:
-    case DotImplementationStrategy::kTiledLlvmIrGemv: {
-      DotKernelEmitter emitter(instruction, &buffer_assignment_,
-                               &target_machine_features_);
-      ABSL_ASSIGN_OR_RETURN(KernelDefinition kernel_definition,
-                       emitter.EmitKernelDefinition());
-
-      auto kernel_spec = kernel_definition.spec();
-      auto kernel_source = std::move(kernel_definition).TakeSource();
-
-      kernels_.push_back(
-          {kernel_spec.name(), std::move(kernel_source).thread_safe_module()});
-
-      return MakeKernelThunkSequence(instruction, std::move(kernel_spec),
-                                     /*min_alignment=*/MinAlign());
-    }
+    case DotImplementationStrategy::kTiledLlvmIrGemv:
+      return Internal(
+          "Dot %s must be wrapped into a fusion by FusionWrapper to be "
+          "emitted by the fusion emitter.",
+          instruction->name());
 
     // Emit DotThunk implementing dot instruction as a library call.
     case DotImplementationStrategy::kEigen: {
@@ -1203,11 +1353,9 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCustomCallThunk(
     const HloInstruction* instruction) {
   auto custom_call = Cast<HloCustomCallInstruction>(instruction);
 
-  // TODO(penporn): Support these existing targets.
   auto custom_call_target = custom_call->custom_call_target();
   if (custom_call_target == "PadToStatic") {
-    return Unimplemented("Custom call target %s is not implemented.",
-                         custom_call_target);
+    return EmitPadToStaticThunk(instruction);
   }
   if (custom_call_target == "TopK") {
     return EmitTopKThunk(custom_call);
@@ -1247,69 +1395,187 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCustomCallThunk(
   ABSL_ASSIGN_OR_RETURN(auto op_buffers, GetOpBuffers<CustomCallThunk::OpBuffers>(
                                         instruction, buffer_assignment_));
 
-  return ThunkSequence::Of<CustomCallThunk>(ThunkInfo(instruction),
-                                            custom_call_target, op_buffers,
-                                            backend_config_str, version);
+  absl::StatusOr<std::unique_ptr<CustomCallThunk>> custom_call_thunk =
+      CustomCallThunk::Create(ThunkInfo(instruction), custom_call_target,
+                              op_buffers, backend_config_str, version);
+
+  if (custom_call_thunk.ok()) {
+    ThunkSequence thunks;
+    thunks.push_back(std::move(*custom_call_thunk));
+    return thunks;
+  }
+  if (hlo_module_config_.debug_options().xla_cpu_mock_custom_calls()) {
+    // xla_cpu_mock_custom_calls=true means we won't emit thunks for custom
+    // call targets that couldn't be found.
+    return ThunkSequence::Empty();
+  }
+  return custom_call_thunk.status();
+}
+
+absl::StatusOr<ThunkSequence> ThunkEmitter::EmitPadToStaticThunk(
+    const HloInstruction* instruction) {
+  PadToStaticKernelEmitter emitter(
+      *mlir_context_, instruction, &buffer_assignment_,
+      hlo_module_config_.debug_options()
+          .xla_cpu_generate_unique_c_style_kernel_entry_points());
+  ABSL_ASSIGN_OR_RETURN(KernelDefinition<MlirKernelSource> mlir_kernel,
+                   emitter.EmitKernelDefinition());
+  KernelSpec kernel_spec = mlir_kernel.spec();
+  ABSL_ASSIGN_OR_RETURN(
+      LlvmKernelSource llvm_source,
+      fusion_compiler_.Compile(std::move(mlir_kernel).TakeSource()));
+  AddKernel(kernel_spec.name(), std::move(llvm_source).thread_safe_module());
+  return MakeKernelThunkSequence(instruction, std::move(kernel_spec),
+                                 /*min_alignment=*/MinAlign());
 }
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitSliceToDynamicThunk(
     const HloInstruction* instruction) {
-  ABSL_ASSIGN_OR_RETURN(auto kernel,
-                   ir_emitter_.EmitSliceToDynamicHostKernel(instruction));
-  ABSL_ASSIGN_OR_RETURN(auto buffers, GetHostKernelAllocationSlices(instruction));
-
-  return MakeKernelThunkSequence(instruction, buffers, kernel,
+  SliceToDynamicKernelEmitter emitter(
+      *mlir_context_, instruction, &buffer_assignment_,
+      hlo_module_config_.debug_options()
+          .xla_cpu_generate_unique_c_style_kernel_entry_points());
+  ABSL_ASSIGN_OR_RETURN(KernelDefinition<MlirKernelSource> mlir_kernel,
+                   emitter.EmitKernelDefinition());
+  KernelSpec kernel_spec = mlir_kernel.spec();
+  ABSL_ASSIGN_OR_RETURN(
+      LlvmKernelSource llvm_source,
+      fusion_compiler_.Compile(std::move(mlir_kernel).TakeSource()));
+  AddKernel(kernel_spec.name(), std::move(llvm_source).thread_safe_module());
+  return MakeKernelThunkSequence(instruction, std::move(kernel_spec),
                                  /*min_alignment=*/MinAlign());
 }
 
-absl::StatusOr<ThunkSequence> ThunkEmitter::EmitSliceThunk(
-    const HloInstruction* instruction) {
-  // TODO(ezhulenev): Consider implementing slice operations as separate
-  // Thunks because it might be easier to get peak performance from hand
-  // written code (Eigen slice expression for example).
-  return EmitElementalKernelThunk(instruction);
-}
-
-// Parse the sort comparator to determine the sort direction. Comparator is
-// expected to be an HloOpcode::kCompare with two parameters.
+// Parse the sort instruction and comparator to determine the sort direction if
+// it is supported by SortThunk's SortDirection fast path.
 std::optional<SortThunk::SortDirection> ThunkEmitter::MatchSortDirection(
-    const HloComputation* hlo_comparator) const {
-  namespace m = match;
-  std::optional<SortThunk::SortDirection> direction = std::nullopt;
+    const HloSortInstruction* sort) {
+  if (sort->operand_count() != 1 && sort->operand_count() != 2) {
+    return std::nullopt;
+  }
 
-  // TODO(tsilytskyi): Handle more than two input parameters.
-  if (hlo_comparator->root_instruction()->opcode() == HloOpcode::kCompare &&
-      hlo_comparator->root_instruction()->operand(0)->opcode() ==
-          HloOpcode::kParameter &&
-      hlo_comparator->root_instruction()->operand(1)->opcode() ==
-          HloOpcode::kParameter &&
-      hlo_comparator->num_parameters() == 2) {
-    auto* compare =
-        Cast<HloCompareInstruction>(hlo_comparator->root_instruction());
+  PrimitiveType key_type = sort->operand(0)->shape().element_type();
+  if (!SortThunk::IsSupportedKeyType(key_type)) {
+    return std::nullopt;
+  }
 
-    // Take into account the order of the parameters. If they are swapped,
-    // the sort direction will be reversed.
-    const bool expected_param_order =
-        (Match(compare, m::Op()
-                            .WithOperand(0, m::Parameter(0))
-                            .WithOperand(1, m::Parameter(1))));
-    switch (compare->comparison_direction()) {
-      case ComparisonDirection::kGe:
-        direction = (expected_param_order)
-                        ? SortThunk::SortDirection::kDescending
-                        : SortThunk::SortDirection::kAscending;
-        break;
-      case ComparisonDirection::kLt:
-        direction = (expected_param_order)
-                        ? SortThunk::SortDirection::kAscending
-                        : SortThunk::SortDirection::kDescending;
-        break;
-      default:
-        break;
+  if (sort->operand_count() == 2) {
+    PrimitiveType val_type = sort->operand(1)->shape().element_type();
+    if (!primitive_util::IsArrayType(val_type)) {
+      return std::nullopt;
+    }
+    int val_bit_width = primitive_util::BitWidth(val_type);
+    if (val_bit_width != 8 && val_bit_width != 16 && val_bit_width != 32 &&
+        val_bit_width != 64) {
+      return std::nullopt;
+    }
+
+    const Shape& shape = sort->operand(0)->shape();
+    int64_t rank = shape.dimensions().size();
+    int64_t sort_dimension = sort->sort_dimension() >= 0
+                                 ? sort->sort_dimension()
+                                 : rank + sort->sort_dimension();
+    if (sort_dimension < 0 || sort_dimension >= rank) {
+      return std::nullopt;
+    }
+    // CpuLayoutAssignment always assigns descending (row-major) layout to sort
+    // operands, so logical dimensions match physical dimensions.
+    absl::Span<const int64_t> dimensions = shape.dimensions();
+    int64_t sort_dim_size = dimensions[sort_dimension];
+    bool is_strided_sort =
+        absl::c_any_of(dimensions.subspan(sort_dimension + 1),
+                       [](int64_t dim) { return dim != 1; });
+    if (is_strided_sort && sort_dim_size > SortThunk::kMaxSortDimSize) {
+      return std::nullopt;
     }
   }
 
-  return direction;
+  const HloComputation* hlo_comparator = sort->to_apply();
+  if (hlo_comparator->num_parameters() != sort->operand_count() * 2) {
+    return std::nullopt;
+  }
+
+  const HloInstruction* root = hlo_comparator->root_instruction();
+  const auto* compare = DynCast<HloCompareInstruction>(root);
+  if (compare == nullptr ||
+      compare->comparison_direction() == ComparisonDirection::kEq ||
+      compare->comparison_direction() == ComparisonDirection::kNe) {
+    return std::nullopt;
+  }
+
+  int64_t index0 = -1;
+  int64_t index1 = -1;
+
+  auto [simple_idx0, simple_idx1] = MatchSimpleSortComparator(compare);
+  if (simple_idx0 != -1 && simple_idx1 != -1) {
+    // For simple parameter comparisons:
+    // If the comparison is explicitly TOTALORDER on floating point types, do
+    // not map to the inlined NumPy comparator because raw TotalOrder
+    // distinguishes -0.0 < +0.0 and sorts -NaN first.
+    // Standard float comparisons (kPartial order) are mapped to the NumPy
+    // comparator to guarantee strict weak ordering for NaNs.
+    if (compare->order() == ComparisonOrder::kTotal &&
+        primitive_util::IsFloatingPointType(
+            compare->operand(0)->shape().element_type())) {
+      return std::nullopt;
+    }
+    index0 = simple_idx0;
+    index1 = simple_idx1;
+  } else {
+    auto [numpy_idx0, numpy_idx1] = MatchNumpySortComparator(compare);
+    if (numpy_idx0 != -1 && numpy_idx1 != -1) {
+      index0 = numpy_idx0;
+      index1 = numpy_idx1;
+    } else {
+      return std::nullopt;
+    }
+  }
+
+  const bool expected_param_order = (index0 == 0 && index1 == 1);
+  const bool reverse_param_order = (index0 == 1 && index1 == 0);
+  if (!expected_param_order && !reverse_param_order) {
+    return std::nullopt;
+  }
+
+  switch (compare->comparison_direction()) {
+    case ComparisonDirection::kGt:
+    case ComparisonDirection::kGe:
+      return (expected_param_order) ? SortThunk::SortDirection::kDescending
+                                    : SortThunk::SortDirection::kAscending;
+    case ComparisonDirection::kLt:
+    case ComparisonDirection::kLe:
+      return (expected_param_order) ? SortThunk::SortDirection::kAscending
+                                    : SortThunk::SortDirection::kDescending;
+    default:
+      return std::nullopt;
+  }
+}
+
+absl::StatusOr<std::string> ThunkEmitter::EmitSortComparator(
+    const HloComputation* comparator) {
+  if (auto it = comparator_names_.find(comparator);
+      it != comparator_names_.end()) {
+    return it->second;
+  }
+
+  std::string comparator_name(comparator->name());
+  if (hlo_module_config_.debug_options()
+          .xla_cpu_generate_unique_c_style_kernel_entry_points()) {
+    ABSL_ASSIGN_OR_RETURN(comparator_name,
+                     ConvertToCName(absl::StrCat(comparator->parent()->name(),
+                                                 "_", comparator->name())));
+  }
+
+  ABSL_ASSIGN_OR_RETURN(
+      MlirKernelSource mlir_source,
+      cpu::EmitSortComparator(*mlir_context_, *comparator, comparator_name));
+  ABSL_ASSIGN_OR_RETURN(LlvmKernelSource llvm_source,
+                   fusion_compiler_.Compile(std::move(mlir_source)));
+
+  comparators_.emplace_back(comparator_name,
+                            std::move(llvm_source).thread_safe_module());
+  comparator_names_.emplace(comparator, comparator_name);
+  return comparator_name;
 }
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitSortThunk(
@@ -1319,13 +1585,27 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitSortThunk(
   HloComputation* hlocomparator = sort->to_apply();
 
   const std::optional<SortThunk::SortDirection> direction =
-      MatchSortDirection(hlocomparator);
+      MatchSortDirection(sort);
 
-  ABSL_ASSIGN_OR_RETURN(auto comparator,
-                   ir_emitter_.EmitSortComparator(hlocomparator));
-  ABSL_ASSIGN_OR_RETURN(auto buffers, GetHostKernelAllocationSlices(sort));
+  ABSL_ASSIGN_OR_RETURN(std::string comparator_name,
+                   EmitSortComparator(hlocomparator));
+  std::vector<ShapedSlice> arg_slices;
+  std::vector<ShapedSlice> result_slices;
+  auto add_buffers = [&](std::vector<ShapedSlice>& buffers,
+                         const HloInstruction* instr) -> absl::Status {
+    for (const auto& indexed : ShapeUtil::GetLeafShapes(instr->shape())) {
+      ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice slice,
+                       GetAllocationSlice(instr, indexed.index));
+      buffers.push_back({slice, indexed.shape});
+    }
+    return absl::OkStatus();
+  };
+  for (HloInstruction* operand : sort->operands()) {
+    ABSL_RETURN_IF_ERROR(add_buffers(arg_slices, operand));
+  }
+  ABSL_RETURN_IF_ERROR(add_buffers(result_slices, sort));
 
-  if (buffers.arguments.size() != buffers.results.size()) {
+  if (arg_slices.size() != result_slices.size()) {
     return Internal(
         "Sort operation expects the same number of operands and results");
   }
@@ -1338,8 +1618,8 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitSortThunk(
   for (size_t i = 0; i < sort->operand_count(); ++i) {
     const Shape& shape = sort->operand(i)->shape();
 
-    const ShapedSlice& arg = buffers.arguments[i];
-    const ShapedSlice& result = buffers.results[i];
+    const ShapedSlice& arg = arg_slices[i];
+    const ShapedSlice& result = result_slices[i];
 
     // Copy argument to result if they are not the same buffer.
     if (arg != result) {
@@ -1352,10 +1632,10 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitSortThunk(
     inputs.push_back(SortThunk::Input{result.slice, shape});
   }
 
-  ABSL_ASSIGN_OR_RETURN(
-      thunks.emplace_back(),
-      SortThunk::Create(ThunkInfo(instruction), inputs, sort->sort_dimension(),
-                        sort->is_stable(), comparator.name, direction));
+  ABSL_ASSIGN_OR_RETURN(thunks.emplace_back(),
+                   SortThunk::Create(ThunkInfo(instruction), inputs,
+                                     sort->sort_dimension(), sort->is_stable(),
+                                     std::move(comparator_name), direction));
 
   return thunks;
 }
@@ -1430,7 +1710,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitYnnFusionThunk(
   captured_arguments_ids.reserve(computation->num_parameters());
   for (const HloInstruction* param : computation->parameter_instructions()) {
     const HloInstruction* operand = fusion->operand(param->parameter_number());
-    if (IsConstant(operand)) {
+    if (IsConstant(operand) || IsConstant(param)) {
       captured_arguments_ids.push_back(param->parameter_number());
     }
   }
@@ -1446,29 +1726,6 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitYnnFusionThunk(
         return b(arg_buffers);
       },
       captured_arguments_ids);
-}
-
-absl::StatusOr<ThunkEmitter::HostKernelAllocationSlices>
-ThunkEmitter::GetHostKernelAllocationSlices(const HloInstruction* instruction) {
-  HostKernelAllocationSlices slices;
-
-  auto add_buffers = [&](std::vector<ShapedSlice>& buffers,
-                         const HloInstruction* instr) -> absl::Status {
-    for (const auto& indexed : ShapeUtil::GetLeafShapes(instr->shape())) {
-      ABSL_ASSIGN_OR_RETURN(auto slice, GetAllocationSlice(instr, indexed.index));
-
-      buffers.push_back({slice, indexed.shape});
-    }
-    return absl::OkStatus();
-  };
-
-  for (HloInstruction* operand : instruction->operands()) {
-    ABSL_RETURN_IF_ERROR(add_buffers(slices.arguments, operand));
-  }
-
-  ABSL_RETURN_IF_ERROR(add_buffers(slices.results, instruction));
-
-  return slices;
 }
 
 absl::Status ThunkEmitter::ElementTypesSameAndSupported(
@@ -1488,19 +1745,6 @@ absl::Status ThunkEmitter::ElementTypesSameAndSupported(
                          HloOpcodeString(instruction.opcode()));
   }
   return absl::OkStatus();
-}
-
-absl::StatusOr<ThunkSequence> ThunkEmitter::MakeKernelThunkSequence(
-    const HloInstruction* instruction,
-    const ThunkEmitter::HostKernelAllocationSlices& buffers,
-    const IrEmitter2::KernelInfo& kernel,
-    std::optional<uint64_t> min_alignment) {
-  // TODO(ezhulenev): Migrate KernelSpec to use NumWorkGroups.
-  NumWorkGroups num_workgroups{kernel.thread_dims.x, kernel.thread_dims.y,
-                               kernel.thread_dims.z};
-  return ThunkSequence::Of<KernelThunk>(
-      ThunkInfo(instruction), buffers.arguments, buffers.results, kernel.name,
-      num_workgroups, kernel.invariant_arguments, min_alignment);
 }
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::MakeKernelThunkSequence(

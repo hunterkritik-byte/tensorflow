@@ -73,7 +73,7 @@ limitations under the License.
 #ifdef _WIN32
 #include <io.h>  // for _mktemp
 #endif
-#include "xla/tsl/platform/status_macros.h"
+#include "absl/status/status_macros.h"
 #include "json/json.h"
 #include "xla/tsl/platform/cloud/curl_http_request.h"
 #include "xla/tsl/platform/cloud/file_block_cache.h"
@@ -1514,10 +1514,9 @@ absl::Status GcsFileSystem::FileExists(absl::string_view fname) {
     ABSL_RETURN_IF_ERROR(BucketExists(bucket, &result));
     if (result) {
       return absl::OkStatus();
-    } else {
+    }
       return absl::NotFoundError(
           absl::StrCat("The specified bucket ", fname, " was not found."));
-    }
   }
 
   // Check if the object exists.
@@ -1766,9 +1765,9 @@ absl::Status GcsFileSystem::FolderExists(absl::string_view dirname,
     if (!children.empty()) {
       stat->base = DIRECTORY_STAT;
       return absl::OkStatus();
-    } else {
-      return absl::InvalidArgumentError("Not a directory!");
     }
+    return absl::InvalidArgumentError("Not a directory!");
+    
   };
   GcsFileStat stat;
   absl::Status s = stat_cache_->LookupOrCompute(MaybeAppendSlash(dirname),
@@ -1855,23 +1854,22 @@ absl::Status GcsFileSystem::GetChildrenBounded(
     ABSL_RETURN_IF_ERROR(CreateHttpRequest(&request));
     auto uri = absl::StrCat(kGcsUriBase, "b/", bucket, "/o");
     if (recursive) {
-      uri = absl::StrCat(uri, "?fields=items%2Fname%2CnextPageToken");
+      absl::StrAppend(&uri, "?fields=items%2Fname%2CnextPageToken");
     } else {
       // Set "/" as a delimiter to ask GCS to treat subfolders as children
       // and return them in "prefixes".
-      uri =
-          absl::StrCat(uri, "?fields=items%2Fname%2Cprefixes%2CnextPageToken");
-      uri = absl::StrCat(uri, "&delimiter=%2F");
+      absl::StrAppend(&uri, "?fields=items%2Fname%2Cprefixes%2CnextPageToken");
+      absl::StrAppend(&uri, "&delimiter=%2F");
     }
     if (!object_prefix.empty()) {
-      uri = absl::StrCat(uri, "&prefix=", request->EscapeString(object_prefix));
+      absl::StrAppend(&uri, "&prefix=", request->EscapeString(object_prefix));
     }
     if (!nextPageToken.empty()) {
-      uri = absl::StrCat(uri,
-                         "&pageToken=", request->EscapeString(nextPageToken));
+      absl::StrAppend(&uri,
+                      "&pageToken=", request->EscapeString(nextPageToken));
     }
     if (max_results - retrieved_results < kGetChildrenDefaultPageSize) {
-      uri = absl::StrCat(uri, "&maxResults=", max_results - retrieved_results);
+      absl::StrAppend(&uri, "&maxResults=", max_results - retrieved_results);
     }
     request->SetUri(uri);
     request->SetResultBuffer(&output_buffer);

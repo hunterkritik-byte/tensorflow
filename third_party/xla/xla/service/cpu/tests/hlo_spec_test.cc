@@ -28,7 +28,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/tests/cpu_pjrt_codegen_test.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/test.h"
 
 namespace xla {
@@ -75,8 +74,8 @@ TEST_P(HloSpecTest, DoIt) {
   LLVMInitializeAArch64TargetInfo();
   LLVMInitializeAArch64TargetMC();
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
-                          ParseAndReturnVerifiedModule(spec.hlo_text));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(spec.hlo_text));
 
   std::string triple{spec.triple.data(), spec.triple.size()};
   std::string features{spec.features.data(), spec.features.size()};
@@ -123,8 +122,8 @@ ENTRY broadcast_subtract_exp {
 )";
 
 HloTestSpec HloTestCases[] = {
-    // TODO(b/495870398): The compiler should be generating <4 x float> (or <8 x
-    // float>) here instead of <1 x float>
+    // TODO(b/495870398): The loop should be vectorized here. Each element goes
+    // through the scalar exp kernel instead, in one lane of a <4 x float>.
     HloTestSpec{
         /*name=*/"BroadcastSubtractExp",
         /*hlo_text=*/kBroadcastSubtractExpHlo,
@@ -133,7 +132,8 @@ HloTestSpec HloTestCases[] = {
         /*features=*/"+neon,+sve2",
         // Check if it still vectorizes
         /*check_lines=*/R"(
-CHECK: fmul <1 x float>
+CHECK: insertelement <4 x float> <float poison, float 0.000000e+00, float 0.000000e+00, float 0.000000e+00>
+CHECK: fmul <4 x float> {{.*}}splat (float f0x3FB8AA3B)
 )",
     },
     HloTestSpec{
@@ -147,8 +147,8 @@ CHECK: fmul <1 x float>
 CHECK: fmul <8 x float>
 )",
     },
-    // TODO(b/495870398): The compiler should be generating <4 x float> (or <8 x
-    // float>) here instead of <1 x float>
+    // TODO(b/495870398): The loop should be vectorized here. Each element goes
+    // through the scalar exp kernel instead, in one lane of a <4 x float>.
     HloTestSpec{
         /*name=*/"SoftmaxFusion",
         /*hlo_text=*/kSoftmaxFusionHlo,
@@ -156,7 +156,8 @@ CHECK: fmul <8 x float>
         /*triple=*/"aarch64-unknown-linux-gnu",
         /*features=*/"+neon,+sve2",
         /*check_lines=*/R"(
-CHECK: fmul <1 x float>
+CHECK: insertelement <4 x float> <float poison, float 0.000000e+00, float 0.000000e+00, float 0.000000e+00>
+CHECK: fmul <4 x float> {{.*}}splat (float f0x3FB8AA3B)
 )",
     },
 };

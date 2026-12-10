@@ -17,13 +17,16 @@
 from tensorflow.python.eager import backprop
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
+from tensorflow.python.framework import ops
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import array_ops_stack
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import nn
 from tensorflow.python.ops import random_ops
+from tensorflow.python.ops import resource_variable_ops
 from tensorflow.python.ops import tensor_array_grad  # pylint: disable=unused-import
+from tensorflow.python.ops import variables
 from tensorflow.python.ops.parallel_for import control_flow_ops as pfor_control_flow_ops
 from tensorflow.python.ops.parallel_for.test_util import PForTestCase
 from tensorflow.python.platform import test
@@ -42,6 +45,9 @@ class ArrayTest(PForTestCase):
       x_i = array_ops.gather(x, i)
       for y in [x, x2, x_i]:
         for axis in [0, 2, -1]:
+          axis_t = array_ops.placeholder_with_default(
+              math_ops.cast(axis, dtypes.int32), shape=()
+          )
           outputs.append(array_ops.gather(y, 2, axis=axis))
           outputs.append(
               array_ops.gather(y, math_ops.cast(2, dtypes.int64), axis=axis))
@@ -49,14 +55,23 @@ class ArrayTest(PForTestCase):
               array_ops.gather(y, 2, axis=math_ops.cast(axis, dtypes.int64)))
           outputs.append(
               array_ops.gather(y, math_ops.cast(i, dtypes.int64), axis=axis))
+          outputs.append(array_ops.gather(y, i, axis=axis_t))
           outputs.append(array_ops.gather(y, [i], axis=axis))
           outputs.append(array_ops.gather(y, [i, 2], axis=axis))
+          outputs.append(array_ops.gather(y, [i, 2], axis=axis_t))
           outputs.append(array_ops.gather(y, [[2, i], [i, 1]], axis=axis))
+          outputs.append(array_ops.gather(y, [[2, i], [i, 1]], axis=axis_t))
 
         outputs.append(array_ops.gather(y, [0, 1, 2], axis=1, batch_dims=1))
         outputs.append(array_ops.gather(y, [i, 1, 2], axis=2, batch_dims=1))
+        outputs.append(array_ops.gather(y, [i, 1, 2], axis=2, batch_dims=-1))
         outputs.append(array_ops.gather(y, [[2, i], [i, 1], [2, 1]],
                                         axis=-1, batch_dims=1))
+        outputs.append(
+            array_ops.gather(
+                y, [[2, i], [i, 1], [2, 1]], axis=-1, batch_dims=-1
+            )
+        )
         outputs.append(
             array_ops.gather(y, [[0, 1, 2]] * 3, axis=2, batch_dims=2))
         outputs.append(array_ops.gather(y, [0, 1, 2], axis=1, batch_dims=-1))
@@ -67,6 +82,47 @@ class ArrayTest(PForTestCase):
 
     self._test_loop_fn(loop_fn, 3)
 
+  def test_gather_negative_batch_dims_stacked_indices(self):
+    params = random_ops.random_uniform([2, 5, 3])
+    indices = random_ops.random_uniform([4, 2, 1], maxval=3, dtype=dtypes.int32)
+
+    def loop_fn(i):
+      idx = array_ops.gather(indices, i)
+      return array_ops.gather(params, idx, axis=2, batch_dims=-1)
+
+    pfor_out = pfor_control_flow_ops.pfor(loop_fn, 4)
+    self.assertEqual(pfor_out.shape.as_list(), [4, 2, 5, 1])
+    self._test_loop_fn(loop_fn, 4)
+
+  def test_gather_negative_batch_dims_unknown_rank_raises(self):
+    with ops.Graph().as_default():
+      params = random_ops.random_uniform([2, 5, 3])
+      indices_ph = array_ops.placeholder(dtypes.int32, shape=None)
+
+      def loop_fn(i):
+        idx = array_ops.gather(indices_ph, i)
+        return array_ops.gather(params, idx, axis=2, batch_dims=-1)
+
+      with self.assertRaisesRegex(
+          ValueError, "Negative batch_dims is not supported"
+      ):
+        pfor_control_flow_ops.pfor(loop_fn, 4, fallback_to_while_loop=False)
+
+  def test_gather_symbolic_axis(self):
+    x = random_ops.random_uniform([3, 4, 5])
+    indices = random_ops.random_uniform([3, 2], maxval=3, dtype=dtypes.int32)
+
+    for axis_val in [0, 1, 2, -1, -2]:
+
+      def loop_fn(i, axis_val=axis_val):
+        axis_t = array_ops.placeholder_with_default(
+            math_ops.cast(axis_val, dtypes.int32), shape=()
+        )
+        idx = array_ops.gather(indices, i)
+        return array_ops.gather(x, idx, axis=axis_t)
+
+      self._test_loop_fn(loop_fn, 3)
+
   def test_gather_nd(self):
     x = random_ops.random_uniform([3, 3, 3])
 
@@ -76,6 +132,59 @@ class ArrayTest(PForTestCase):
       outputs.append(array_ops.gather_nd(x_i, [0], batch_dims=0))
       outputs.append(array_ops.gather_nd(x_i, [i], batch_dims=0))
       outputs.append(array_ops.gather_nd(x_i, [[i], [i], [i]], batch_dims=1))
+      return outputs
+
+    self._test_loop_fn(loop_fn, 3)
+
+  def test_resource_gather(self):
+    v = variables.Variable(random_ops.random_uniform([3, 4, 5]))
+
+    def loop_fn(i):
+      outputs = []
+      outputs.append(
+          resource_variable_ops.resource_gather(
+              v.handle, i, dtype=dtypes.float32
+          )
+      )
+      outputs.append(
+          resource_variable_ops.resource_gather(
+              v.handle, [i, 2], dtype=dtypes.float32
+          )
+      )
+      outputs.append(
+          resource_variable_ops.resource_gather(
+              v.handle, [[2, i], [i, 1]], dtype=dtypes.float32
+          )
+      )
+      outputs.append(
+          resource_variable_ops.resource_gather(
+              v.handle, 1, dtype=dtypes.float32
+          )
+      )
+      return outputs
+
+    self._test_loop_fn(loop_fn, 3)
+
+  def test_resource_gather_nd(self):
+    v = variables.Variable(random_ops.random_uniform([3, 4, 5]))
+
+    def loop_fn(i):
+      outputs = []
+      outputs.append(
+          resource_variable_ops.resource_gather_nd(
+              v.handle, [0, 1], dtype=dtypes.float32
+          )
+      )
+      outputs.append(
+          resource_variable_ops.resource_gather_nd(
+              v.handle, [i, 0], dtype=dtypes.float32
+          )
+      )
+      outputs.append(
+          resource_variable_ops.resource_gather_nd(
+              v.handle, [[i, 0], [0, i]], dtype=dtypes.float32
+          )
+      )
       return outputs
 
     self._test_loop_fn(loop_fn, 3)

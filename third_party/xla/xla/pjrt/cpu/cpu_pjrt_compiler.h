@@ -17,9 +17,12 @@ limitations under the License.
 #define XLA_PJRT_CPU_CPU_PJRT_COMPILER_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "absl/status/statusor.h"
+#include "riegeli/base/any.h"
+#include "riegeli/bytes/reader.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_compiler.h"
@@ -31,14 +34,21 @@ class CpuPjRtCompiler : public PjRtCompiler {
  public:
   // Compiles the 'computation' and returns a 'PjRtExecutable'. The returned
   // PjRtExecutable must be loaded by a compatible client before execution.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, const XlaComputation& computation,
       const PjRtTopologyDescription& topology, PjRtClient* client) override;
 
   // Variant of `Compile` that accepts an MLIR module.
-  absl::StatusOr<std::unique_ptr<PjRtExecutable>> Compile(
+  absl::StatusOr<PjRtExecutableRef> Compile(
       CompileOptions options, MaybeOwningMlirModule module,
       const PjRtTopologyDescription& topology, PjRtClient* client) override;
+
+  // Deserializes a serialized executable.
+  absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
+      const PjRtTopologyDescription& topology,
+      riegeli::Any<riegeli::Reader*> reader,
+      std::optional<CompileOptions>&& options,
+      const DeserializeExecutableOptions& deserialize_options) override;
 
   // Deserializes a PjRtTopologyDescription from a string.
   absl::StatusOr<std::unique_ptr<PjRtTopologyDescription>>

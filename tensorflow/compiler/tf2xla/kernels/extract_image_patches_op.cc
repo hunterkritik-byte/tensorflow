@@ -19,19 +19,23 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
-#include "tensorflow/compiler/tf2xla/kernels/conv_op_helpers.h"
 #include "tensorflow/compiler/tf2xla/type_util.h"
-#include "tensorflow/compiler/tf2xla/xla_helpers.h"
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
 #include "xla/hlo/builder/lib/constants.h"
-#include "xla/hlo/builder/lib/matrix.h"
+#include "xla/hlo/builder/lib/slicing.h"
 #include "xla/hlo/builder/xla_builder.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 #include "tensorflow/core/framework/kernel_shape_util.h"
+#include "tensorflow/core/framework/op_kernel.h"
+#include "tensorflow/core/framework/op_requires.h"
+#include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/framework/types.pb.h"
+#include "tensorflow/core/util/overflow.h"
+#include "tensorflow/core/util/padding.h"
 #include "tensorflow/core/util/tensor_format.h"
 
 namespace tensorflow {
@@ -114,74 +118,112 @@ class ExtractImagePatchesOp : public XlaOpKernel {
 
     xla::XlaBuilder* builder = ctx->builder();
 
-    // The following code is equivalent to:
-    // eye = np.eye(kH * kW * D).reshape([kH, kW, D, kH * kW * kD])
     int64_t kernel_size = 1;
-    std::vector<int64_t> kernel_shape(num_dims, 1);
     for (int i = 0; i < num_spatial_dims; ++i) {
       int input_dim = GetTensorSpatialDimIndex(num_dims, data_format, i);
-      kernel_shape[i] = ksizes_[input_dim];
-      kernel_size *= ksizes_[input_dim];
+      kernel_size = MultiplyWithoutOverflow(kernel_size, ksizes_[input_dim]);
     }
-    kernel_shape[num_spatial_dims] = 1;
-    kernel_shape[num_spatial_dims + 1] = kernel_size * depth;
-    xla::Shape iota_kernel_shape =
-        xla::ShapeUtil::MakeShape(xla::S32, {kernel_size, depth, kernel_size});
-    xla::XlaOp pred_intermediate = xla::Eq(xla::Iota(builder, iota_kernel_shape,
-                                                     /* iota_dimension= */ 0),
-                                           xla::Iota(builder, iota_kernel_shape,
-                                                     /* iota_dimension= */ 2));
-    // In some cases TPU implementations give different results than CPU and GPU
-    // when doing the conversion directly from pred to the final type. Add an
-    // extra conversion to S32 here solves this.
-    xla::XlaOp int_intermediate =
-        xla::ConvertElementType(pred_intermediate, xla::S32);
-    xla::XlaOp filter = xla::Reshape(
-        xla::ConvertElementType(int_intermediate, type), kernel_shape);
+    OP_REQUIRES(ctx, kernel_size >= 0,
+                absl::InvalidArgumentError("Kernel size is too large"));
 
-    xla::ConvolutionDimensionNumbers dims;
-    std::vector<int64_t> window_strides(num_spatial_dims);
-    std::vector<int64_t> lhs_dilation(num_spatial_dims, 1);
-    std::vector<int64_t> rhs_dilation(num_spatial_dims);
-    std::vector<std::pair<int64_t, int64_t>> padding(num_spatial_dims);
-
-    dims.set_input_batch_dimension(batch_dim);
-    dims.set_output_batch_dimension(batch_dim);
-    dims.set_input_feature_dimension(feature_dim);
-    dims.set_output_feature_dimension(feature_dim);
-    dims.set_kernel_input_feature_dimension(num_spatial_dims);
-    dims.set_kernel_output_feature_dimension(num_spatial_dims + 1);
+    std::vector<std::pair<int64_t, int64_t>> padding(num_dims, {0, 0});
+    bool has_padding = false;
+    std::vector<int64_t> output_sizes(num_spatial_dims);
 
     for (int i = 0; i < num_spatial_dims; ++i) {
       const int64_t dim = GetTensorSpatialDimIndex(num_dims, data_format, i);
-      dims.add_input_spatial_dimensions(dim);
-      dims.add_kernel_spatial_dimensions(i);
-      dims.add_output_spatial_dimensions(dim);
-      window_strides[i] = strides_.at(dim);
-      rhs_dilation[i] = dilations_.at(dim);
-
-      int64_t unused_output_size;
-      OP_REQUIRES_OK(
-          ctx, GetWindowedOutputSizeVerbose(
-                   input_shape.dim_size(dim), ksizes_[dim], rhs_dilation[i],
-                   window_strides[i], padding_, &unused_output_size,
-                   &padding[i].first, &padding[i].second));
+      int64_t pad_low = 0;
+      int64_t pad_high = 0;
+      OP_REQUIRES_OK(ctx, GetWindowedOutputSizeVerbose(
+                              input_shape.dim_size(dim), ksizes_[dim],
+                              dilations_[dim], strides_[dim], padding_,
+                              &output_sizes[i], &pad_low, &pad_high));
+      if (pad_low != 0 || pad_high != 0) {
+        has_padding = true;
+        padding[dim] = {pad_low, pad_high};
+      }
+    }
+    std::vector<int64_t> padded_dims;
+    padded_dims.reserve(num_dims);
+    for (int i = 0; i < num_dims; ++i) {
+      padded_dims.push_back(AddWithoutOverflow(
+          input_shape.dim_size(i),
+          AddWithoutOverflow(padding[i].first, padding[i].second)));
     }
 
-    xla::XlaOp conv =
-        xla::ConvGeneralDilated(ctx->Input(0), filter, window_strides, padding,
-                                lhs_dilation, rhs_dilation, dims, depth);
-    // Feature group convolution, will end up with the kernel_size change more
-    // rapidly than the depth. Reshape, transpose and reshape to reorder them.
-    std::vector<int64_t> conv_dims =
-        xla::SpanToVector(builder->GetShape(conv).value().dimensions());
-    conv_dims.back() = depth;
-    conv_dims.push_back(kernel_size);
-    conv = xla::TransposeInMinorDims(xla::Reshape(conv, conv_dims));
-    conv_dims.pop_back();
-    conv_dims.back() *= kernel_size;
-    conv = xla::Reshape(conv, conv_dims);
-    ctx->SetOutput(0, conv);
+    std::vector<int64_t> output_dims(num_dims);
+    output_dims[batch_dim] = input_shape.dim_size(batch_dim);
+    output_dims[feature_dim] = MultiplyWithoutOverflow(kernel_size, depth);
+    bool empty_output = output_dims[batch_dim] == 0 || depth == 0;
+    for (int i = 0; i < num_spatial_dims; ++i) {
+      output_dims[GetTensorSpatialDimIndex(num_dims, data_format, i)] =
+          output_sizes[i];
+      empty_output |= output_sizes[i] == 0;
+    }
+    TensorShape output_shape;
+    OP_REQUIRES_OK(ctx,
+                   TensorShape::BuildTensorShape(output_dims, &output_shape));
+    // XLA shape inference aborts on a shape whose byte size overflows, so
+    // validate each shape before the builder sees it.
+    OP_REQUIRES_OK(
+        ctx, xla::ShapeUtil::MakeValidatedShape(type, output_dims).status());
+    if (empty_output) {
+      ctx->SetOutput(0, xla::Broadcast(xla::Zero(builder, type), output_dims));
+      return;
+    }
+
+    xla::XlaOp patches = ctx->Input(0);
+    if (has_padding) {
+      OP_REQUIRES_OK(
+          ctx, xla::ShapeUtil::MakeValidatedShape(type, padded_dims).status());
+      patches = xla::Pad(patches, xla::Zero(builder, type),
+                         xla::MakeEdgePaddingConfig(padding));
+    }
+
+    // One slice per kernel position makes the graph grow with the kernel size:
+    // a 40x320 kernel compiles to 12800 slices and a concatenation. An identity
+    // convolution has a fixed size, but it spreads a NaN to other patch
+    // elements. A gather for each spatial dimension has neither problem.
+    //
+    // The loop goes from the last spatial dimension to the first. Each step
+    // splits one axis into an (output, kernel offset) pair, and the axes still
+    // to be gathered then keep their positions.
+    std::vector<int64_t> dims = padded_dims;
+    for (int i = num_spatial_dims - 1; i >= 0; --i) {
+      const int64_t dim = GetTensorSpatialDimIndex(num_dims, data_format, i);
+      const int64_t ksize = ksizes_[dim];
+      OP_REQUIRES_VALUE(const xla::Shape index_shape, ctx,
+                        xla::ShapeUtil::MakeValidatedShape(
+                            xla::S64, {output_sizes[i], ksize}));
+      const xla::XlaOp index = xla::Add(
+          xla::Mul(xla::Iota(builder, index_shape, /*iota_dimension=*/0),
+                   xla::ConstantR0<int64_t>(builder, strides_[dim])),
+          xla::Mul(xla::Iota(builder, index_shape, /*iota_dimension=*/1),
+                   xla::ConstantR0<int64_t>(builder, dilations_[dim])));
+      dims.erase(dims.begin() + dim);
+      dims.insert(dims.begin() + dim, {output_sizes[i], ksize});
+      OP_REQUIRES_OK(ctx,
+                     xla::ShapeUtil::MakeValidatedShape(type, dims).status());
+      patches = xla::TorchIndexSelect(
+          patches,
+          xla::Reshape(index, {xla::ShapeUtil::ElementsIn(index_shape)}), dim);
+      patches = xla::Reshape(patches, dims);
+    }
+
+    // The axes are now [batch, out_0, k_0, ..., out_n, k_n, depth]. Move the
+    // kernel axes next to depth to get the (k_0, ..., k_n, depth) patch order.
+    std::vector<int64_t> permutation;
+    permutation.reserve(2 + 2 * num_spatial_dims);
+    permutation.push_back(0);
+    for (int i = 0; i < num_spatial_dims; ++i) {
+      permutation.push_back(1 + 2 * i);
+    }
+    for (int i = 0; i < num_spatial_dims; ++i) {
+      permutation.push_back(2 + 2 * i);
+    }
+    permutation.push_back(1 + 2 * num_spatial_dims);
+    patches = xla::Transpose(patches, permutation);
+    ctx->SetOutput(0, xla::Reshape(patches, output_dims));
   }
 
  protected:
@@ -195,9 +237,7 @@ class ExtractImagePatchesOp : public XlaOpKernel {
   void operator=(const ExtractImagePatchesOp&) = delete;
 };
 
-// We don't support integers for the convolution for GPU used in the
-// implementation of this op, so we limit the supported types.
-REGISTER_XLA_CONV_OP(Name("ExtractImagePatches"), ExtractImagePatchesOp);
+REGISTER_XLA_OP(Name("ExtractImagePatches"), ExtractImagePatchesOp);
 
 }  // namespace
 }  // namespace tensorflow

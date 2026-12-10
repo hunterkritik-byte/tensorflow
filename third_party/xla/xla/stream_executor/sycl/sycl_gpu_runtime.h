@@ -26,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/attributes.h"
+#include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/strings/ascii.h"
 #include "xla/stream_executor/sycl/sycl_status.h"
@@ -53,7 +54,7 @@ class SyclDevicePool {
   // This function assumes that the device pool is not modified after
   // initialization. If this assumption is violated, the context may become
   // invalid.
-  static absl::StatusOr<::sycl::context> GetDeviceContext();
+  static absl::StatusOr<const ::sycl::context&> GetDeviceContext();
 
   // Returns the number of devices in the pool.
   static absl::StatusOr<int> GetDeviceCount();
@@ -65,8 +66,11 @@ class SyclDevicePool {
   static absl::StatusOr<::sycl::device> GetDevice(int device_ordinal);
 
  private:
-  // The underlying device pool.
-  static DevicePool device_pool_;
+  // Leaked: libsycl/Level Zero teardown order relative to this static is
+  // oneAPI-version-dependent (after it pre-2026.x, before it in 2026.x+),
+  // making its destructor unsafe to run, so cleanup is deferred to the OS
+  // instead. Acceptable since this is a one-time allocation per program run.
+  static absl::NoDestructor<DevicePool> device_pool_;
 
   // Thread-safe initialization of device_pool_ with all Level-Zero backend GPUs
   // using absl::call_once.
@@ -120,8 +124,10 @@ class SyclStreamPool {
   static absl::Mutex stream_pool_mu_;
 
   // The underlying stream pool for each device. The device ordinal
-  // is used as the key.
-  static StreamPoolMap stream_pool_map_ ABSL_GUARDED_BY(stream_pool_mu_);
+  // is used as the key. Leaked for the same reason as
+  // SyclDevicePool::device_pool_.
+  static absl::NoDestructor<StreamPoolMap> stream_pool_map_
+      ABSL_GUARDED_BY(stream_pool_mu_);
 
   // Initializes and returns a pointer to the stream pool for the given device
   // ordinal.
@@ -247,17 +253,23 @@ absl::Status SyclMemfillDeviceAsync(::sycl::queue* stream_handle,
                                     void* dst_device, uint32_t value,
                                     size_t count) ABSL_ATTRIBUTE_NONNULL(1);
 
+// Alignment of the memory returned by SyclMallocDevice, SyclMallocHost and
+// SyclMallocShared, whatever the requested size.
+inline constexpr size_t kUsmAlignBytes = 256;
+
 // Allocates a block of memory on the given device ordinal using the default
-// stream for that device. The memory is aligned to 64 bytes.
+// stream for that device. The memory is aligned to
+// kUsmAlignBytes.
 absl::StatusOr<void*> SyclMallocDevice(int device_ordinal, size_t byte_count);
 
 // Allocates a block of host-accessible memory on the given device ordinal
-// using the default stream for that device. The memory is aligned to 64 bytes.
+// using the default stream for that device. The memory is aligned to
+// kUsmAlignBytes.
 absl::StatusOr<void*> SyclMallocHost(int device_ordinal, size_t byte_count);
 
 // Allocates a block of shared memory that is accessible by both the host and
 // the specified device ordinal, using the default stream for that device. The
-// memory is aligned to 64 bytes.
+// memory is aligned to kUsmAlignBytes.
 absl::StatusOr<void*> SyclMallocShared(int device_ordinal, size_t byte_count);
 
 // Frees a previously allocated block of memory on the specified device ordinal

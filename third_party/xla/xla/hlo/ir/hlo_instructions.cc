@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/hlo/ir/hlo_instructions.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -30,6 +31,10 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
+#include "absl/hash/hash.h"
+#include "absl/log/check.h"
+#include "absl/log/die_if_null.h"
+#include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -42,14 +47,12 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_clone_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
-#include "xla/hlo/ir/hlo_domain_metadata.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_original_value.h"
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/ir/hlo_sharding.h"
-#include "xla/hlo/ir/hlo_sharding_metadata.h"
 #include "xla/hlo/ir/replica_group.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -62,10 +65,10 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/lib/gtl/iterator_range.h"
-#include "xla/tsl/platform/logging.h"  // IWYU pragma: keep
 #include "xla/util.h"
 #include "xla/window_util.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/protobuf.h"
 
 namespace xla {
 namespace {
@@ -75,10 +78,11 @@ using absl::StrCat;
 
 bool IsInstructionElementwiseOnOperand(const HloInstruction* instruction,
                                        const HloInstruction* operand) {
-  const auto operand_indices = instruction->OperandIndices(operand);
-  return absl::c_all_of(operand_indices, [instruction](int64_t operand_index) {
-    return instruction->IsElementwiseOnOperand(operand_index);
-  });
+  return absl::c_all_of(
+      instruction->OperandIndices(operand),
+      [instruction](int64_t operand_index) {
+        return instruction->IsElementwiseOnOperand(operand_index);
+      });
 }
 
 void PrintPrecisionConfig(HloInstruction::AttributePrinter& printer,
@@ -109,6 +113,50 @@ void PrintPrecisionConfig(HloInstruction::AttributePrinter& printer,
   }
 }
 
+// LINT.IfChange(precision_config)
+// Compares two PrecisionConfigs semantically, treating omitted trailing
+// operand_precision entries as PrecisionConfig::DEFAULT. This keeps
+// IdenticalSlowPath consistent with PrintPrecisionConfig (which omits both
+// empty and all-DEFAULT operand_precision) and HloInstruction::CreateFromProto
+// (which pads operand_precision with DEFAULT).
+bool PrecisionConfigsIdentical(const PrecisionConfig& a,
+                               const PrecisionConfig& b) {
+  if (a.algorithm() != b.algorithm()) {
+    return false;
+  }
+  const int max_size =
+      std::max(a.operand_precision_size(), b.operand_precision_size());
+  for (int i = 0; i < max_size; ++i) {
+    const PrecisionConfig::Precision pa = i < a.operand_precision_size()
+                                              ? a.operand_precision(i)
+                                              : PrecisionConfig::DEFAULT;
+    const PrecisionConfig::Precision pb = i < b.operand_precision_size()
+                                              ? b.operand_precision(i)
+                                              : PrecisionConfig::DEFAULT;
+    if (pa != pb) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Hashes PrecisionConfig consistently with PrecisionConfigsIdentical, ignoring
+// trailing PrecisionConfig::DEFAULT entries in operand_precision.
+absl::HashState HashPrecisionConfig(absl::HashState h,
+                                    const PrecisionConfig& config) {
+  int trimmed_size = config.operand_precision_size();
+  while (trimmed_size > 0 && config.operand_precision(trimmed_size - 1) ==
+                                 PrecisionConfig::DEFAULT) {
+    --trimmed_size;
+  }
+  h = absl::HashState::combine(std::move(h), config.algorithm(), trimmed_size);
+  for (int i = 0; i < trimmed_size; ++i) {
+    h = absl::HashState::combine(std::move(h), config.operand_precision(i));
+  }
+  return h;
+}
+// LINT.ThenChange(//tensorflow/compiler/xla/xla_data.proto:precision_config)
+
 std::string ConvolutionKindToString(ConvolutionKind kind) {
   switch (kind) {
     case CONVOLUTION_KIND_FPROP:
@@ -129,9 +177,7 @@ void SetThreadName(HloComputation* called_computation,
   called_computation->SetExecutionThread(execution_thread);
   for (HloInstruction* instr : called_computation->instructions()) {
     if (instr->IsAsynchronous()) {
-      // Set async instruction thread name and also recursively set async
-      // computations.
-      instr->set_async_execution_thread(execution_thread);
+      continue;
     }
     for (HloComputation* nested_called_computation :
          instr->called_computations()) {
@@ -239,8 +285,9 @@ HloBatchNormGradInstruction::CloneWithNewOperandsImpl(
 HloFftInstruction::HloFftInstruction(const Shape& shape,
                                      HloInstruction* operand, FftType fft_type,
                                      absl::Span<const int64_t> fft_length)
-    : HloInstruction(HloOpcode::kFft, shape), fft_type_(fft_type) {
-  fft_length_.assign(fft_length.begin(), fft_length.end());
+    : HloInstruction(HloOpcode::kFft, shape),
+      fft_type_(fft_type),
+      fft_length_(fft_length.begin(), fft_length.end()) {
   AppendOperand(operand);
 }
 
@@ -281,9 +328,267 @@ std::unique_ptr<HloInstruction> HloFftInstruction::CloneWithNewOperandsImpl(
                                              fft_length_);
 }
 
+namespace {
+
+HloAsyncInstruction* FindAsyncChainDataflow(
+    HloInstruction* instr,
+    absl::FunctionRef<bool(const HloInstruction*)> is_target, ShapeIndex index,
+    absl::flat_hash_set<const HloInstruction*>& visited) {
+  if (instr == nullptr || !visited.insert(instr).second) {
+    return nullptr;
+  }
+
+  if (is_target(instr)) {
+    if (HloAsyncInstruction::ClassOf(instr)) {
+      return Cast<HloAsyncInstruction>(instr);
+    }
+    return nullptr;
+  }
+
+  auto revert_step = [&]() { visited.erase(instr); };
+
+  switch (instr->opcode()) {
+    case HloOpcode::kGetTupleElement: {
+      index.push_back(instr->tuple_index());
+      HloAsyncInstruction* res = FindAsyncChainDataflow(
+          instr->mutable_operand(0), is_target, index, visited);
+      if (res != nullptr) {
+        return res;
+      }
+      revert_step();
+      return nullptr;
+    }
+    case HloOpcode::kTuple:
+    case HloOpcode::kOptimizationBarrier: {
+      if (instr->opcode() == HloOpcode::kOptimizationBarrier &&
+          instr->operand_count() == 1) {
+        HloAsyncInstruction* res = FindAsyncChainDataflow(
+            instr->mutable_operand(0), is_target, index, visited);
+        if (res != nullptr) {
+          return res;
+        }
+        revert_step();
+        return nullptr;
+      }
+      if (index.empty()) {
+        // Reaching a kTuple with an empty ShapeIndex means `instr` rebuilds the
+        // async context tuple `((operands...), output, sync_state...)` itself.
+        // Element 0 only forwards the input operands, which sibling async ops
+        // can share after tuple simplification or buffer assignment:
+        //
+        //   small = ((f32[8,4]), f32[2,4], s32[]) async-start(buf), ...
+        //   big   = ((f32[8,4]), f32[4,4], s32[]) async-start(buf), ...
+        //   ops   = (f32[8,4]) tuple(gte(gte(small, 0), 0))  // shared `buf`
+        //   ctx   = ((f32[8,4]), f32[4,4], s32[])
+        //             tuple(ops, gte(big, 1), gte(big, 2))
+        //   done  = f32[4,4] async-done(ctx)
+        //
+        // Visiting operand 0 first would follow `ops` into `small` and bind
+        // `done` to the wrong computation. Visit elements 1..n-1 (the output
+        // and sync state uniquely produced by `big`) before element 0.
+        const int64_t n = instr->operand_count();
+        for (int64_t i = 1; i <= n; ++i) {
+          HloAsyncInstruction* res = FindAsyncChainDataflow(
+              instr->mutable_operand(i % n), is_target, index, visited);
+          if (res != nullptr) {
+            return res;
+          }
+        }
+        revert_step();
+        return nullptr;
+      }
+      int64_t idx = index.back();
+      index.pop_back();
+      if (idx >= 0 && idx < instr->operand_count()) {
+        HloAsyncInstruction* res = FindAsyncChainDataflow(
+            instr->mutable_operand(idx), is_target, index, visited);
+        if (res != nullptr) {
+          return res;
+        }
+      }
+      revert_step();
+      return nullptr;
+    }
+    case HloOpcode::kCopy:
+    case HloOpcode::kCustomCall: {
+      if (instr->opcode() == HloOpcode::kCustomCall &&
+          !instr->IsAllowedAsyncIntermediaryCustomCall()) {
+        revert_step();
+        return nullptr;
+      }
+      if (instr->operand_count() > 0) {
+        HloAsyncInstruction* res = FindAsyncChainDataflow(
+            instr->mutable_operand(0), is_target, index, visited);
+        if (res != nullptr) {
+          return res;
+        }
+      }
+      revert_step();
+      return nullptr;
+    }
+    case HloOpcode::kParameter: {
+      HloComputation* comp = instr->parent();
+      if (comp == nullptr) {
+        revert_step();
+        return nullptr;
+      }
+      // A body can have several while callers while a pass holds a widened
+      // clone of an enclosing loop next to the not yet removed original. The
+      // clones carry the same chain, so any caller resolves it.
+      bool is_while_body = false;
+      for (HloInstruction* while_op :
+           comp->caller_instructions(HloOpcode::kWhile)) {
+        if (while_op->while_body() != comp) {
+          continue;
+        }
+        is_while_body = true;
+        HloAsyncInstruction* res = FindAsyncChainDataflow(
+            while_op->mutable_operand(0), is_target, index, visited);
+        if (res != nullptr) {
+          return res;
+        }
+      }
+      if (is_while_body && comp->root_instruction() != nullptr) {
+        HloAsyncInstruction* root_res = FindAsyncChainDataflow(
+            comp->root_instruction(), is_target, index, visited);
+        if (root_res != nullptr) {
+          return root_res;
+        }
+      }
+      revert_step();
+      return nullptr;
+    }
+    case HloOpcode::kWhile: {
+      if (instr->while_body() != nullptr &&
+          instr->while_body()->root_instruction() != nullptr) {
+        HloAsyncInstruction* root_res = FindAsyncChainDataflow(
+            instr->while_body()->root_instruction(), is_target, index, visited);
+        if (root_res != nullptr) {
+          return root_res;
+        }
+      }
+      if (instr->operand_count() > 0) {
+        HloAsyncInstruction* res = FindAsyncChainDataflow(
+            instr->mutable_operand(0), is_target, index, visited);
+        if (res != nullptr) {
+          return res;
+        }
+      }
+      revert_step();
+      return nullptr;
+    }
+    default: {
+      revert_step();
+      return nullptr;
+    }
+  }
+}
+
+HloAsyncInstruction* FindAsyncChainProducer(HloInstruction* instr) {
+  if (instr == nullptr) {
+    return nullptr;
+  }
+  if (instr->IsAsyncProducer() && HloAsyncInstruction::ClassOf(instr)) {
+    return Cast<HloAsyncInstruction>(instr);
+  }
+  ShapeIndex index;
+  absl::flat_hash_set<const HloInstruction*> visited;
+  return FindAsyncChainDataflow(
+      instr, [](const HloInstruction* node) { return node->IsAsyncProducer(); },
+      index, visited);
+}
+
+HloAsyncInstruction* FindAsyncChainStart(HloInstruction* instr) {
+  if (instr == nullptr) {
+    return nullptr;
+  }
+  if (instr->opcode() == HloOpcode::kAsyncStart &&
+      HloAsyncInstruction::ClassOf(instr)) {
+    return Cast<HloAsyncInstruction>(instr);
+  }
+  if (instr->opcode() == HloOpcode::kAsyncDone) {
+    if (instr->operand_count() == 0 || instr->operand(0) == nullptr) {
+      return nullptr;
+    }
+    instr = instr->mutable_operand(0);
+  }
+  HloAsyncInstruction* producer = FindAsyncChainProducer(instr);
+  while (producer != nullptr && producer->opcode() == HloOpcode::kAsyncUpdate) {
+    if (producer->operand_count() == 0 || producer->operand(0) == nullptr) {
+      return nullptr;
+    }
+    producer = FindAsyncChainProducer(producer->mutable_operand(0));
+  }
+  return producer;
+}
+
+HloAsyncInstruction* FindAsyncChainNext(HloInstruction* instr) {
+  if (instr == nullptr || instr->opcode() == HloOpcode::kAsyncDone) {
+    return nullptr;
+  }
+  for (HloInstruction* user : instr->users()) {
+    if (HloAsyncInstruction::ClassOf(user) && user->operand_count() > 0 &&
+        user->operand(0) == instr) {
+      return Cast<HloAsyncInstruction>(user);
+    }
+  }
+  HloInstruction* root_producer = FindAsyncChainProducer(instr);
+  if (root_producer == nullptr) {
+    return nullptr;
+  }
+  absl::InlinedVector<HloInstruction*, 8> stack;
+  absl::flat_hash_set<const HloInstruction*> visited;
+  for (HloInstruction* user : instr->users()) {
+    stack.push_back(user);
+  }
+  while (!stack.empty()) {
+    HloInstruction* curr = stack.back();
+    stack.pop_back();
+    if (curr == nullptr || !visited.insert(curr).second) {
+      continue;
+    }
+    if (HloAsyncInstruction::ClassOf(curr)) {
+      if (curr->operand_count() > 0 &&
+          FindAsyncChainProducer(curr->mutable_operand(0)) == root_producer) {
+        return Cast<HloAsyncInstruction>(curr);
+      }
+      continue;
+    }
+    if (curr->IsAllowedAsyncIntermediary() ||
+        curr->opcode() == HloOpcode::kGetTupleElement ||
+        curr->opcode() == HloOpcode::kTuple ||
+        curr->opcode() == HloOpcode::kOptimizationBarrier ||
+        curr->opcode() == HloOpcode::kCopy ||
+        (curr->opcode() == HloOpcode::kCustomCall &&
+         curr->IsAllowedAsyncIntermediaryCustomCall())) {
+      for (HloInstruction* user : curr->users()) {
+        stack.push_back(user);
+      }
+    }
+  }
+  return nullptr;
+}
+
+HloAsyncInstruction* FindAsyncChainDone(HloInstruction* instr) {
+  if (instr == nullptr) {
+    return nullptr;
+  }
+  if (instr->opcode() == HloOpcode::kAsyncDone) {
+    return Cast<HloAsyncInstruction>(instr);
+  }
+  HloAsyncInstruction* consumer = FindAsyncChainNext(instr);
+  while (consumer != nullptr && consumer->opcode() == HloOpcode::kAsyncUpdate) {
+    consumer = FindAsyncChainNext(consumer);
+  }
+  return consumer;
+}
+
+}  // namespace
+
 HloAsyncInstruction::HloAsyncInstruction(
     HloOpcode opcode, const Shape& shape,
-    absl::Span<HloInstruction* const> operands, HloOpcode async_wrapped_opcode)
+    absl::Span<HloInstruction* const> operands,
+    std::optional<HloOpcode> async_wrapped_opcode)
     : HloInstruction(opcode, shape) {
   CHECK(opcode == HloOpcode::kAsyncStart || opcode == HloOpcode::kAsyncUpdate ||
         opcode == HloOpcode::kAsyncDone);
@@ -291,45 +596,93 @@ HloAsyncInstruction::HloAsyncInstruction(
   CHECK(opcode != HloOpcode::kAsyncDone || operands.size() == 1);
   CHECK(opcode == HloOpcode::kAsyncStart || !operands.empty());
 
-  for (auto operand : operands) {
+  for (HloInstruction* operand : operands) {
     AppendOperand(operand);
   }
 
+  HloAsyncInstruction* prev = nullptr;
   if (opcode == HloOpcode::kAsyncUpdate || opcode == HloOpcode::kAsyncDone) {
-    HloAsyncInstruction* prev = Cast<HloAsyncInstruction>(operands[0]);
-    prev->async_chain_next_ = this;
+    if (!operands.empty() && operands[0] != nullptr) {
+      prev = FindAsyncChainProducer(operands[0]);
+      if (prev != nullptr) {
+        prev->async_chain_next_ = this;
+      }
+    }
   }
 
   // Drop 'async' from async-{start/update/done} to get the suffix.
+  if (!async_wrapped_opcode.has_value()) {
+    if (prev != nullptr) {
+      async_wrapped_opcode = prev->async_wrapped_opcode();
+    } else {
+      async_wrapped_opcode = opcode;
+    }
+  }
   absl::string_view suffix = HloOpcodeString(opcode).substr(5);
-  absl::string_view wrapped_name = HloOpcodeString(async_wrapped_opcode);
-  SetAndSanitizeName(absl::StrCat(wrapped_name, suffix));
-}
-
-HloAsyncInstruction::HloAsyncInstruction(HloOpcode opcode, const Shape& shape,
-                                         HloInstruction* operand)
-    : HloAsyncInstruction(opcode, shape, absl::MakeConstSpan(&operand, 1),
-                          operand->async_wrapped_opcode()) {
-  CHECK(operand->opcode() == HloOpcode::kAsyncStart ||
-        operand->opcode() == HloOpcode::kAsyncUpdate);
-  HloAsyncInstruction* prev = Cast<HloAsyncInstruction>(operand);
-  prev->async_chain_next_ = this;
+  absl::string_view wrapped_name = HloOpcodeString(*async_wrapped_opcode);
+  if (async_wrapped_opcode == opcode) {
+    SetAndSanitizeName(wrapped_name);
+  } else {
+    SetAndSanitizeName(absl::StrCat(wrapped_name, suffix));
+  }
 }
 
 HloComputation* HloAsyncInstruction::async_wrapped_computation() const {
-  return async_chain_start()->called_computations().front();
+  if (!called_computations().empty()) {
+    return called_computations().front();
+  }
+  HloAsyncInstruction* start = async_chain_start();
+  if (start != nullptr && !start->called_computations().empty()) {
+    return start->called_computations().front();
+  }
+  // If there is no async-start (e.g. across a loop boundary), look upstream for
+  // the nearest async op with a wrapped computation.
+  if (operands().empty() || operand(0) == nullptr) {
+    return nullptr;
+  }
+  HloAsyncInstruction* producer =
+      FindAsyncChainProducer(const_cast<HloInstruction*>(operand(0)));
+  while (producer != nullptr) {
+    if (!producer->called_computations().empty()) {
+      return producer->called_computations().front();
+    }
+    if (producer->operands().empty() || producer->operand(0) == nullptr) {
+      break;
+    }
+    producer = FindAsyncChainProducer(
+        const_cast<HloInstruction*>(producer->operand(0)));
+  }
+  return nullptr;
 }
 
 HloInstruction* HloAsyncInstruction::async_wrapped_instruction() const {
-  return async_chain_start()->async_wrapped_computation()->root_instruction();
+  HloComputation* comp = async_wrapped_computation();
+  if (comp == nullptr) {
+    return nullptr;
+  }
+  return comp->root_instruction();
 }
 
 HloOpcode HloAsyncInstruction::async_wrapped_opcode() const {
-  return async_chain_start()->async_wrapped_instruction()->opcode();
+  HloInstruction* instr = async_wrapped_instruction();
+  if (instr == nullptr) {
+    return opcode();
+  }
+  return instr->opcode();
 }
 
 absl::string_view HloAsyncInstruction::async_execution_thread() const {
-  return async_chain_start()->async_execution_thread();
+  HloAsyncInstruction* start = async_chain_start();
+  if (start != nullptr) {
+    return start->async_execution_thread();
+  }
+  if (!called_computations().empty()) {
+    return called_computations().front()->execution_thread();
+  }
+  if (HloComputation* comp = async_wrapped_computation(); comp != nullptr) {
+    return comp->execution_thread();
+  }
+  return kMainExecutionThread;
 }
 
 HloAsyncInstruction* HloAsyncInstruction::async_chain_start() const {
@@ -337,13 +690,17 @@ HloAsyncInstruction* HloAsyncInstruction::async_chain_start() const {
     return const_cast<HloAsyncInstruction*>(this);
   }
 
-  HloInstruction* prev = operands()[0];
-  while (prev->opcode() != HloOpcode::kAsyncStart) {
-    // If the prev op in the chain isn't async-start, it must be async-update.
-    CHECK(prev->opcode() == HloOpcode::kAsyncUpdate);
-    prev = prev->operands()[0];
+  if (operands().empty() || operands()[0] == nullptr) {
+    return nullptr;
   }
-  return Cast<HloAsyncInstruction>(prev);
+  return FindAsyncChainStart(const_cast<HloAsyncInstruction*>(this));
+}
+
+HloAsyncInstruction* HloAsyncInstruction::async_chain_next() const {
+  if (opcode() == HloOpcode::kAsyncDone) {
+    return nullptr;
+  }
+  return FindAsyncChainNext(const_cast<HloAsyncInstruction*>(this));
 }
 
 HloAsyncInstruction* HloAsyncInstruction::async_chain_done() const {
@@ -351,53 +708,19 @@ HloAsyncInstruction* HloAsyncInstruction::async_chain_done() const {
     return const_cast<HloAsyncInstruction*>(this);
   }
 
-  HloAsyncInstruction* next = async_chain_next_;
-  while (next->opcode() != HloOpcode::kAsyncDone) {
-    // If the next op in the chain isn't async-done, it must be async-update.
-    CHECK(next->opcode() == HloOpcode::kAsyncUpdate);
-    next = next->async_chain_next_;
-  }
-  return next;
-}
-
-void HloAsyncInstruction::UpdateAsyncChain() {
-  auto update_chain = [this]() {
-    if (this->users().size() == 1) {
-      // If this instruction has more than one user, assuming async_chain_next_
-      // is already pointing to the correct user and the other users are
-      // transient.
-      CHECK(this->users()[0]->opcode() == HloOpcode::kAsyncUpdate ||
-            this->users()[0]->opcode() == HloOpcode::kAsyncDone);
-      Cast<HloAsyncInstruction>(this)->async_chain_next_ =
-          Cast<HloAsyncInstruction>(this->users()[0]);
-    }
-  };
-  auto update_operand_chain = [this]() {
-    CHECK_GE(this->operand_count(), 1);
-    CHECK(this->operand(0)->opcode() == HloOpcode::kAsyncStart ||
-          this->operand(0)->opcode() == HloOpcode::kAsyncUpdate);
-    Cast<HloAsyncInstruction>(this->mutable_operand(0))->async_chain_next_ =
-        this;
-  };
-  if (this->opcode() == HloOpcode::kAsyncStart) {
-    update_chain();
-  }
-  if (this->opcode() == HloOpcode::kAsyncUpdate) {
-    update_operand_chain();
-    update_chain();
-  }
-  if (this->opcode() == HloOpcode::kAsyncDone) {
-    update_operand_chain();
-  }
+  return FindAsyncChainDone(const_cast<HloAsyncInstruction*>(this));
 }
 
 std::vector<HloAsyncInstruction*> HloAsyncInstruction::GetAsyncChain() const {
   std::vector<HloAsyncInstruction*> chain;
   HloAsyncInstruction* current = async_chain_start();
-  do {
+  while (current != nullptr) {
     chain.push_back(current);
-    current = current->async_chain_next_;
-  } while (current != nullptr);
+    if (current->opcode() == HloOpcode::kAsyncDone) {
+      break;
+    }
+    current = current->async_chain_next();
+  }
   return chain;
 }
 
@@ -408,17 +731,22 @@ void HloAsyncInstruction::UpdateChainShapes() {
 
   const Shape& async_update_shape = shape();
   const Shape& async_done_shape = shape().tuple_shapes(1);
-  for (HloAsyncInstruction* current = async_chain_next_; current != nullptr;
-       current = current->async_chain_next_) {
+  HloAsyncInstruction* current = async_chain_next();
+  while (current != nullptr) {
     switch (current->opcode()) {
-      case HloOpcode::kAsyncUpdate:
+      case HloOpcode::kAsyncUpdate: {
         *current->mutable_shape() = async_update_shape;
+        current = current->async_chain_next();
         break;
-      case HloOpcode::kAsyncDone:
+      }
+      case HloOpcode::kAsyncDone: {
         *current->mutable_shape() = async_done_shape;
+        current = nullptr;
         break;
-      default:
+      }
+      default: {
         LOG(FATAL) << "Unexpected async opcode: " << current->opcode();
+      }
     }
   }
 }
@@ -479,7 +807,7 @@ void HloAsyncStartInstruction::ToProto(HloInstructionProto* proto) const {
                                         ? ""
                                         : async_execution_thread_);
   for (const auto& pair : output_to_operand_aliasing()) {
-    auto aliasing = proto->add_output_operand_aliasing();
+    auto* aliasing = proto->add_output_operand_aliasing();
     aliasing->set_operand_index(pair.second.first);
     for (int64_t index : pair.first) {
       aliasing->add_output_shape_index(index);
@@ -501,8 +829,7 @@ void HloAsyncStartInstruction::PrintExtraAttributesImpl(
   if (options.syntax_sugar_async_ops() &&
       async_wrapped_computation()->CanExpandIntoSingleInstruction()) {
     HloPrintOptions nested_options = options;
-    nested_options.set_print_frontend_attributes(
-        frontend_attributes().map().empty());
+    nested_options.set_print_frontend_attributes(!has_frontend_attributes());
     async_wrapped_instruction()->PrintExtraAttributes(printer, nested_options);
   }
 
@@ -539,7 +866,7 @@ HloAsyncStartInstruction::CloneWithNewOperandsImpl(
     HloComputation* new_computation, HloCloneContext* context) const {
   HloModule* module = context != nullptr ? context->module() : GetModule();
   HloComputation* new_wrapped_computation = nullptr;
-  if (new_computation) {
+  if (new_computation != nullptr) {
     new_wrapped_computation = new_computation;
   } else {
     if (context != nullptr) {
@@ -583,6 +910,64 @@ HloAsyncStartInstruction::CloneWithNewOperandsAndComputation(
     HloComputation* new_computation, HloCloneContext* context) const {
   return CloneWithNewOperandsImpl(shape, new_operands, new_computation,
                                   context);
+}
+
+HloAsyncUpdateInstruction::HloAsyncUpdateInstruction(
+    const Shape& shape, absl::Span<HloInstruction* const> operands,
+    std::optional<HloOpcode> async_wrapped_opcode)
+    : HloAsyncInstruction(HloOpcode::kAsyncUpdate, shape, operands,
+                          async_wrapped_opcode) {}
+
+void HloAsyncUpdateInstruction::ToProto(HloInstructionProto* proto) const {
+  HloInstruction::ToProto(proto);
+  for (const auto& pair : output_to_operand_aliasing()) {
+    auto* aliasing = proto->add_output_operand_aliasing();
+    aliasing->set_operand_index(pair.second.first);
+    for (int64_t index : pair.first) {
+      aliasing->add_output_shape_index(index);
+    }
+    for (int64_t index : pair.second.second) {
+      aliasing->add_operand_shape_index(index);
+    }
+  }
+}
+
+void HloAsyncUpdateInstruction::PrintExtraAttributesImpl(
+    AttributePrinter& printer, const HloPrintOptions& options) const {
+  if (!output_to_operand_aliasing().empty()) {
+    printer.Next([this](Printer* printer) {
+      printer->Append("output_to_operand_aliasing={");
+      AppendJoin(printer, output_to_operand_aliasing(), ", ",
+                 [](Printer* printer, auto& pair) {
+                   AppendCat(printer, pair.first.ToString(), ": (",
+                             pair.second.first, ", ");
+                   AppendCat(printer, pair.second.second.ToString(), ")");
+                 });
+      printer->Append("}");
+    });
+  }
+}
+
+bool HloAsyncUpdateInstruction::IdenticalSlowPath(
+    const HloInstruction& other,
+    absl::FunctionRef<bool(const HloComputation*, const HloComputation*)>
+        eq_computations) const {
+  const auto& casted_other =
+      static_cast<const HloAsyncUpdateInstruction&>(other);
+  return HloAsyncInstruction::opcode() == other.opcode() &&
+         output_to_operand_aliasing() ==
+             casted_other.output_to_operand_aliasing();
+}
+
+std::unique_ptr<HloInstruction>
+HloAsyncUpdateInstruction::CloneWithNewOperandsImpl(
+    const Shape& shape, absl::Span<HloInstruction* const> new_operands,
+    HloCloneContext* context) const {
+  auto cloned =
+      std::make_unique<HloAsyncUpdateInstruction>(shape, new_operands);
+  cloned->HloAliasible::set_output_to_operand_aliasing(
+      output_to_operand_aliasing());
+  return cloned;
 }
 
 HloCopyStartInstruction::HloCopyStartInstruction(
@@ -630,10 +1015,10 @@ HloCopyStartInstruction::CloneWithNewOperandsImpl(
 
 HloCompareInstruction::HloCompareInstruction(
     const Shape& shape, HloInstruction* lhs, HloInstruction* rhs,
-    ComparisonDirection direction, std::optional<Comparison::Type> type)
+    ComparisonDirection direction, std::optional<ComparisonOrder> order)
     : HloInstruction(HloOpcode::kCompare, shape),
-      compare_(type.has_value()
-                   ? Comparison(direction, *type)
+      compare_(order.has_value()
+                   ? Comparison(direction, lhs->shape().element_type(), *order)
                    : Comparison(direction, lhs->shape().element_type())) {
   AppendOperand(lhs);
   AppendOperand(rhs);
@@ -643,7 +1028,8 @@ void HloCompareInstruction::ToProto(HloInstructionProto* proto) const {
   HloInstruction::ToProto(proto);
   proto->set_comparison_direction(
       ComparisonDirectionToString(compare_.GetDirection()));
-  proto->set_comparison_type(ComparisonTypeToString(compare_.GetType()));
+  proto->set_comparison_order(
+      ComparisonOrderToShortString(compare_.GetOrder()));
 }
 
 void HloCompareInstruction::PrintExtraAttributesImpl(
@@ -654,10 +1040,10 @@ void HloCompareInstruction::PrintExtraAttributesImpl(
   // We might want to print a HloInstruction which has been cleand up and has no
   // operands anymore. This should not result in a crash.
   if (operand_count() == 0 || operand(0) == nullptr ||
-      compare_.GetType() != Comparison::DefaultComparisonType(
-                                operand(0)->shape().element_type())) {
+      order() !=
+          Comparison::DefaultOrdering(operand(0)->shape().element_type())) {
     printer.Next([this](Printer* printer) {
-      AppendCat(printer, "type=", ComparisonTypeToString(compare_.GetType()));
+      AppendCat(printer, "order=", ComparisonOrderToShortString(order()));
     });
   }
 }
@@ -667,7 +1053,8 @@ bool HloCompareInstruction::IdenticalSlowPath(
     absl::FunctionRef<bool(const HloComputation*, const HloComputation*)>
         eq_computations) const {
   const auto& casted_other = static_cast<const HloCompareInstruction&>(other);
-  return direction() == casted_other.direction();
+  return direction() == casted_other.direction() &&
+         order() == casted_other.order();
 }
 
 std::unique_ptr<HloInstruction> HloCompareInstruction::CloneWithNewOperandsImpl(
@@ -675,7 +1062,7 @@ std::unique_ptr<HloInstruction> HloCompareInstruction::CloneWithNewOperandsImpl(
     HloCloneContext* context) const {
   CHECK_EQ(new_operands.size(), 2);
   return std::make_unique<HloCompareInstruction>(
-      shape, new_operands[0], new_operands[1], direction(), type());
+      shape, new_operands[0], new_operands[1], direction(), order());
 }
 
 namespace {
@@ -810,14 +1197,14 @@ void HloChannelInstruction::set_channel_id(
 
 void HloChannelInstruction::ToProto(HloInstructionProto* proto) const {
   HloInstruction::ToProto(proto);
-  if (channel_id_) {
+  if (channel_id_.has_value()) {
     proto->set_channel_id(*channel_id_);
   }
 }
 
 void HloChannelInstruction::PrintExtraAttributesImpl(
     AttributePrinter& printer, const HloPrintOptions& options) const {
-  if (!channel_id_) {
+  if (!channel_id_.has_value()) {
     return;
   }
   printer.Next([this, &options](Printer* printer) {
@@ -917,7 +1304,7 @@ bool HloSendRecvInstruction::IdenticalSlowPathIgnoringChannelIdValues(
   // dropped by the optimizer, and aren't check by the top-level
   // HloInstruction::Identical(). In practice, they are load-bearing for
   // host-transfer Send/Recv, even if they shouldn't be.
-  return ::google::protobuf::util::MessageDifferencer::Equivalent(
+  return google::protobuf::util::MessageDifferencer::Equivalent(
       frontend_attributes(), casted_other.frontend_attributes());
 }
 
@@ -928,7 +1315,7 @@ HloSendInstruction::HloSendInstruction(HloInstruction* operand,
                                        bool is_host_transfer)
     : HloSendRecvInstruction(
           HloOpcode::kSend,
-          ShapeUtil::MakeTupleShape({CHECK_NOTNULL(operand)->shape(),
+          ShapeUtil::MakeTupleShape({ABSL_DIE_IF_NULL(operand)->shape(),
                                      ShapeUtil::MakeShape(U32, {}),
                                      ShapeUtil::MakeTokenShape()}),
           channel_id, is_host_transfer) {
@@ -1040,7 +1427,7 @@ HloCollectiveInstruction::HloCollectiveInstruction(
     : HloChannelInstruction(opcode, shape, channel_id),
       device_list_(std::move(device_list)),
       constrain_layout_(constrain_layout) {
-  for (auto operand : operands) {
+  for (HloInstruction* operand : operands) {
     AppendOperand(operand);
   }
 }
@@ -1207,12 +1594,11 @@ bool HloAllReduceInstructionBase::IdenticalSlowPathIgnoringChannelIdValues(
 }
 
 bool HloAllReduceInstruction::IsNoop() const {
-  for (const auto& replica_group : replica_groups()) {
-    if (replica_group.replica_ids().size() != 1) {
-      return false;
-    }
-  }
-  return !channel_id();
+  return !channel_id().has_value() &&
+         absl::c_all_of(replica_groups(),
+                        [](const ReplicaGroup& replica_group) {
+                          return replica_group.replica_ids().size() == 1;
+                        });
 }
 
 std::unique_ptr<HloInstruction>
@@ -1281,6 +1667,64 @@ HloReduceScatterInstruction::CloneWithNewOperandsImpl(
       channel_id(), use_global_device_ids(), scatter_dimension());
 }
 
+HloCollectiveReduceInstruction::HloCollectiveReduceInstruction(
+    const Shape& shape, absl::Span<HloInstruction* const> operands,
+    HloComputation* reduce_computation,
+    std::shared_ptr<CollectiveDeviceListBase> device_list,
+    bool constrain_layout, const std::optional<int64_t>& channel_id,
+    bool use_global_device_ids, bool has_dynamic_root)
+    : HloAllReduceInstructionBase(HloOpcode::kCollectiveReduce, shape, operands,
+                                  reduce_computation, std::move(device_list),
+                                  constrain_layout, channel_id,
+                                  use_global_device_ids),
+      has_dynamic_root_(has_dynamic_root) {}
+
+HloCollectiveReduceInstruction::HloCollectiveReduceInstruction(
+    const Shape& shape, absl::Span<HloInstruction* const> operands,
+    HloComputation* reduce_computation,
+    absl::Span<const ReplicaGroup> replica_groups, bool constrain_layout,
+    const std::optional<int64_t>& channel_id, bool use_global_device_ids,
+    bool has_dynamic_root)
+    : HloCollectiveReduceInstruction(
+          shape, operands, reduce_computation,
+          std::make_shared<CollectiveDeviceList>(replica_groups),
+          constrain_layout, channel_id, use_global_device_ids,
+          has_dynamic_root) {}
+
+void HloCollectiveReduceInstruction::PrintExtraAttributesImpl(
+    AttributePrinter& printer, const HloPrintOptions& options) const {
+  HloAllReduceInstructionBase::PrintExtraAttributesImpl(printer, options);
+  printer.Next([this](Printer* printer) {
+    printer->Append("has_dynamic_root=");
+    printer->Append(has_dynamic_root_ ? "true" : "false");
+  });
+}
+
+void HloCollectiveReduceInstruction::ToProto(HloInstructionProto* proto) const {
+  HloAllReduceInstructionBase::ToProto(proto);
+  proto->set_has_dynamic_root(has_dynamic_root_);
+}
+
+bool HloCollectiveReduceInstruction::IdenticalSlowPathIgnoringChannelIdValues(
+    const HloInstruction& other,
+    absl::FunctionRef<bool(const HloComputation*, const HloComputation*)>
+        eq_computations) const {
+  const auto& casted_other =
+      static_cast<const HloCollectiveReduceInstruction&>(other);
+  return HloAllReduceInstructionBase::IdenticalSlowPathIgnoringChannelIdValues(
+             other, eq_computations) &&
+         has_dynamic_root_ == casted_other.has_dynamic_root();
+}
+
+std::unique_ptr<HloInstruction>
+HloCollectiveReduceInstruction::CloneWithNewOperandsImpl(
+    const Shape& shape, absl::Span<HloInstruction* const> new_operands,
+    HloCloneContext* /*context*/) const {
+  return std::make_unique<HloCollectiveReduceInstruction>(
+      shape, new_operands, to_apply(), device_list(), constrain_layout(),
+      channel_id(), use_global_device_ids(), has_dynamic_root_);
+}
+
 HloAllToAllInstruction::HloAllToAllInstruction(
     const Shape& shape, absl::Span<HloInstruction* const> operands,
     std::shared_ptr<CollectiveDeviceListBase> device_list,
@@ -1312,7 +1756,7 @@ HloAllToAllInstruction::CloneWithNewOperandsImpl(
 
 void HloAllToAllInstruction::ToProto(HloInstructionProto* proto) const {
   HloCollectiveInstruction::ToProto(proto);
-  if (split_dimension_) {
+  if (split_dimension_.has_value()) {
     proto->add_dimensions(*split_dimension_);
   }
 }
@@ -1320,7 +1764,7 @@ void HloAllToAllInstruction::ToProto(HloInstructionProto* proto) const {
 void HloAllToAllInstruction::PrintExtraAttributesImpl(
     AttributePrinter& printer, const HloPrintOptions& options) const {
   HloCollectiveInstruction::PrintExtraAttributesImpl(printer, options);
-  if (split_dimension_) {
+  if (split_dimension_.has_value()) {
     printer.Next([this](Printer* printer) {
       AppendCat(printer, "dimensions={", *split_dimension_, "}");
     });
@@ -1564,7 +2008,7 @@ HloConcatenateInstruction::HloConcatenateInstruction(
     const Shape& shape, absl::Span<HloInstruction* const> operands,
     int64_t dimension)
     : HloDimensionsInstruction(HloOpcode::kConcatenate, shape, {dimension}) {
-  for (auto operand : operands) {
+  for (HloInstruction* operand : operands) {
     AppendOperand(operand);
   }
 }
@@ -1608,6 +2052,59 @@ std::unique_ptr<HloInstruction> HloReduceInstruction::CloneWithNewOperandsImpl(
                                                 dimensions(), to_apply());
 }
 
+HloShuffleInstruction::HloShuffleInstruction(
+    const Shape& shape, HloInstruction* operand,
+    absl::Span<const int64_t> dimensions, const ShuffleMode& mode)
+    : HloDimensionsInstruction(HloOpcode::kShuffle, shape, dimensions),
+      mode_(mode) {
+  AppendOperand(operand);
+}
+
+bool HloShuffleInstruction::IdenticalSlowPath(
+    const HloInstruction& other,
+    absl::FunctionRef<bool(const HloComputation*, const HloComputation*)>
+        eq_computations) const {
+  const auto& casted_other = static_cast<const HloShuffleInstruction&>(other);
+  // Shuffle results are determined by the shuffled dimensions and by the mode
+  // together with its attributes.
+  return dimensions() == casted_other.dimensions() &&
+         protobuf_util::HaveSameSerialization(mode_, casted_other.mode_);
+}
+
+std::unique_ptr<HloInstruction> HloShuffleInstruction::CloneWithNewOperandsImpl(
+    const Shape& shape, absl::Span<HloInstruction* const> new_operands,
+    HloCloneContext* context) const {
+  CHECK_EQ(new_operands.size(), 1);
+  return std::make_unique<HloShuffleInstruction>(shape, new_operands[0],
+                                                 dimensions(), mode_);
+}
+
+void HloShuffleInstruction::PrintExtraAttributesImpl(
+    AttributePrinter& printer, const HloPrintOptions& options) const {
+  HloDimensionsInstruction::PrintExtraAttributesImpl(printer, options);
+  printer.Next([this](Printer* printer) {
+    printer->Append("mode=");
+    printer->Append(ShuffleModeToString(mode()));
+  });
+  // Each mode's inner attributes.
+  switch (mode()) {
+    case ShuffleMode::kRotate:
+      printer.Next([this](Printer* printer) {
+        printer->Append("shifts={");
+        AppendJoin(printer, rotate().shifts(), ",");
+        printer->Append("}");
+      });
+      break;
+    case ShuffleMode::MODE_NOT_SET:
+      break;
+  }
+}
+
+void HloShuffleInstruction::ToProto(HloInstructionProto* proto) const {
+  HloDimensionsInstruction::ToProto(proto);
+  *proto->mutable_shuffle_mode() = mode_;
+}
+
 HloScanInstruction::HloScanInstruction(const Shape& shape,
                                        absl::Span<HloInstruction* const> inputs,
                                        absl::Span<HloInstruction* const> inits,
@@ -1618,10 +2115,10 @@ HloScanInstruction::HloScanInstruction(const Shape& shape,
       is_reverse_(is_reverse),
       is_associative_(is_associative),
       num_carries_(inits.size()) {
-  for (auto* input : inputs) {
+  for (HloInstruction* input : inputs) {
     AppendOperand(input);
   }
-  for (auto* init : inits) {
+  for (HloInstruction* init : inits) {
     AppendOperand(init);
   }
   AppendComputation(to_apply);
@@ -1709,7 +2206,7 @@ HloSortInstruction::HloSortInstruction(
     bool is_stable)
     : HloDimensionsInstruction(HloOpcode::kSort, shape, {dimension}),
       is_stable_(is_stable) {
-  for (auto* value : operands) {
+  for (HloInstruction* value : operands) {
     AppendOperand(value);
   }
   AppendComputation(compare);
@@ -1794,7 +2291,7 @@ HloDynamicReshapeInstruction::HloDynamicReshapeInstruction(
     absl::Span<HloInstruction* const> dim_sizes)
     : HloInstruction(HloOpcode::kDynamicReshape, shape) {
   AppendOperand(data_operand);
-  for (auto operand : dim_sizes) {
+  for (HloInstruction* operand : dim_sizes) {
     AppendOperand(operand);
   }
 }
@@ -1853,7 +2350,7 @@ HloMapInstruction::HloMapInstruction(const Shape& shape,
                                      absl::Span<HloInstruction* const> operands,
                                      HloComputation* map_computation)
     : HloInstruction(HloOpcode::kMap, shape) {
-  for (auto operand : operands) {
+  for (HloInstruction* operand : operands) {
     AppendOperand(operand);
   }
   AppendComputation(map_computation);
@@ -1976,23 +2473,24 @@ std::unique_ptr<HloInstruction> HloSliceInstruction::CloneWithNewOperandsImpl(
 
 HloConstantInstruction::HloConstantInstruction(Literal literal)
     : HloInstruction(HloOpcode::kConstant, literal.shape()),
-      literal_(new Literal(std::move(literal))) {}
+      literal_(std::make_shared<Literal>(std::move(literal))) {}
 
 HloConstantInstruction::HloConstantInstruction(Literal literal,
                                                const Shape& shape)
     : HloInstruction(HloOpcode::kConstant, shape),
-      literal_(new Literal(std::move(literal))) {}
+      literal_(std::make_shared<Literal>(std::move(literal))) {}
 
 HloConstantInstruction::HloConstantInstruction(std::shared_ptr<Literal> literal,
                                                const Shape& shape)
-    : HloInstruction(HloOpcode::kConstant, shape), literal_(literal) {}
+    : HloInstruction(HloOpcode::kConstant, shape),
+      literal_(std::move(literal)) {}
 
 HloConstantInstruction::HloConstantInstruction(const Shape& shape)
     : HloInstruction(HloOpcode::kConstant, shape) {}
 
 void HloConstantInstruction::ToProto(HloInstructionProto* proto) const {
   HloInstruction::ToProto(proto);
-  if (literal_) {
+  if (literal_ != nullptr) {
     *proto->mutable_literal() = literal_->ToProto();
   }
 }
@@ -2038,7 +2536,7 @@ std::unique_ptr<HloInstruction>
 HloConstantInstruction::CloneWithNewOperandsImpl(
     const Shape& shape, absl::Span<HloInstruction* const> new_operands,
     HloCloneContext* context) const {
-  if (!literal_) {
+  if (literal_ == nullptr) {
     return std::make_unique<HloConstantInstruction>(this->shape());
   }
   // Literal's shape may have no/different tiling info. Use this instruction's
@@ -2052,7 +2550,7 @@ void HloConstantInstruction::PrintOperandsWithCanonicalNameMap(
     Printer* printer, const HloPrintOptions& options,
     CanonicalNameMap* canonical_name_map) const {
   if (options.print_only_essential_constants()) {
-    if (!literal_) {
+    if (literal_ == nullptr) {
       printer->Append("{...}");
       return;
     }
@@ -2069,9 +2567,10 @@ void HloConstantInstruction::PrintOperandsWithCanonicalNameMap(
       // large constant tensors; for example: b/265669625. The limit of 500k was
       // chosen empirically to make sure that serialization of the `literal_` is
       // less than a second.
-      const auto num_constants =
+      const int64_t num_constants =
           shape().IsArray()
-              ? absl::c_accumulate(shape().dimensions(), 1, std::multiplies<>())
+              ? absl::c_accumulate(shape().dimensions(), int64_t{1},
+                                   std::multiplies<int64_t>())
               : 1;
       if (num_constants <= 500'000) {
         literal_->PrintWithoutShapeOneline(printer);
@@ -2083,7 +2582,7 @@ void HloConstantInstruction::PrintOperandsWithCanonicalNameMap(
   }
 
   // For constants, show the actual value in place of an empty operand list.
-  if (literal_ &&
+  if (literal_ != nullptr &&
       ((shape().IsArray() && ShapeUtil::ElementsIn(shape()) <= 10) ||
        options.print_large_constants())) {
     // Literal::ToString emits multidimensional arrays over multiple
@@ -2103,7 +2602,7 @@ HloCallableInstruction::HloCallableInstruction(
     HloOpcode opcode, const Shape& shape,
     absl::Span<HloInstruction* const> operands)
     : HloInstruction(opcode, shape) {
-  for (auto operand : operands) {
+  for (HloInstruction* operand : operands) {
     AppendOperand(operand);
   }
   SetAndSanitizeName(HloOpcodeString(opcode));
@@ -2114,7 +2613,7 @@ HloCallableInstruction::HloCallableInstruction(
     absl::Span<HloInstruction* const> operands,
     HloComputation* called_computation, absl::string_view prefix)
     : HloInstruction(opcode, shape) {
-  for (auto operand : operands) {
+  for (HloInstruction* operand : operands) {
     AppendOperand(operand);
   }
   SetAndSanitizeName(absl::StrCat(prefix, HloOpcodeString(opcode)));
@@ -2126,22 +2625,22 @@ HloCallableInstruction::HloCallableInstruction(
     absl::Span<HloInstruction* const> operands,
     absl::Span<HloComputation* const> called_computations)
     : HloInstruction(opcode, shape) {
-  for (auto operand : operands) {
+  for (HloInstruction* operand : operands) {
     AppendOperand(operand);
   }
   SetAndSanitizeName(HloOpcodeString(opcode));
-  for (auto called_computation : called_computations) {
+  for (HloComputation* called_computation : called_computations) {
     AppendComputation(called_computation);
   }
 }
 
 HloCallableInstruction::HloCallableInstruction(HloOpcode opcode,
                                                const Shape& shape,
-                                               absl::string_view name,
-                                               absl::string_view attributes,
+                                               const std::string& name,
+                                               const std::string& attributes,
                                                int64_t version)
     : HloInstruction(opcode, shape) {
-  auto frontend_attributes =
+  FrontendAttributes frontend_attributes =
       BuildFrontendAttributesForComposite(name, attributes, version);
   add_frontend_attributes(frontend_attributes);
   set_is_composite(true);
@@ -2150,15 +2649,15 @@ HloCallableInstruction::HloCallableInstruction(HloOpcode opcode,
 HloCallableInstruction::HloCallableInstruction(
     HloOpcode opcode, const Shape& shape,
     absl::Span<HloInstruction* const> operands, HloComputation* decomposition,
-    absl::string_view name, absl::string_view attributes, int64_t version)
+    const std::string& name, const std::string& attributes, int64_t version)
     : HloInstruction(opcode, shape) {
-  for (auto operand : operands) {
+  for (HloInstruction* operand : operands) {
     AppendOperand(operand);
   }
   SetAndSanitizeName(HloOpcodeString(opcode));
   AppendComputation(decomposition);
 
-  auto frontend_attributes =
+  FrontendAttributes frontend_attributes =
       BuildFrontendAttributesForComposite(name, attributes, version);
   add_frontend_attributes(frontend_attributes);
   set_is_composite(true);
@@ -2215,15 +2714,15 @@ HloCallableInstruction::CloneAndAppendInstructionIntoCalledComputation(
     CHECK(!add_output);
     auto builder = HloComputation::Builder(default_called_computation_name());
     builder.AddInstruction(instruction_to_append->Clone(/*suffix=*/""));
-    auto* new_computation = CHECK_NOTNULL(instruction_to_append->GetModule())
+    auto* new_computation = ABSL_DIE_IF_NULL(instruction_to_append->GetModule())
                                 ->AddEmbeddedComputation(builder.Build());
     AppendComputation(new_computation);
     clone = called_computation_root();
   } else {
     // When add_output is false, instruction_to_append is necessarily an
     // operand of the callable instruction. After appending this will no
-    // longer be the case. Remove the operand from the operand list and remove
-    // its corresponding called computation parameter instruction.
+    // longer be the case. Remove every operand slot holding it and the
+    // matching called computation parameters.
     bool in_operand_list =
         absl::c_linear_search(operands(), instruction_to_append);
     CHECK(add_output || in_operand_list);
@@ -2236,22 +2735,20 @@ HloCallableInstruction::CloneAndAppendInstructionIntoCalledComputation(
       clone = called_computation()->AddInstruction(
           instruction_to_append->Clone(/*suffix=*/""));
     }
-    const auto& called_computation_parameters =
-        called_computation()->parameter_instructions();
-    for (int64_t operand_num = 0; operand_num < operand_count();
-         ++operand_num) {
+    // Iterate in reverse so removing a slot only shifts slots already visited.
+    for (int64_t operand_num = operand_count() - 1; operand_num >= 0;
+         --operand_num) {
       if (instruction_to_append == operand(operand_num)) {
         // Replace the called computation parameter instruction's uses with
         // the clone.
         HloInstruction* called_computation_parameter =
-            called_computation_parameters[operand_num];
+            called_computation()->parameter_instruction(operand_num);
         CHECK_OK(called_computation_parameter->ReplaceAllUsesWith(clone));
 
         // Remove the corresponding called computation parameter and operand
         // from their respective vectors.
         CHECK_OK(called_computation()->RemoveParameter(operand_num));
         RemoveOperandAt(operand_num);
-        break;
       }
     }
     // We've cloned instruction_to_append into this callable instruction, so
@@ -2280,11 +2777,9 @@ HloCallableInstruction::CloneAndAppendInstructionIntoCalledComputation(
     // See if this operand is already an operand of the callable instruction.
     CHECK_EQ(operands().size(), called_computation_parameters.size());
     HloInstruction* called_computation_parameter = nullptr;
-    for (int64_t i = 0; i < operands().size(); ++i) {
-      if (this->operand(i) == operand) {
-        called_computation_parameter = called_computation_parameters[i];
-        break;
-      }
+    if (auto it = absl::c_find(operands(), operand); it != operands().end()) {
+      called_computation_parameter =
+          called_computation_parameters[it - operands().begin()];
     }
 
     if (called_computation_parameter == nullptr) {
@@ -2334,7 +2829,7 @@ HloCallableInstruction::CloneAndAppendInstructionIntoCalledComputation(
       newly_created_tuple_instr = true;
     }
     if (clone->opcode() == HloOpcode::kTuple) {
-      for (auto inst : clone->operands()) {
+      for (HloInstruction* inst : clone->operands()) {
         tuple_elements.push_back(inst);
       }
     } else {
@@ -2378,7 +2873,7 @@ HloCallableInstruction::CloneAndAppendInstructionIntoCalledComputation(
       std::vector<HloInstruction*> to_be_removed;
       const auto& users = instruction_to_append->users();
       to_be_removed.reserve(users.size());
-      for (auto old_gte : users) {
+      for (HloInstruction* old_gte : users) {
         CHECK_EQ(old_gte->opcode(), HloOpcode::kGetTupleElement);
         int64_t old_tuple_index = old_gte->tuple_index();
         HloInstruction* new_gte =
@@ -2387,7 +2882,7 @@ HloCallableInstruction::CloneAndAppendInstructionIntoCalledComputation(
         CHECK_OK(old_gte->ReplaceAllUsesWith(new_gte));
         to_be_removed.push_back(old_gte);
       }
-      for (auto old_gte : to_be_removed) {
+      for (HloInstruction* old_gte : to_be_removed) {
         CHECK_OK(parent()->RemoveInstruction(old_gte));
       }
     } else {
@@ -2407,7 +2902,7 @@ HloCallableInstruction::GetOrCloneCalledComputations(
   HloModule* module = context != nullptr ? context->module() : GetModule();
   absl::InlinedVector<HloComputation*, 1> new_called_computations;
   const std::string& suffix = context != nullptr ? context->suffix() : "clone";
-  for (auto* comp : called_computations()) {
+  for (HloComputation* comp : called_computations()) {
     HloComputation* new_custom_call_computation = nullptr;
     if (context != nullptr) {
       new_custom_call_computation = context->FindComputation(comp);
@@ -2477,7 +2972,7 @@ void HloFusionInstruction::ToProto(HloInstructionProto* proto) const {
   HloInstruction::ToProto(proto);
   *proto->mutable_fusion_kind() = std::string(xla::ToString(fusion_kind()));
   for (const auto& pair : output_to_operand_aliasing()) {
-    auto aliasing = proto->add_output_operand_aliasing();
+    auto* aliasing = proto->add_output_operand_aliasing();
     aliasing->set_operand_index(pair.second.first);
     for (int64_t index : pair.first) {
       aliasing->add_output_shape_index(index);
@@ -2493,12 +2988,11 @@ void HloFusionInstruction::ToProto(HloInstructionProto* proto) const {
 bool HloFusionInstruction::IsElementwiseImpl(
     const std::optional<int64_t>& operand_idx) const {
   if (!operand_idx.has_value()) {
-    for (auto* fused : fused_instructions()) {
-      if (fused->opcode() != HloOpcode::kParameter && !fused->IsElementwise()) {
-        return false;
-      }
-    }
-    return true;
+    return absl::c_all_of(fused_instructions(),
+                          [](const HloInstruction* fused) {
+                            return fused->opcode() == HloOpcode::kParameter ||
+                                   fused->IsElementwise();
+                          });
   }
   // A loop-fusion is elementwise on an operand if all operations (computed
   // using BFS) between the operand and the fused root are elementwise.
@@ -2511,7 +3005,7 @@ bool HloFusionInstruction::IsElementwiseImpl(
     worklist.pop_front();
     for (HloInstruction* user : operand->users()) {
       CHECK_GE(user->unique_id(), 0);
-      if (ContainsKey(visited, user)) {
+      if (visited.contains(user)) {
         continue;
       }
       if (user->IsElementwise() ||
@@ -2547,7 +3041,7 @@ void HloFusionInstruction::MergeFusionInstruction(
                                 ->MakeInstructionPostOrder();
   for (auto fused_it = fused_instructions.rbegin();
        fused_it != fused_instructions.rend(); ++fused_it) {
-    auto fused_instruction = *fused_it;
+    HloInstruction* fused_instruction = *fused_it;
     if (fused_instruction->opcode() == HloOpcode::kParameter) {
       CHECK_OK(
           fused_instruction->ReplaceAllUsesWith(cloned_fusion->mutable_operand(
@@ -2586,7 +3080,7 @@ void HloFusionInstruction::MergeFusionInstruction(
   // we remove it from the closed fusion node. This is so that we don't add
   // extra users to the producer of that instruction (we use user count to
   // decide if a side-effectful instruction is fusible).
-  for (auto& instruction : unfused_instructions) {
+  for (HloInstruction* instruction : unfused_instructions) {
     auto* fused = FuseInstruction(instruction);
     CHECK_OK(instruction->ReplaceAllUsesWith(fused));
     CHECK_OK(instruction->parent()->RemoveInstruction(instruction));
@@ -2610,14 +3104,16 @@ void HloFusionInstruction::MergeFusionInstructionIntoMultiOutput(
   std::vector<HloInstruction*> unfused_instructions;
   absl::flat_hash_set<const HloInstruction*> new_roots;
   std::vector<std::pair<HloInstruction*, int64_t>> old_fusion_outputs;
-  auto computation_to_merge =
+  HloComputation* computation_to_merge =
       instruction_to_merge->fused_instructions_computation();
-  for (auto fused_instruction :
+  for (HloInstruction* fused_instruction :
        computation_to_merge->MakeInstructionPostOrder()) {
     if (fused_instruction->opcode() == HloOpcode::kParameter) {
-      InsertOrDie(&old_to_new, fused_instruction,
-                  instruction_to_merge->mutable_operand(
-                      fused_instruction->parameter_number()));
+      CHECK(old_to_new
+                .insert({fused_instruction,
+                         instruction_to_merge->mutable_operand(
+                             fused_instruction->parameter_number())})
+                .second);
       continue;
     }
     // If 'instruction_to_merge' is a multi-output fusion, we need to skip the
@@ -2630,13 +3126,10 @@ void HloFusionInstruction::MergeFusionInstructionIntoMultiOutput(
         old_fusion_outputs.emplace_back(
             fused_instruction->mutable_operand(user->tuple_index()),
             user->tuple_index());
-        bool has_outside_user = false;
-        for (HloInstruction* gte_user : user->users()) {
-          if (gte_user != this) {
-            has_outside_user = true;
-            break;
-          }
-        }
+        const bool has_outside_user = absl::c_any_of(
+            user->users(), [this](const HloInstruction* gte_user) {
+              return gte_user != this;
+            });
         if (!has_outside_user && !user->IsRoot()) {
           continue;
         }
@@ -2654,21 +3147,30 @@ void HloFusionInstruction::MergeFusionInstructionIntoMultiOutput(
     for (HloInstruction* new_operand : fused_instruction->mutable_operands()) {
       new_operands.push_back(FindOrDie(old_to_new, new_operand));
     }
-    auto cloned_instruction =
+    HloInstruction* cloned_instruction =
         parent()->AddInstruction(fused_instruction->CloneWithNewOperands(
             fused_instruction->shape(), new_operands, /*suffix=*/"clone"));
     unfused_instructions.push_back(cloned_instruction);
-    InsertOrDie(&old_to_new, fused_instruction, cloned_instruction);
+    CHECK(old_to_new.emplace(fused_instruction, cloned_instruction).second);
   }
+  auto relay_and_drop_control_deps = [this](HloInstruction* instr) {
+    if (instr->HasControlDependencies()) {
+      CHECK_OK(instr->RemoveControlDependencyTo(this));
+      CHECK_OK(this->RemoveControlDependencyTo(instr));
+      CHECK_OK(this->CopyAllControlDepsFrom(instr));
+      CHECK_OK(instr->DropAllControlDeps());
+    }
+  };
   if (instruction_to_merge->IsMultiOutputFusion()) {
     for (auto [old_root, tuple_index] : old_fusion_outputs) {
-      auto new_root = FindOrDie(old_to_new, old_root);
+      HloInstruction* new_root = FindOrDie(old_to_new, old_root);
       // Replace the get-tuple-element op on 'instruction_to_merge' referencing
       // the same tuple index as 'old_root' with 'new_root'.
       for (HloInstruction* gte : instruction_to_merge->users()) {
         if (gte->opcode() == HloOpcode::kGetTupleElement &&
             gte->tuple_index() == tuple_index) {
           CHECK_OK(gte->ReplaceAllUsesWith(new_root));
+          relay_and_drop_control_deps(gte);
           CHECK_OK(gte->parent()->RemoveInstruction(gte));
         }
       }
@@ -2687,9 +3189,10 @@ void HloFusionInstruction::MergeFusionInstructionIntoMultiOutput(
     new_roots.insert(unfused_root);
     CHECK_OK(instruction_to_merge->ReplaceAllUsesWith(unfused_root));
   }
+  relay_and_drop_control_deps(instruction_to_merge);
   CHECK_OK(
       instruction_to_merge->parent()->RemoveInstruction(instruction_to_merge));
-  if (GetModule() && remove_computation) {
+  if (GetModule() != nullptr && remove_computation) {
     CHECK_OK(GetModule()->RemoveEmbeddedComputation(computation_to_merge));
   }
   for (int64_t i = unfused_instructions.size() - 1; i >= 0; --i) {
@@ -2802,7 +3305,18 @@ absl::Status HloFusionInstruction::DeduplicateFusionOperands() {
   }
   ABSL_RETURN_IF_ERROR(fused_instructions_computation()
                       ->RemoveUnusedParametersFromFusedComputation());
+  // Keep every aliasing entry on the operand it names.
+  auto aliasing = output_to_operand_aliasing();
+  std::vector<const HloInstruction*> aliased_operands;
+  aliased_operands.reserve(aliasing.size());
+  for (const auto& entry : aliasing) {
+    aliased_operands.push_back(operand(entry.second.first));
+  }
   RemoveOperandsAtAscendingIndices(operands_to_remove);
+  for (int64_t i = 0; i < aliasing.size(); ++i) {
+    aliasing[i].second.first = operand_index(aliased_operands[i]);
+  }
+  set_output_to_operand_aliasing(std::move(aliasing));
   return absl::OkStatus();
 }
 
@@ -2850,23 +3364,17 @@ HloCallInstruction::HloCallInstruction(
 
 HloCallInstruction::HloCallInstruction(const Shape& shape,
                                        HloInstruction* decomposition_root,
-                                       absl::string_view name,
-                                       absl::string_view attributes,
+                                       const std::string& name,
+                                       const std::string& attributes,
                                        int64_t version)
     : HloCallableInstruction(HloOpcode::kCall, shape, name, attributes,
                              version) {
   CHECK(decomposition_root != nullptr);
   SetAndSanitizeName(HloOpcodeString(opcode()));
 
-  FrontendAttributes frontend_attributes;
-  frontend_attributes.mutable_map()->insert(
-      {"composite.name", std::string(name)});
-  frontend_attributes.mutable_map()->insert(
-      {"composite.attributes", std::string(attributes)});
-  frontend_attributes.mutable_map()->insert(
-      {"composite.version", std::to_string(version)});
-
-  add_frontend_attributes(frontend_attributes);
+  add_frontend_attribute("composite.name", name);
+  add_frontend_attribute("composite.attributes", attributes);
+  add_frontend_attribute("composite.version", std::to_string(version));
   set_is_composite(true);
   set_metadata(decomposition_root->metadata());
   CloneAndAppendInstructionIntoCalledComputation(decomposition_root);
@@ -2874,19 +3382,13 @@ HloCallInstruction::HloCallInstruction(const Shape& shape,
 
 HloCallInstruction::HloCallInstruction(
     const Shape& shape, absl::Span<HloInstruction* const> operands,
-    HloComputation* decomposition, absl::string_view name,
-    absl::string_view attributes, int64_t version)
+    HloComputation* decomposition, const std::string& name,
+    const std::string& attributes, int64_t version)
     : HloCallableInstruction(HloOpcode::kCall, shape, operands, decomposition,
                              name, attributes, version) {
-  FrontendAttributes frontend_attributes;
-  frontend_attributes.mutable_map()->insert(
-      {"composite.name", std::string(name)});
-  frontend_attributes.mutable_map()->insert(
-      {"composite.attributes", std::string(attributes)});
-  frontend_attributes.mutable_map()->insert(
-      {"composite.version", std::to_string(version)});
-
-  add_frontend_attributes(frontend_attributes);
+  add_frontend_attribute("composite.name", name);
+  add_frontend_attribute("composite.attributes", attributes);
+  add_frontend_attribute("composite.version", std::to_string(version));
   set_is_composite(true);
 }
 
@@ -3079,7 +3581,7 @@ HloReducePrecisionInstruction::CloneWithNewOperandsImpl(
 
 HloInfeedInstruction::HloInfeedInstruction(const Shape& infeed_shape,
                                            HloInstruction* token_operand,
-                                           absl::string_view config)
+                                           const std::string& config)
     : HloInstruction(HloOpcode::kInfeed,
                      ShapeUtil::MakeTupleShape(
                          {infeed_shape, ShapeUtil::MakeTokenShape()})),
@@ -3165,11 +3667,13 @@ std::unique_ptr<HloInstruction> HloOutfeedInstruction::CloneWithNewOperandsImpl(
 }
 
 HloConvolutionInstruction::HloConvolutionInstruction(
-    const Shape& shape, HloInstruction* lhs, HloInstruction* rhs,
+    const Shape& shape, absl::Span<HloInstruction* const> operands,
     int64_t feature_group_count, int64_t batch_group_count,
     const Window& window, const ConvolutionDimensionNumbers& dimension_numbers,
     const PrecisionConfig& precision_config,
-    const SparsityConfig& sparsity_config, ConvolutionKind convolution_kind)
+    const SparsityConfig& sparsity_config,
+    const BlockScalingConfig& block_scaling_config,
+    ConvolutionKind convolution_kind)
     : HloInstruction(HloOpcode::kConvolution, shape),
       feature_group_count_(feature_group_count),
       batch_group_count_(batch_group_count),
@@ -3177,6 +3681,7 @@ HloConvolutionInstruction::HloConvolutionInstruction(
       convolution_dimension_numbers_(dimension_numbers),
       precision_config_(precision_config),
       sparsity_config_(sparsity_config),
+      block_scaling_config_(block_scaling_config),
       convolution_kind_(convolution_kind) {
   if (window_util::HasBaseDilation(window)) {
     SetAndSanitizeName(StrCat(name(), "-base-dilated"));
@@ -3184,8 +3689,9 @@ HloConvolutionInstruction::HloConvolutionInstruction(
   if (window_util::HasWindowDilation(window)) {
     SetAndSanitizeName(StrCat(name(), "-window-dilated"));
   }
-  AppendOperand(lhs);
-  AppendOperand(rhs);
+  for (HloInstruction* operand : operands) {
+    AppendOperand(operand);
+  }
 }
 
 std::string HloConvolutionInstruction::ToCategory() const {
@@ -3211,6 +3717,7 @@ void HloConvolutionInstruction::ToProto(HloInstructionProto* proto) const {
     proto->set_conv_kind(convolution_kind_);
   }
   *proto->mutable_sparsity_config() = sparsity_config_;
+  *proto->mutable_block_scaling_config() = block_scaling_config_;
 }
 
 void HloConvolutionInstruction::PrintExtraAttributesImpl(
@@ -3251,6 +3758,13 @@ void HloConvolutionInstruction::PrintExtraAttributesImpl(
       printer->Append("}");
     });
   }
+  if (block_scaling_config_.has_lhs() || block_scaling_config_.has_rhs()) {
+    printer.Next([this](Printer* printer) {
+      printer->Append("block_scaling_config={");
+      printer->Append(BlockScalingConfigToString(block_scaling_config_));
+      printer->Append("}");
+    });
+  }
 }
 
 bool HloConvolutionInstruction::IdenticalSlowPath(
@@ -3273,21 +3787,22 @@ bool HloConvolutionInstruction::IdenticalSlowPath(
          protobuf_util::HaveSameSerialization(
              convolution_dimension_numbers(),
              casted_other.convolution_dimension_numbers()) &&
-         protobuf_util::HaveSameSerialization(
-             precision_config(), casted_other.precision_config()) &&
+         PrecisionConfigsIdentical(precision_config(),
+                                   casted_other.precision_config()) &&
          protobuf_util::HaveSameSerialization(sparsity_config(),
-                                              casted_other.sparsity_config());
+                                              casted_other.sparsity_config()) &&
+         protobuf_util::HaveSameSerialization(
+             block_scaling_config(), casted_other.block_scaling_config());
 }
 
 std::unique_ptr<HloInstruction>
 HloConvolutionInstruction::CloneWithNewOperandsImpl(
     const Shape& shape, absl::Span<HloInstruction* const> new_operands,
     HloCloneContext* context) const {
-  CHECK_EQ(new_operands.size(), 2);
   return std::make_unique<HloConvolutionInstruction>(
-      shape, new_operands[0], new_operands[1], feature_group_count_,
-      batch_group_count_, window(), convolution_dimension_numbers_,
-      precision_config_, sparsity_config_, convolution_kind_);
+      shape, new_operands, feature_group_count_, batch_group_count_, window(),
+      convolution_dimension_numbers_, precision_config_, sparsity_config_,
+      block_scaling_config_, convolution_kind_);
 }
 
 HloReduceWindowInstruction::HloReduceWindowInstruction(
@@ -3505,11 +4020,11 @@ void HloCustomCallInstruction::ToProto(HloInstructionProto* proto) const {
     }
   }
   proto->set_custom_call_has_side_effect(custom_call_has_side_effect_);
-  if (literal_) {
+  if (literal_.has_value()) {
     *proto->mutable_literal() = literal_->ToProto();
   }
   for (const auto& pair : output_to_operand_aliasing()) {
-    auto aliasing = proto->add_output_operand_aliasing();
+    auto* aliasing = proto->add_output_operand_aliasing();
     aliasing->set_operand_index(pair.second.first);
     for (int64_t index : pair.first) {
       aliasing->add_output_shape_index(index);
@@ -3580,7 +4095,7 @@ void HloCustomCallInstruction::PrintExtraAttributesImpl(
       printer->Append("custom_call_has_side_effect=true");
     });
   }
-  if (literal_) {
+  if (literal_.has_value()) {
     printer.Next([this](Printer* printer) {
       printer->Append("literal=");
       literal_->PrintWithLayoutOneline(printer);
@@ -3661,19 +4176,14 @@ bool HloCustomCallInstruction::IdenticalSlowPath(
       casted_other.output_to_operand_aliasing()) {
     return false;
   }
-  if (!protobuf_util::HaveSameSerialization(precision_config(),
-                                            casted_other.precision_config())) {
+  if (!PrecisionConfigsIdentical(precision_config(),
+                                 casted_other.precision_config())) {
     return false;
   }
 
-  if (called_computations().size() != other.called_computations().size()) {
+  if (!absl::c_equal(called_computations(), other.called_computations(),
+                     eq_computations)) {
     return false;
-  }
-  for (int64_t i = 0; i < called_computations().size(); ++i) {
-    if (!eq_computations(called_computations()[i],
-                         other.called_computations()[i])) {
-      return false;
-    }
   }
   if (custom_call_schedule_ != casted_other.custom_call_schedule()) {
     return false;
@@ -3847,12 +4357,12 @@ HloGatherInstruction::HloGatherInstruction(
     const GatherDimensionNumbers& gather_dim_numbers,
     absl::Span<const int64_t> slice_sizes, bool indices_are_sorted)
     : HloInstruction(HloOpcode::kGather, shape),
+      gather_dimension_numbers_(
+          std::make_unique<GatherDimensionNumbers>(gather_dim_numbers)),
+      gather_slice_sizes_(slice_sizes.begin(), slice_sizes.end()),
       indices_are_sorted_(indices_are_sorted) {
   AppendOperand(operand);
   AppendOperand(start_indices);
-  gather_dimension_numbers_ =
-      std::make_unique<GatherDimensionNumbers>(gather_dim_numbers);
-  absl::c_copy(slice_sizes, std::back_inserter(gather_slice_sizes_));
 }
 
 /*static*/ std::string HloGatherInstruction::GatherDimensionNumbersToString(
@@ -3961,6 +4471,8 @@ HloScatterInstruction::HloScatterInstruction(
     const ScatterDimensionNumbers& scatter_dim_numbers, bool indices_are_sorted,
     bool unique_indices)
     : HloInstruction(HloOpcode::kScatter, shape),
+      scatter_dimension_numbers_(
+          std::make_unique<ScatterDimensionNumbers>(scatter_dim_numbers)),
       indices_are_sorted_(indices_are_sorted),
       unique_indices_(unique_indices) {
   mutable_operands().reserve(args.size());
@@ -3968,8 +4480,6 @@ HloScatterInstruction::HloScatterInstruction(
     AppendOperand(arg);
   }
   AppendComputation(update_computation);
-  scatter_dimension_numbers_ =
-      std::make_unique<ScatterDimensionNumbers>(scatter_dim_numbers);
 }
 
 /*static*/ std::string HloScatterInstruction::ScatterDimensionNumbersToString(
@@ -4106,17 +4616,30 @@ HloDotInstruction::HloDotInstruction(
     const Shape& shape, HloInstruction* lhs, HloInstruction* rhs,
     const DotDimensionNumbers& dimension_numbers,
     const PrecisionConfig& precision_config)
+    : HloDotInstruction(shape, {lhs, rhs}, dimension_numbers, precision_config,
+                        SparsityConfig(), BlockScalingConfig()) {}
+
+HloDotInstruction::HloDotInstruction(
+    const Shape& shape, absl::Span<HloInstruction* const> operands,
+    const DotDimensionNumbers& dimension_numbers,
+    const PrecisionConfig& precision_config,
+    const SparsityConfig& sparsity_config,
+    const BlockScalingConfig& block_scaling_config)
     : HloInstruction(HloOpcode::kDot, shape),
       dot_dimension_numbers_(dimension_numbers),
-      precision_config_(precision_config) {
-  AppendOperand(lhs);
-  AppendOperand(rhs);
+      precision_config_(precision_config),
+      sparsity_config_(sparsity_config),
+      block_scaling_config_(block_scaling_config) {
+  CHECK_GE(operands.size(), 2);
+  AppendOperands(operands);
 }
 
 void HloDotInstruction::ToProto(HloInstructionProto* proto) const {
   HloInstruction::ToProto(proto);
   *proto->mutable_dot_dimension_numbers() = dot_dimension_numbers_;
   *proto->mutable_precision_config() = precision_config_;
+  *proto->mutable_sparsity_config() = sparsity_config_;
+  *proto->mutable_block_scaling_config() = block_scaling_config_;
 }
 
 void HloDotInstruction::PrintExtraAttributesImpl(
@@ -4125,6 +4648,25 @@ void HloDotInstruction::PrintExtraAttributesImpl(
     printer->Append(DotDimensionNumbersToString(dot_dimension_numbers_));
   });
   PrintPrecisionConfig(printer, precision_config_);
+  auto print_config = [&printer](absl::string_view name,
+                                 const std::string& config) {
+    printer.Next(
+        [&](Printer* p) { p->Append(absl::StrCat(name, "={", config, "}")); });
+  };
+  if (sparsity_config_.has_lhs() || sparsity_config_.has_rhs()) {
+    print_config("sparsity_config", SparsityConfigToString(sparsity_config_));
+  }
+  if (block_scaling_config_.has_lhs() || block_scaling_config_.has_rhs()) {
+    print_config("block_scaling_config",
+                 BlockScalingConfigToString(block_scaling_config_));
+  }
+}
+
+void HloDotInstruction::HashAdditionalAttributes(absl::HashState h) const {
+  h = absl::HashState::combine(
+      std::move(h),
+      protobuf_util::ProtobufHashBySerialization(dot_dimension_numbers()));
+  HashPrecisionConfig(std::move(h), precision_config());
 }
 
 bool HloDotInstruction::IdenticalSlowPath(
@@ -4134,17 +4676,103 @@ bool HloDotInstruction::IdenticalSlowPath(
   const auto& casted_other = static_cast<const HloDotInstruction&>(other);
   return protobuf_util::HaveSameSerialization(
              dot_dimension_numbers(), casted_other.dot_dimension_numbers()) &&
-         protobuf_util::HaveSameSerialization(precision_config(),
-                                              casted_other.precision_config());
+         PrecisionConfigsIdentical(precision_config(),
+                                   casted_other.precision_config()) &&
+         protobuf_util::HaveSameSerialization(sparsity_config(),
+                                              casted_other.sparsity_config()) &&
+         protobuf_util::HaveSameSerialization(
+             block_scaling_config(), casted_other.block_scaling_config());
 }
 
 std::unique_ptr<HloInstruction> HloDotInstruction::CloneWithNewOperandsImpl(
     const Shape& shape, absl::Span<HloInstruction* const> new_operands,
     HloCloneContext* context) const {
-  CHECK_EQ(new_operands.size(), 2);
+  CHECK_GE(new_operands.size(), 2);
   return std::make_unique<HloDotInstruction>(
-      shape, new_operands[0], new_operands[1], dot_dimension_numbers_,
-      precision_config_);
+      shape, new_operands, dot_dimension_numbers_, precision_config_,
+      sparsity_config_, block_scaling_config_);
+}
+
+HloDotGeneralInstruction::HloDotGeneralInstruction(
+    const Shape& shape, absl::Span<HloInstruction* const> operands,
+    const DotDimensionNumbers& dimension_numbers,
+    const PrecisionConfig& precision_config,
+    const SparsityConfig& sparsity_config,
+    const BlockScalingConfig& block_scaling_config)
+    : HloInstruction(HloOpcode::kDotGeneral, shape),
+      dot_dimension_numbers_(dimension_numbers),
+      precision_config_(precision_config),
+      sparsity_config_(sparsity_config),
+      block_scaling_config_(block_scaling_config) {
+  CHECK_GE(operands.size(), 2);
+  AppendOperands(operands);
+}
+
+void HloDotGeneralInstruction::ToProto(HloInstructionProto* proto) const {
+  HloInstruction::ToProto(proto);
+  *proto->mutable_dot_dimension_numbers() = dot_dimension_numbers_;
+  *proto->mutable_precision_config() = precision_config_;
+  *proto->mutable_sparsity_config() = sparsity_config_;
+  *proto->mutable_block_scaling_config() = block_scaling_config_;
+}
+
+void HloDotGeneralInstruction::PrintExtraAttributesImpl(
+    AttributePrinter& printer, const HloPrintOptions& options) const {
+  printer.Next([this](Printer* printer) {
+    printer->Append(DotDimensionNumbersToString(dot_dimension_numbers_));
+  });
+  PrintPrecisionConfig(printer, precision_config_);
+  if (sparsity_config_.has_lhs() || sparsity_config_.has_rhs()) {
+    printer.Next([this](Printer* printer) {
+      printer->Append(absl::StrCat(
+          "sparsity_config={", SparsityConfigToString(sparsity_config_), "}"));
+    });
+  }
+  if (block_scaling_config_.has_lhs() || block_scaling_config_.has_rhs()) {
+    printer.Next([this](Printer* printer) {
+      printer->Append(
+          absl::StrCat("block_scaling_config={",
+                       BlockScalingConfigToString(block_scaling_config_), "}"));
+    });
+  }
+}
+
+void HloDotGeneralInstruction::HashAdditionalAttributes(
+    absl::HashState h) const {
+  h = absl::HashState::combine(
+      std::move(h),
+      protobuf_util::ProtobufHashBySerialization(dot_dimension_numbers()));
+  h = HashPrecisionConfig(std::move(h), precision_config());
+  absl::HashState::combine(
+      std::move(h),
+      protobuf_util::ProtobufHashBySerialization(sparsity_config()),
+      protobuf_util::ProtobufHashBySerialization(block_scaling_config()));
+}
+
+bool HloDotGeneralInstruction::IdenticalSlowPath(
+    const HloInstruction& other,
+    absl::FunctionRef<bool(const HloComputation*, const HloComputation*)>
+        eq_computations) const {
+  const auto& casted_other =
+      static_cast<const HloDotGeneralInstruction&>(other);
+  return protobuf_util::HaveSameSerialization(
+             dot_dimension_numbers(), casted_other.dot_dimension_numbers()) &&
+         PrecisionConfigsIdentical(precision_config(),
+                                   casted_other.precision_config()) &&
+         protobuf_util::HaveSameSerialization(sparsity_config(),
+                                              casted_other.sparsity_config()) &&
+         protobuf_util::HaveSameSerialization(
+             block_scaling_config(), casted_other.block_scaling_config());
+}
+
+std::unique_ptr<HloInstruction>
+HloDotGeneralInstruction::CloneWithNewOperandsImpl(
+    const Shape& shape, absl::Span<HloInstruction* const> new_operands,
+    HloCloneContext* context) const {
+  CHECK_GE(new_operands.size(), 2);
+  return std::make_unique<HloDotGeneralInstruction>(
+      shape, new_operands, dot_dimension_numbers_, precision_config_,
+      sparsity_config_, block_scaling_config_);
 }
 
 HloRaggedDotInstruction::HloRaggedDotInstruction(
@@ -4184,8 +4812,8 @@ bool HloRaggedDotInstruction::IdenticalSlowPath(
   return protobuf_util::HaveSameSerialization(
              ragged_dot_dimension_numbers(),
              casted_other.ragged_dot_dimension_numbers()) &&
-         protobuf_util::HaveSameSerialization(precision_config(),
-                                              casted_other.precision_config());
+         PrecisionConfigsIdentical(precision_config(),
+                                   casted_other.precision_config());
 }
 
 std::unique_ptr<HloInstruction>
@@ -4233,8 +4861,8 @@ bool HloScaledDotInstruction::IdenticalSlowPath(
   const auto& casted_other = static_cast<const HloScaledDotInstruction&>(other);
   return protobuf_util::HaveSameSerialization(
              dot_dimension_numbers(), casted_other.dot_dimension_numbers()) &&
-         protobuf_util::HaveSameSerialization(precision_config(),
-                                              casted_other.precision_config());
+         PrecisionConfigsIdentical(precision_config(),
+                                   casted_other.precision_config());
 }
 
 std::unique_ptr<HloInstruction>
@@ -4245,64 +4873,6 @@ HloScaledDotInstruction::CloneWithNewOperandsImpl(
   return std::make_unique<HloScaledDotInstruction>(
       shape, new_operands[0], new_operands[1], new_operands[2], new_operands[3],
       dot_dimension_numbers_, precision_config_);
-}
-
-HloDomainInstruction::HloDomainInstruction(
-    const Shape& shape, HloInstruction* operand,
-    std::unique_ptr<DomainMetadata> operand_side_metadata,
-    std::unique_ptr<DomainMetadata> user_side_metadata)
-    : HloInstruction(HloOpcode::kDomain, shape),
-      operand_side_metadata_(std::move(operand_side_metadata)),
-      user_side_metadata_(std::move(user_side_metadata)) {
-  AppendOperand(operand);
-}
-
-void HloDomainInstruction::PrintExtraAttributesImpl(
-    AttributePrinter& printer, const HloPrintOptions& options) const {
-  if (operand_side_metadata_ != nullptr && user_side_metadata_ != nullptr) {
-    printer.Next([this](Printer* printer) {
-      AppendCat(printer, "domain={kind=\"", operand_side_metadata_->Kind(),
-                "\", entry=");
-      AppendCat(printer, user_side_metadata_->ToString(),
-                ", exit=", operand_side_metadata_->ToString(), "}");
-    });
-  }
-}
-
-bool HloDomainInstruction::IdenticalSlowPath(
-    const HloInstruction& other,
-    absl::FunctionRef<bool(const HloComputation*, const HloComputation*)>
-        eq_computations) const {
-  const auto& casted_other = static_cast<const HloDomainInstruction&>(other);
-  return operand_side_metadata().Matches(
-             casted_other.operand_side_metadata()) &&
-         user_side_metadata().Matches(casted_other.user_side_metadata());
-}
-
-std::unique_ptr<HloInstruction> HloDomainInstruction::CloneWithNewOperandsImpl(
-    const Shape& shape, absl::Span<HloInstruction* const> new_operands,
-    HloCloneContext* context) const {
-  CHECK_EQ(new_operands.size(), 1);
-  return std::make_unique<HloDomainInstruction>(shape, new_operands[0],
-                                                operand_side_metadata_->Clone(),
-                                                user_side_metadata_->Clone());
-}
-
-void HloDomainInstruction::ToProto(HloInstructionProto* proto) const {
-  HloInstruction::ToProto(proto);
-  auto operand_side_sharding =
-      dynamic_cast<const ShardingMetadata*>(operand_side_metadata_.get());
-  if (operand_side_sharding && operand_side_sharding->sharding() != nullptr) {
-    *proto->mutable_domain_entry_sharding() =
-        operand_side_sharding->sharding()->ToProto();
-  }
-
-  auto user_side_sharding =
-      dynamic_cast<const ShardingMetadata*>(user_side_metadata_.get());
-  if (user_side_sharding && user_side_sharding->sharding() != nullptr) {
-    *proto->mutable_domain_exit_sharding() =
-        user_side_sharding->sharding()->ToProto();
-  }
 }
 
 HloGetDimensionSizeInstruction::HloGetDimensionSizeInstruction(

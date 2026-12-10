@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -33,14 +34,17 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
+#include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/ir/dfs_hlo_visitor.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction_utils.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/utils/hlo_stack_trace.h"
+#include "xla/service/buffer_value.h"
 #include "xla/service/hlo_buffer.h"
 #include "xla/service/hlo_value.h"
 #include "xla/shape.h"
@@ -50,13 +54,128 @@ namespace xla {
 /*static*/
 absl::StatusOr<std::unique_ptr<HloLiveRange>> HloLiveRange::Run(
     const HloSchedule& schedule, const HloAliasAnalysis& alias_analysis,
-    const HloComputation* computation, bool module_scoped_analysis) {
+    const HloComputation* computation, bool module_scoped_analysis,
+    absl::flat_hash_set<absl::string_view> execution_threads) {
   std::unique_ptr<HloLiveRange> hlo_live_range(
-      new HloLiveRange(schedule, alias_analysis, module_scoped_analysis));
+      new HloLiveRange(schedule, alias_analysis, module_scoped_analysis,
+                       std::move(execution_threads)));
   ABSL_RETURN_IF_ERROR(hlo_live_range->FlattenSchedule(*computation));
   hlo_live_range->CalculateBufferStartEndMap();
   hlo_live_range->NormalizeAliasedBuffers();
   return hlo_live_range;
+}
+
+/*static*/
+std::vector<const HloValue*> HloLiveRange::GetValuesDefined(
+    const HloInstruction* instruction, const HloDataflowAnalysis& dataflow) {
+  std::vector<const HloValue*> values;
+  const auto& value_set_tree = dataflow.GetInstructionValueSet(instruction);
+  for (const auto& entry : value_set_tree) {
+    if (dataflow.ValueIsDefinedAt(instruction, entry.first)) {
+      values.push_back(&dataflow.GetValueDefinedAt(instruction, entry.first));
+    }
+  }
+  return values;
+}
+
+/*static*/
+std::vector<const HloBuffer*> HloLiveRange::GetBuffersDefined(
+    const HloInstruction* instruction, const HloAliasAnalysis& alias_analysis) {
+  std::vector<const HloBuffer*> buffers;
+  absl::flat_hash_set<const HloBuffer*> seen;
+  for (const HloValue* value :
+       GetValuesDefined(instruction, alias_analysis.dataflow_analysis())) {
+    const HloBuffer* buffer = &alias_analysis.GetBufferContainingValue(*value);
+    if (seen.insert(buffer).second) {
+      buffers.push_back(buffer);
+    }
+  }
+  return buffers;
+}
+
+/*static*/
+int64_t HloLiveRange::GetBytesDefined(
+    const HloInstruction* instruction, const HloAliasAnalysis& alias_analysis,
+    const BufferValue::SizeFunction& size_fn) {
+  if (instruction->opcode() == HloOpcode::kParameter) {
+    return 0;
+  }
+  int64_t bytes = 0;
+  for (const HloBuffer* buffer :
+       GetBuffersDefined(instruction, alias_analysis)) {
+    if (buffer->IsHeapPressureImpacting()) {
+      bytes += buffer->ComputeSize(size_fn);
+    }
+  }
+  return bytes;
+}
+
+/*static*/
+std::vector<const HloBuffer*> HloLiveRange::GetBuffersUsed(
+    const HloInstruction* instruction, const HloAliasAnalysis& alias_analysis) {
+  std::vector<const HloBuffer*> buffers;
+  absl::flat_hash_set<const HloBuffer*> seen;
+  const auto& dataflow = alias_analysis.dataflow_analysis();
+  for (const HloInstruction* operand : instruction->operands()) {
+    HloValueSet value_set = dataflow.GetFlattenedValueSet(operand);
+    for (const HloValue* value : value_set.values()) {
+      const HloBuffer* buffer =
+          &alias_analysis.GetBufferContainingValue(*value);
+      if (seen.insert(buffer).second) {
+        buffers.push_back(buffer);
+      }
+    }
+  }
+  return buffers;
+}
+
+/*static*/
+int32_t HloLiveRange::GetTotalUsers(const HloBuffer& buffer,
+                                    const HloComputation* computation) {
+  int32_t total = 0;
+  for (const HloValue* value : buffer.values()) {
+    for (const HloUse& use : value->GetUses()) {
+      if (computation == nullptr || use.instruction->parent() == computation) {
+        ++total;
+      }
+    }
+  }
+  return total;
+}
+
+/*static*/
+int64_t HloLiveRange::GetParameterBytesAtStart(
+    const HloComputation& computation, const HloAliasAnalysis& alias_analysis,
+    const BufferValue::SizeFunction& size_fn) {
+  int64_t bytes = 0;
+  absl::flat_hash_set<const HloBuffer*> seen;
+  for (const HloInstruction* param : computation.parameter_instructions()) {
+    for (const HloBuffer* buffer : GetBuffersDefined(param, alias_analysis)) {
+      if (seen.insert(buffer).second && buffer->IsHeapPressureImpacting()) {
+        bytes += buffer->ComputeSize(size_fn);
+      }
+    }
+  }
+  return bytes;
+}
+
+/*static*/
+bool HloLiveRange::BufferLivesOut(const HloBuffer& buffer,
+                                  const HloAliasAnalysis& alias_analysis,
+                                  const HloComputation* computation) {
+  if (alias_analysis.BufferLivesOut(buffer)) {
+    return true;
+  }
+  if (computation != nullptr) {
+    for (const HloValue* value : buffer.values()) {
+      for (const HloUse& use : value->GetUses()) {
+        if (use.instruction->parent() != computation) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 void HloLiveRange::NormalizeAliasedBuffers() {
@@ -92,6 +211,10 @@ void HloLiveRange::NormalizeAliasedBuffers() {
 // number of each instruction in the schedule.
 absl::Status HloLiveRange::FlattenSchedule(
     const HloComputation& computation, const HloComputation* async_context) {
+  if (!HloInstruction::IsThreadIncluded(computation.execution_thread(),
+                                        execution_threads_)) {
+    return absl::OkStatus();
+  }
   auto it = schedule_.sequences().find(computation.unique_id());
   if (it == schedule_.sequences().end()) {
     total_order_scheduled_ = false;
@@ -197,18 +320,22 @@ HloLiveRange::LogicalTime HloLiveRange::GetLastUsageTime(
     // by call operation itself, and rely on the last usage time inferred from
     // the operations in the called computation.
     if (module_scoped_analysis_ && used->opcode() == HloOpcode::kCall) {
-      continue;
+      if (computation_span_times_.contains(used->to_apply())) {
+        continue;
+      }
     }
 
     // As an optimization, we deem a while's init value's live range ends as
     // soon as the loop body starts. This optimization is only applicable in
     // module scoped mode.
     if (module_scoped_analysis_ && used->opcode() == HloOpcode::kWhile) {
-      // The current live range is at the end of the while, move it to
-      // the beginning of the body.
-      used = used->while_body()->parameter_instruction(0);
-      VLOG(1) << "Moved value " << value.ToShortString()
-              << " to while param: " << used->ToString();
+      if (computation_span_times_.contains(used->while_body())) {
+        // The current live range is at the end of the while, move it to
+        // the beginning of the body.
+        used = used->while_body()->parameter_instruction(0);
+        VLOG(1) << "Moved value " << value.ToShortString()
+                << " to while param: " << used->ToString();
+      }
     }
 
     // It's possible that we didn't track the instruction `used`. This
@@ -223,70 +350,195 @@ HloLiveRange::LogicalTime HloLiveRange::GetLastUsageTime(
   return end_time;
 }
 
+namespace {
+
+// Returns true if `position` is an output subshape `{1, ...}` on an
+// async-start or async-update instruction.
+bool IsAsyncOutputPosition(const HloPosition& position) {
+  const HloOpcode opcode = position.instruction->opcode();
+  return (opcode == HloOpcode::kAsyncStart ||
+          opcode == HloOpcode::kAsyncUpdate) &&
+         !position.index.empty() && position.index.front() == 1;
+}
+
+}  // namespace
+
+absl::flat_hash_map<const HloComputation*, HloLiveRange::AsyncComputationBounds>
+HloLiveRange::BuildAsyncComputationBounds() const {
+  // Computes a conservative `[earliest_first_fully_bound, latest_async_done]`
+  // window across all async callers of `async_context`. When an async-wrapped
+  // computation is shared by multiple callers, FlattenSchedule inlines it once
+  // at the earliest caller and shares one HloValue per inner instruction;
+  // spanning [min_start, max_end] keeps inner buffers safely live across all
+  // launches (even across gaps between launches) until FlattenCallGraph clones
+  // callees for tighter per-callsite lifetimes. Cached per unique
+  // `async_context` because nested callees share the same entry.
+  auto compute_context_bounds =
+      [this](const HloComputation* async_context) -> AsyncComputationBounds {
+    AsyncComputationBounds ctx;
+    for (const HloInstruction* caller : async_context->caller_instructions()) {
+      if (!caller->IsAsynchronous()) {
+        continue;
+      }
+      // Extend the async window to `async-done` (if present and scheduled) so
+      // inner buffers stay live for the full async execution duration.
+      if (const HloInstruction* async_done = caller->async_chain_done();
+          async_done != nullptr) {
+        if (auto done_it = instruction_schedule_.find(async_done);
+            done_it != instruction_schedule_.end()) {
+          ctx.end_time =
+              std::max(done_it->second, ctx.end_time.value_or(done_it->second));
+        }
+      }
+      // FlattenSchedule inlines the async computation once, right before the
+      // earliest first-fully-bound caller; take the minimum across callers so
+      // shared callees stay deterministic.
+      absl::StatusOr<bool> is_first_fully_bound =
+          hlo_instruction_utils::async::IsFirstFullyBound(caller);
+      if (!is_first_fully_bound.ok() || !*is_first_fully_bound) {
+        continue;
+      }
+      if (auto caller_it = instruction_schedule_.find(caller);
+          caller_it != instruction_schedule_.end()) {
+        ctx.start_time = std::min(caller_it->second,
+                                  ctx.start_time.value_or(caller_it->second));
+      }
+    }
+    return ctx;
+  };
+
+  absl::flat_hash_map<const HloComputation*, AsyncComputationBounds>
+      context_bounds;
+  absl::flat_hash_map<const HloComputation*, AsyncComputationBounds> bounds;
+  bounds.reserve(computations_in_async_context_.size());
+  std::vector<std::pair<const HloComputation*, const HloComputation*>>
+      async_computations(computations_in_async_context_.begin(),
+                         computations_in_async_context_.end());
+  absl::c_sort(async_computations, [](const auto& lhs, const auto& rhs) {
+    return lhs.first->unique_id() < rhs.first->unique_id();
+  });
+  for (const auto& [computation, async_context] : async_computations) {
+    auto [ctx_it, inserted] = context_bounds.try_emplace(async_context);
+    if (inserted) {
+      ctx_it->second = compute_context_bounds(async_context);
+    }
+    const AsyncComputationBounds& ctx = ctx_it->second;
+    const LogicalTime computation_end =
+        computation_span_times_.at(computation).end;
+    const LogicalTime end_time = ctx.end_time.has_value()
+                                     ? std::max(computation_end, *ctx.end_time)
+                                     : computation_end;
+    // Only the async-wrapped computation itself (not computations reached
+    // transitively through a nested kCall/kConditional/kWhile inside it)
+    // tightens its start_time to the first-fully-bound caller. Cap by end_time
+    // so a late-binding caller without a scheduled async-done never pushes
+    // start past end.
+    const std::optional<LogicalTime> start_time =
+        computation == async_context && ctx.start_time.has_value()
+            ? std::optional<LogicalTime>(std::min(*ctx.start_time, end_time))
+            : std::nullopt;
+    bounds.emplace(computation, AsyncComputationBounds{start_time, end_time});
+  }
+  return bounds;
+}
+
+HloLiveRange::LogicalTime HloLiveRange::ComputeValueStartTime(
+    const HloValue& value,
+    const absl::flat_hash_map<const HloComputation*, AsyncComputationBounds>&
+        async_bounds) const {
+  // Anchor `start_time` at `defining_position()` rather than taking the
+  // minimum over all `value.positions()`: non-defining `kParameter` positions
+  // in shared or nested callees can be flattened earlier than the argument's
+  // actual definition. Parameters start at the computation's beginning so
+  // instructions scheduled before the parameter cannot clobber its buffer.
+  const HloPosition& defining_pos = value.defining_position();
+  const HloComputation* def_comp = defining_pos.instruction->parent();
+  LogicalTime start_time =
+      defining_pos.instruction->opcode() == HloOpcode::kParameter
+          ? computation_span_times_.at(def_comp).start
+          : instruction_schedule_.at(defining_pos.instruction);
+
+  auto async_it = async_bounds.find(def_comp);
+  if (async_it == async_bounds.end()) {
+    return start_time;
+  }
+  if (async_it->second.start_time.has_value()) {
+    start_time = *async_it->second.start_time;
+  }
+
+  // An early-bound async output already occupies subshape {1, ...}
+  // on kAsyncStart (or an earlier kAsyncUpdate) even when FlattenSchedule
+  // defers inlining the async body until a later first-fully-bound
+  // kAsyncUpdate.  Without clamping, BufferAssigner treats the output buffer
+  // as dead during [async-start, async-update) and can alias it with ops
+  // in between.
+  for (const HloPosition& position :
+       absl::Span<const HloPosition>(value.positions()).subspan(1)) {
+    if (!IsAsyncOutputPosition(position)) {
+      continue;
+    }
+    if (auto pos_it = instruction_schedule_.find(position.instruction);
+        pos_it != instruction_schedule_.end()) {
+      start_time = std::min(start_time, pos_it->second);
+    }
+  }
+  return start_time;
+}
+
+std::pair<HloLiveRange::LogicalTime, HloPosition>
+HloLiveRange::ComputeValueEndTimeAndPosition(
+    const HloInstruction& instruction, const HloValue& value,
+    LogicalTime definition_end_time) const {
+  auto [end_time, end_position] =
+      ComputeValueLiveRangeEnd(value, definition_end_time);
+  const HloComputation* computation = instruction.parent();
+  const HloModule& module = *computation->parent();
+  // Readonly entry parameters (parameters that don't alias) live across the
+  // whole computation.
+  if (instruction.opcode() == HloOpcode::kParameter &&
+      computation == module.entry_computation() &&
+      !module.input_output_alias_config().ParameterHasAlias(
+          instruction.parameter_number(), value.index())) {
+    end_time = schedule_end_time();
+  } else {
+    end_time = std::max(end_time, GetLastUsageTime(value));
+  }
+  return {end_time, end_position};
+}
+
 void HloLiveRange::CalculateBufferStartEndMap() {
-  for (const auto& entry : instruction_schedule_) {
-    const HloInstruction& instruction = *entry.first;
+  const absl::flat_hash_map<const HloComputation*, AsyncComputationBounds>
+      async_bounds = BuildAsyncComputationBounds();
+  for (LogicalTime schedule_time = 0;
+       schedule_time < flattened_instruction_sequence_.size();
+       ++schedule_time) {
+    const HloInstruction& instruction =
+        *flattened_instruction_sequence_.instructions()[schedule_time];
     const HloComputation* computation = instruction.parent();
 
-    // Parameters are defined at the beginning of the computation. This prevents
-    // any instruction that's scheduled before the parameter clobbers the
-    // parameter's buffer.
-    LogicalTime start_time = (instruction.opcode() == HloOpcode::kParameter)
-                                 ? computation_span_times_[computation].start
-                                 : entry.second;
-
-    // If an instruction lives out, the live range of the instruction should be
-    // extended to the end of the computation.
+    // Root instructions live out to the end of their computation; instructions
+    // inside an async context stay live at least through `async-done`.
     LogicalTime definition_end_time =
-        instruction.IsRoot() ? computation_span_times_[computation].end
-                             : entry.second;
-
-    // If the instruction is in an asynchronous context, extend the live range
-    // until the end of the async-done instruction.
-    auto async_context_it = computations_in_async_context_.find(computation);
-    if (async_context_it != computations_in_async_context_.end()) {
-      const HloComputation* async_context = async_context_it->second;
-      auto async_start = async_context->GetUniqueCaller(HloOpcode::kAsyncStart);
-      CHECK(async_start) << "Async computations should have a unique caller.";
-      auto async_done = (*async_start)->async_chain_done();
-      auto async_done_it = instruction_schedule_.find(async_done);
-      CHECK(async_done_it != instruction_schedule_.end());
+        instruction.IsRoot() ? computation_span_times_.at(computation).end
+                             : schedule_time;
+    if (auto async_it = async_bounds.find(computation);
+        async_it != async_bounds.end() &&
+        async_it->second.end_time.has_value()) {
       definition_end_time =
-          std::max(definition_end_time, async_done_it->second);
-      VLOG(2) << "Setting the definition end time for op in async context: "
-              << definition_end_time;
+          std::max(definition_end_time, *async_it->second.end_time);
     }
 
-    const InstructionValueSet& value_set_tree =
-        alias_analysis_.dataflow_analysis().GetInstructionValueSet(
-            &instruction);
-
-    for (const auto& entry : value_set_tree) {
-      for (const HloValue* value : entry.second.values()) {
-        // The start time is only correct for the defining instruction.
-        if (value->defining_instruction() != &instruction) {
-          continue;
-        }
-
-        auto [end_time, end_position] =
-            ComputeValueLiveRangeEnd(*value, definition_end_time);
-        LiveRangeBounds live_range{start_time, end_time, end_position};
-
-        // Readonly entry parameters (parameters that don't alias) live across
-        // whole computation.
-        const HloModule& module = *computation->parent();
-        if (instruction.opcode() == HloOpcode::kParameter &&
-            computation == module.entry_computation() &&
-            !module.input_output_alias_config().ParameterHasAlias(
-                instruction.parameter_number(), value->index())) {
-          live_range.end = schedule_end_time();
-        } else {
-          live_range.end = std::max(live_range.end, GetLastUsageTime(*value));
-        }
-
-        CHECK_LE(live_range.start, live_range.end) << instruction.ToString();
-        CHECK(buffer_live_ranges_.insert({value, live_range}).second);
-      }
+    for (const HloValue* value :
+         GetValuesDefined(&instruction, alias_analysis_.dataflow_analysis())) {
+      const LogicalTime start_time =
+          ComputeValueStartTime(*value, async_bounds);
+      auto [end_time, end_position] = ComputeValueEndTimeAndPosition(
+          instruction, *value, definition_end_time);
+      CHECK_LE(start_time, end_time) << instruction.ToString();
+      CHECK(buffer_live_ranges_
+                .insert({value,
+                         LiveRangeBounds{start_time, end_time, end_position}})
+                .second);
     }
   }
 }
@@ -399,6 +651,74 @@ std::string HloLiveRange::ToString() const {
   }
 
   return output;
+}
+
+int64_t ViewExtendedTransitiveUseTime(
+    const HloInstruction* view, int64_t view_color,
+    const absl::flat_hash_map<const HloInstruction*, int64_t>&
+        instruction_schedule) {
+  CHECK(!view->shape().IsTuple() && view->shape().has_layout() &&
+        view->shape().layout().memory_space() == view_color)
+      << "not a view: " << view->ToString();
+  auto is_view_colored = [view_color](const HloInstruction* instruction) {
+    return instruction->shape().has_layout() &&
+           instruction->shape().layout().memory_space() == view_color;
+  };
+  int64_t use_time = -1;
+  absl::flat_hash_set<const HloInstruction*> visited = {view};
+  std::vector<const HloInstruction*> worklist = {view};
+  while (!worklist.empty()) {
+    const HloInstruction* current = worklist.back();
+    worklist.pop_back();
+    auto time_it = instruction_schedule.find(current);
+    if (time_it != instruction_schedule.end()) {
+      use_time = std::max(use_time, time_it->second);
+    }
+    for (const HloInstruction* user : current->users()) {
+      if (is_view_colored(user)) {
+        if (visited.insert(user).second) {
+          worklist.push_back(user);
+        }
+      } else {
+        auto user_time_it = instruction_schedule.find(user);
+        if (user_time_it != instruction_schedule.end()) {
+          use_time = std::max(use_time, user_time_it->second);
+        }
+      }
+    }
+  }
+  return use_time;
+}
+
+void ExtendViewBaseLiveRanges(HloLiveRange* hlo_live_range,
+                              const HloDataflowAnalysis& dataflow_analysis,
+                              int64_t view_color) {
+  const absl::flat_hash_map<const HloInstruction*, int64_t>&
+      instruction_schedule = hlo_live_range->instruction_schedule();
+  absl::flat_hash_map<const HloValue*, HloLiveRange::LiveRangeBounds>&
+      buffer_live_ranges = hlo_live_range->buffer_live_ranges();
+  // dataflow_analysis.values() is id ordered, so the walk is deterministic.
+  for (const HloValue* value : dataflow_analysis.values()) {
+    auto live_range_it = buffer_live_ranges.find(value);
+    if (live_range_it == buffer_live_ranges.end()) {
+      continue;
+    }
+    HloLiveRange::LiveRangeBounds& live_range = live_range_it->second;
+    for (const HloUse& use : value->GetUses()) {
+      const HloInstruction* user = use.instruction;
+      // Only the viewed value itself (operand 0 of the view) needs the
+      // extension; a view's start index operands are consumed at the view's
+      // own time.
+      if (use.operand_number != 0 || user->shape().IsTuple() ||
+          !user->shape().has_layout() ||
+          user->shape().layout().memory_space() != view_color) {
+        continue;
+      }
+      live_range.end =
+          std::max(live_range.end, ViewExtendedTransitiveUseTime(
+                                       user, view_color, instruction_schedule));
+    }
+  }
 }
 
 }  // namespace xla

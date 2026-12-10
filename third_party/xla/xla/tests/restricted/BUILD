@@ -1,6 +1,11 @@
 load("//xla:package_groups.bzl", "xla_test_friend_package_group")
 load("//xla:restricted_package.bzl", "xla_restricted_allow", "xla_restricted_verify")
-load("//xla/tests:build_defs.bzl", "generate_backend_suites", "xla_test")
+load(
+    "//xla/tests:build_defs.bzl",
+    "GPU_DEFAULT_BACKENDS",
+    "generate_backend_suites",
+    "xla_test",
+)
 load("//xla/tsl:tsl.bzl", "internal_visibility")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
 
@@ -29,7 +34,7 @@ cc_library(
         "//xla/hlo/testlib:filecheck",
         "//xla/service:backend",
         "//xla/service:compiler",
-        "//xla/service:computation_placer_hdr",
+        "//xla/service:device_assignment",
         "//xla/service:hlo_module_util",
         "//xla/service:hlo_runner_interface",
         "//xla/service:interpreter_plugin",  # reference backend
@@ -42,7 +47,6 @@ cc_library(
         "//xla/tests:hlo_runner_agnostic_test_base",
         "//xla/tests:pjrt_client_registry",
         "//xla/tsl/lib/core:status_test_util",
-        "//xla/tsl/platform:status_macros",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/base:core_headers",
@@ -50,6 +54,7 @@ cc_library(
         "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
     ],
@@ -58,10 +63,7 @@ cc_library(
 xla_test(
     name = "llvm_compiler_test",
     srcs = ["llvm_compiler_test.cc"],
-    backends = [
-        "cpu",
-        "gpu",
-    ],
+    backends = ["cpu"] + GPU_DEFAULT_BACKENDS,
     use_legacy_runtime = True,
     deps = [
         ":hlo_test_base_legacy",
@@ -94,9 +96,9 @@ cc_library(
         "//xla/service:llvm_compiler",
         "//xla/service/llvm_ir:llvm_util",
         "//xla/tsl/lib/core:status_test_util",
-        "//xla/tsl/platform:status_macros",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_googletest//:gtest_for_library",
         "@tsl//tsl/platform:test",

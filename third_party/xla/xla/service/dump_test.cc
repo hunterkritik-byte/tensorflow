@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "google/protobuf/text_format.h"
 #include "xla/debug_options_flags.h"
@@ -42,9 +43,8 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/logical_buffer.h"
 #include "xla/shape_util.h"
-#include "xla/tsl/lib/core/status_test_util.h"
+#include "xla/tsl/lib/strings/proto_serialization.h"
 #include "xla/tsl/platform/env.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/testing/temporary_directory.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
@@ -80,8 +80,8 @@ TEST(DumpHloIfEnabled, LargeConstantElided) {
       ROOT x = s32[11] multiply(p0, c)
     }
   )";
-  TF_ASSERT_OK_AND_ASSIGN(auto m,
-                          ParseAndReturnUnverifiedModule(kModuleStr, config));
+  ASSERT_OK_AND_ASSIGN(auto m,
+                       ParseAndReturnUnverifiedModule(kModuleStr, config));
   std::string dump_name = "dump";
   auto paths = DumpHloModuleIfEnabled(*m, dump_name);
   EXPECT_EQ(paths.size(), 2);  // debug options dump + HLO dump.
@@ -110,8 +110,8 @@ TEST(DumpHloIfEnabled, LargeConstantPrinted) {
       ROOT x = s32[11] multiply(p0, c)
     }
   )";
-  TF_ASSERT_OK_AND_ASSIGN(auto m,
-                          ParseAndReturnUnverifiedModule(kModuleStr, config));
+  ASSERT_OK_AND_ASSIGN(auto m,
+                       ParseAndReturnUnverifiedModule(kModuleStr, config));
   std::string dump_name = "dump";
   auto paths = DumpHloModuleIfEnabled(*m, dump_name);
   EXPECT_EQ(paths.size(), 2);
@@ -140,8 +140,8 @@ TEST(DumpHloModule, WithBufferAssignment) {
       ROOT x = s32[11] multiply(p0, c)
     }
   )";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
-                          ParseAndReturnUnverifiedModule(kModuleStr, config));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnUnverifiedModule(kModuleStr, config));
   AliasInfo alias_info;
   BufferAssigner::Options opts;
   opts.allocate_buffers_for_constants = true;
@@ -231,7 +231,7 @@ TEST(DumpTest, NoDumpingToFileWhenNotEnabled) {
   DumpToFileInDir(options, "disable_override", contents);
 
   std::vector<std::string> matches;
-  TF_ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(filename, &matches));
+  ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(filename, &matches));
   EXPECT_THAT(matches, IsEmpty());
 }
 
@@ -245,7 +245,7 @@ TEST(DumpTest, DumpingToFileWorksWhenEnabled) {
   DumpToFileInDir(options, "enable_dumping", contents);
 
   std::string real_contents;
-  TF_ASSERT_OK(
+  ASSERT_OK(
       tsl::ReadFileToString(tsl::Env::Default(), filename, &real_contents));
   EXPECT_EQ(contents, real_contents);
 }
@@ -262,7 +262,7 @@ TEST(DumpTest, DumpProtobufToFileWhenEnabled) {
   DumpProtobufToFile(module, options, "enable_proto_dumping");
 
   HloModuleProto mod;
-  TF_ASSERT_OK(tsl::ReadTextProto(tsl::Env::Default(), filename, &mod));
+  ASSERT_OK(tsl::ReadTextProto(tsl::Env::Default(), filename, &mod));
   EXPECT_EQ(mod.name(), module.name());
 }
 
@@ -278,7 +278,7 @@ TEST(DumpTest, DumpProtobufToFileWhenDisabled) {
   DumpProtobufToFile(module, options, "disable_proto_dumping");
 
   std::vector<std::string> matches;
-  TF_ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(filename, &matches));
+  ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(filename, &matches));
   EXPECT_THAT(matches, IsEmpty());
 }
 
@@ -301,8 +301,8 @@ TEST(DumpTest, DumpFdoProfileToFileWhenEnabled) {
       ROOT x = s32[11] multiply(p0, c)
     }
   )";
-  TF_ASSERT_OK_AND_ASSIGN(auto m,
-                          ParseAndReturnUnverifiedModule(kModuleStr, config));
+  ASSERT_OK_AND_ASSIGN(auto m,
+                       ParseAndReturnUnverifiedModule(kModuleStr, config));
   std::string dump_name = "dump";
   auto paths = DumpHloModuleIfEnabled(*m, dump_name);
   EXPECT_EQ(paths.size(), 3);
@@ -334,13 +334,12 @@ TEST(DumpTest, DumpHloUnoptimizedSnapshot) {
   std::vector<std::string> matches;
   std::string pattern_filename =
       tsl::io::JoinPath(tsl::testing::TmpDir(), "*hlo_unoptimized_snapshot*");
-  TF_ASSERT_OK(
-      tsl::Env::Default()->GetMatchingPaths(pattern_filename, &matches));
+  ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(pattern_filename, &matches));
   EXPECT_THAT(matches, Not(IsEmpty()));
 
   HloUnoptimizedSnapshot hlo_snapshot_loaded;
-  TF_ASSERT_OK(tsl::ReadTextProto(tsl::Env::Default(), matches.front(),
-                                  &hlo_snapshot_loaded));
+  ASSERT_OK(tsl::ReadTextProto(tsl::Env::Default(), matches.front(),
+                               &hlo_snapshot_loaded));
   EXPECT_EQ(hlo_snapshot_loaded.hlo_module().name(), module.name());
 }
 
@@ -369,8 +368,8 @@ TEST(DumpHloIfEnabled, DumpsBuildClNumber) {
       ROOT x = s32[11] multiply(p0, c)
     }
   )";
-  TF_ASSERT_OK_AND_ASSIGN(auto m,
-                          ParseAndReturnUnverifiedModule(kModuleStr, config));
+  ASSERT_OK_AND_ASSIGN(auto m,
+                       ParseAndReturnUnverifiedModule(kModuleStr, config));
 
   std::string dump_name = "dump";
   auto paths = DumpHloModuleIfEnabled(*m, dump_name);
@@ -400,18 +399,39 @@ TEST(DumpTest, DumpHloUnoptimizedSnapshotProtoBinary) {
   std::vector<std::string> matches;
   std::string pattern_filename =
       tsl::io::JoinPath(dump_dir, "*hlo_unoptimized_snapshot*");
-  TF_ASSERT_OK(
-      tsl::Env::Default()->GetMatchingPaths(pattern_filename, &matches));
+  ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(pattern_filename, &matches));
   EXPECT_THAT(matches, Not(IsEmpty()));
 
   std::string file_contents;
-  TF_ASSERT_OK(tsl::ReadFileToString(tsl::Env::Default(), matches.front(),
-                                     &file_contents));
+  ASSERT_OK(tsl::ReadFileToString(tsl::Env::Default(), matches.front(),
+                                  &file_contents));
   tsl::protobuf::io::ArrayInputStream input_stream(file_contents.data(),
                                                    file_contents.size());
-  TF_ASSERT_OK_AND_ASSIGN(HloUnoptimizedSnapshot hlo_snapshot_loaded,
-                          DeserializeHloUnoptimizedSnapshot(&input_stream));
+  ASSERT_OK_AND_ASSIGN(HloUnoptimizedSnapshot hlo_snapshot_loaded,
+                       DeserializeHloUnoptimizedSnapshot(&input_stream));
   EXPECT_EQ(hlo_snapshot_loaded.hlo_module().name(), module.name());
+}
+
+TEST(DumpTest, GetNonDefaultDebugOptionsKeepsExplicitValueOfUnsetDefault) {
+  DebugOptions default_options = DefaultDebugOptionsIgnoringFlags();
+  // The flag is unset by default, which means automatic.
+  ASSERT_FALSE(
+      default_options
+          .has_xla_gpu_command_buffer_keep_collectives_out_of_outputs());
+  EXPECT_THAT(GetNonDefaultDebugOptions(default_options),
+              testing::Not(testing::HasSubstr(
+                  "xla_gpu_command_buffer_keep_collectives_out_of_outputs")));
+
+  // An explicit `false` equals the value of the unset default but must still
+  // be dumped, so that replaying the dump does not re-enable the automatic
+  // behavior.
+  DebugOptions explicit_false = default_options;
+  explicit_false.set_xla_gpu_command_buffer_keep_collectives_out_of_outputs(
+      false);
+  EXPECT_THAT(
+      GetNonDefaultDebugOptions(explicit_false),
+      testing::HasSubstr(
+          "xla_gpu_command_buffer_keep_collectives_out_of_outputs: false"));
 }
 
 TEST(DumpTest, GetNonDefaultDebugOptions) {
@@ -526,8 +546,8 @@ TEST(DumpTest, GetNonDefaultDebugOptions) {
 
   HloModuleConfig config;
   config.set_debug_options(options);
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
-                          ParseAndReturnUnverifiedModule(R"(
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
+                       ParseAndReturnUnverifiedModule(R"(
     HloModule test
     ENTRY test {
       p0 = s32[11] parameter(0)
@@ -535,10 +555,10 @@ TEST(DumpTest, GetNonDefaultDebugOptions) {
       ROOT x = s32[11] multiply(p0, c)
     }
   )",
-                                                         config));
+                                                      config));
   DumpNonDefaultDebugOptions(*m, kNonDefaultDebugOptionsDumpSuffix);
   std::string real_contents;
-  TF_ASSERT_OK(tsl::ReadFileToString(
+  ASSERT_OK(tsl::ReadFileToString(
       tsl::Env::Default(),
       tsl::io::JoinPath(dump_folder,
                         FilenameFor(*m, "", kNonDefaultDebugOptionsDumpSuffix)),
@@ -557,7 +577,7 @@ TEST(DumpTest, DumpRepeatedStringTest) {
 }
 
 TEST(DumpTest, DumpPerExecutionProtoToFile) {
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       tsl::testing::TemporaryDirectory dump_folder,
       tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
   const HloModule hlo_module("test_module", HloModuleConfig());
@@ -577,7 +597,7 @@ TEST(DumpTest, DumpPerExecutionProtoToFile) {
                                  /*text_formatter=*/nullptr);
 
   std::vector<std::string> matches;
-  TF_ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(
+  ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(
       tsl::io::JoinPath(dump_folder.path(), "*test_name*execution_*"),
       &matches));
   // The output of GetMatchingPaths is not stable, therefore we sort the vector.
@@ -587,10 +607,74 @@ TEST(DumpTest, DumpPerExecutionProtoToFile) {
 
   HloModuleProto loaded_proto1;
   HloModuleProto loaded_proto2;
-  TF_ASSERT_OK(tsl::ReadTextOrBinaryProto(env, matches[0], &loaded_proto1));
-  TF_ASSERT_OK(tsl::ReadTextOrBinaryProto(env, matches[1], &loaded_proto2));
+  ASSERT_OK(tsl::ReadTextOrBinaryProto(env, matches[0], &loaded_proto1));
+  ASSERT_OK(tsl::ReadTextOrBinaryProto(env, matches[1], &loaded_proto2));
   EXPECT_THAT(loaded_proto1, EqualsProto(R"pb(name: "test_module_1")pb"));
   EXPECT_THAT(loaded_proto2, EqualsProto(R"pb(name: "test_module_2")pb"));
+}
+
+TEST(DumpTest, DumpHloSnapshotWithAndWithoutHloModuleMatch) {
+  ASSERT_OK_AND_ASSIGN(
+      tsl::testing::TemporaryDirectory dump_folder,
+      tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
+  DebugOptions debug_options = DefaultDebugOptionsIgnoringFlags();
+  debug_options.set_xla_dump_to(dump_folder.path());
+  debug_options.set_xla_dump_hlo_snapshots(true);
+  HloModuleConfig config;
+  config.set_debug_options(debug_options);
+  const HloModule hlo_module("snapshot_module", config);
+  HloSnapshot snapshot;
+  snapshot.set_execution_platform("test_platform");
+
+  // Both overloads share the per-module execution counter and timestamp, so the
+  // two dumps should only differ in the execution number.
+  DumpHloSnapshotIfEnabled(hlo_module, snapshot);
+  DumpHloSnapshotIfEnabled(hlo_module.unique_id(), hlo_module.name(),
+                           debug_options, snapshot);
+
+  tsl::Env* env = tsl::Env::Default();
+  std::vector<std::string> matches;
+  ASSERT_OK(env->GetMatchingPaths(
+      tsl::io::JoinPath(dump_folder.path(), "*hlo_snapshot.pb"), &matches));
+  absl::c_sort(matches);
+  ASSERT_THAT(matches, ElementsAre(HasSubstr("execution_0000"),
+                                   HasSubstr("execution_0001")));
+  EXPECT_EQ(
+      absl::StrReplaceAll(matches[0], {{"execution_0000", "execution_X"}}),
+      absl::StrReplaceAll(matches[1], {{"execution_0001", "execution_X"}}));
+  EXPECT_THAT(matches[0],
+              HasSubstr(absl::StrFormat("module_%04d.snapshot_module.",
+                                        hlo_module.unique_id())));
+
+  std::string expected_contents;
+  ASSERT_TRUE(
+      tsl::SerializeToStringDeterministic(snapshot, &expected_contents));
+  for (const std::string& match : matches) {
+    std::string contents;
+    ASSERT_OK(tsl::ReadFileToString(env, match, &contents));
+    EXPECT_EQ(contents, expected_contents);
+  }
+}
+
+TEST(DumpTest, DumpHloSnapshotDoesNothingWhenDisabled) {
+  ASSERT_OK_AND_ASSIGN(
+      tsl::testing::TemporaryDirectory dump_folder,
+      tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
+  DebugOptions debug_options = DefaultDebugOptionsIgnoringFlags();
+  debug_options.set_xla_dump_to(dump_folder.path());
+  debug_options.set_xla_dump_hlo_snapshots(false);
+  HloModuleConfig config;
+  config.set_debug_options(debug_options);
+  const HloModule hlo_module("snapshot_module", config);
+
+  DumpHloSnapshotIfEnabled(hlo_module, HloSnapshot());
+  DumpHloSnapshotIfEnabled(hlo_module.unique_id(), hlo_module.name(),
+                           debug_options, HloSnapshot());
+
+  std::vector<std::string> matches;
+  ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(
+      tsl::io::JoinPath(dump_folder.path(), "*"), &matches));
+  EXPECT_THAT(matches, IsEmpty());
 }
 
 TEST(DumpHloIfEnabled, DumpsToSubfolder) {
@@ -611,8 +695,8 @@ TEST(DumpHloIfEnabled, DumpsToSubfolder) {
       ROOT x = s32[11] multiply(p0, c)
     }
   )";
-  TF_ASSERT_OK_AND_ASSIGN(auto m,
-                          ParseAndReturnUnverifiedModule(kModuleStr, config));
+  ASSERT_OK_AND_ASSIGN(auto m,
+                       ParseAndReturnUnverifiedModule(kModuleStr, config));
   std::string dump_name = "dump";
   auto paths = DumpHloModuleIfEnabled(*m, dump_name);
   EXPECT_EQ(paths.size(), 2);
@@ -643,8 +727,8 @@ TEST(DumpHloIfEnabled, DumpsToStdoutWhenToSubfolderIsTrueAndDumpToIsEmpty) {
       ROOT x = s32[11] multiply(p0, c)
     }
   )";
-  TF_ASSERT_OK_AND_ASSIGN(auto m,
-                          ParseAndReturnUnverifiedModule(kModuleStr, config));
+  ASSERT_OK_AND_ASSIGN(auto m,
+                       ParseAndReturnUnverifiedModule(kModuleStr, config));
   std::string dump_name = "dump";
   auto paths = DumpHloModuleIfEnabled(*m, dump_name);
   // It shouldn't return any paths because it dumps to stdout, not to a file.
@@ -669,8 +753,8 @@ TEST(DumpPerModuleProtobufToFile, DumpsToSubfolder) {
       ROOT x = s32[11] multiply(p0, c)
     }
   )";
-  TF_ASSERT_OK_AND_ASSIGN(auto m,
-                          ParseAndReturnUnverifiedModule(kModuleStr, config));
+  ASSERT_OK_AND_ASSIGN(auto m,
+                       ParseAndReturnUnverifiedModule(kModuleStr, config));
 
   HloModuleProto proto;
   proto.set_name("my_proto");
@@ -683,8 +767,7 @@ TEST(DumpPerModuleProtobufToFile, DumpsToSubfolder) {
   std::vector<std::string> matches;
   std::string pattern_filename =
       tsl::io::JoinPath(expected_subfolder, "*my_name*");
-  TF_ASSERT_OK(
-      tsl::Env::Default()->GetMatchingPaths(pattern_filename, &matches));
+  ASSERT_OK(tsl::Env::Default()->GetMatchingPaths(pattern_filename, &matches));
   EXPECT_THAT(matches, Not(IsEmpty()));
 }
 
@@ -707,8 +790,8 @@ TEST(DumpHloIfEnabled, CompactGte) {
       ROOT out = (f32[10], f32[20]) tuple(gte0, gte1)
     }
   )";
-  TF_ASSERT_OK_AND_ASSIGN(auto m,
-                          ParseAndReturnUnverifiedModule(kModuleStr, config));
+  ASSERT_OK_AND_ASSIGN(auto m,
+                       ParseAndReturnUnverifiedModule(kModuleStr, config));
   std::string dump_name = "dump";
   auto paths = DumpHloModuleIfEnabled(*m, dump_name);
   EXPECT_EQ(paths.size(), 2);

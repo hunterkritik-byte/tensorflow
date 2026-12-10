@@ -25,11 +25,11 @@ limitations under the License.
 #include "absl/base/nullability.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/python/ifrt/client.h"
 #include "xla/python/ifrt/dtype.h"
@@ -51,6 +51,9 @@ char CompactLayout::ID = 0;
 absl::StatusOr<std::optional<int64_t>> Layout::ByteSize(
     DType dtype, const Shape& shape, const ShardingRef& sharding,
     const LayoutRef& layout) {
+  if (!dtype.bit_size().has_value()) {
+    return std::nullopt;
+  }
   std::optional<absl::StatusOr<Shape>> shard_shape;
   const Shape* shard_shape_ptr;
   if (sharding->IsFullyReplicated()) {

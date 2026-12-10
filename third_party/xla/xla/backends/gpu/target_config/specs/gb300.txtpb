@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# proto-file: third_party/tensorflow/compiler/xla/stream_executor/device_description.proto
+# proto-message: stream_executor.GpuTargetConfigProto
+
 gpu_device_info {
   threads_per_block_limit: 1024
   threads_per_warp: 32
@@ -26,7 +29,7 @@ gpu_device_info {
   memory_bandwidth: 7928064000000
   l2_cache_size: 135528448
   clock_rate_ghz: 2.07
-  device_memory_size: 297021079552
+  device_memory_size: 297020948480
   shared_memory_per_block_optin: 232448
   cuda_compute_capability {
     major: 10
@@ -222,6 +225,14 @@ gpu_device_info {
         ops_per_clock: 2048
       }
     }
+    rate_infos {
+      key: 37
+      value {
+        clock_rate_ghz: 1.93338
+        units_per_core: 4
+        ops_per_clock: 2048
+      }
+    }
   }
   thread_dim_limit_x: 1024
   thread_dim_limit_y: 1024
@@ -233,6 +244,9 @@ gpu_device_info {
   pcie_bandwidth: -1
   ecc_enabled: true
   name: "NVIDIA GB300"
+  mem_clock_ghz: 3.996
+  reserved_shared_memory_per_block: 1024
+  max_blocks_per_multiprocessor: 32
   driver_version: "13.0.0"
   runtime_version: "12.8.0"
   compile_time_toolkit_version: "12.8.0"
@@ -244,9 +258,4 @@ gpu_device_info {
   collective_memory_granularity: 2097152
 }
 platform_name: "CUDA"
-dnn_version_info {
-  major: 9
-  minor: 15
-  patch: 0
-}
 device_description_str: "NVIDIA GB300"

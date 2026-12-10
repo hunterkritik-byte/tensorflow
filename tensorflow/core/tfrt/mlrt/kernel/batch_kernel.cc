@@ -15,26 +15,37 @@ limitations under the License.
 #include "tensorflow/core/tfrt/mlrt/kernel/batch_kernel.h"
 
 #include <cstdint>
-#include <cstdlib>
 #include <functional>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "google/protobuf/text_format.h"
+#include "absl/base/casts.h"
 #include "absl/base/optimization.h"
+#include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/log/check.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/types/span.h"
 #include "xla/tsl/platform/criticality.h"
+#include "xla/tsl/platform/errors.h"
+#include "xla/tsl/platform/statusor.h"
 #include "tensorflow/core/framework/device.h"
+#include "tensorflow/core/framework/node_def.pb.h"
 #include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/kernels/batching_util/batch_resource_base.h"
 #include "tensorflow/core/kernels/batching_util/batch_scheduler.h"
-#include "tensorflow/core/platform/status.h"
-#include "tensorflow/core/platform/statusor.h"
 #include "tensorflow/core/runtime_fallback/runtime/fallback_batch_kernel.h"
-#include "tensorflow/core/tfrt/fallback/op_kernel_runner_cache.h"
+#include "tensorflow/core/tfrt/fallback/op_kernel_runner.h"
+#include "tensorflow/core/tfrt/mlrt/bytecode/function.h"
 #include "tensorflow/core/tfrt/mlrt/bytecode/span.h"
 #include "tensorflow/core/tfrt/mlrt/interpreter/context.h"
 #include "tensorflow/core/tfrt/mlrt/interpreter/execute.h"
@@ -44,6 +55,7 @@ limitations under the License.
 #include "tensorflow/core/tfrt/utils/fallback_tensor.h"
 #include "tsl/profiler/lib/connected_traceme.h"
 #include "tsl/profiler/lib/context_types.h"
+#include "tsl/profiler/lib/traceme.h"
 #include "tfrt/concurrency/chain.h"  // from @tf_runtime
 #include "tfrt/host_context/resource_context.h"  // from @tf_runtime
 
@@ -88,20 +100,32 @@ class ScopedBatchFunctionMlrtContext {
   mlrt::ExecutionContext* last_context_ = nullptr;
 };
 
-template <typename Frame>
-void BatchFunctionInvokeHelper(Frame& frame) {
-  ScopedBatchFunctionMlrtContext scoped_context(&frame.execution_context());
+// Thread-safe cache of `OpKernelRunner`s for `tf_mlrt.batch_function` call
+// sites, keyed by `mlrt::KernelLocation` (executable instance ID, calling
+// function index, and kernel index) rather than raw bytecode pointers or
+// `tfrt::Location`.
+class BatchOpKernelRunnerCache {
+ public:
+  absl::StatusOr<tfrt_stub::OpKernelRunner*> GetOrCreate(
+      const mlrt::KernelLocation& loc, absl::string_view device_name,
+      int num_args, absl::string_view node_def_text, mlrt::bc::Function f,
+      const tensorflow::DeviceMgr& device_manager,
+      const tensorflow::ProcessFunctionLibraryRuntime&
+          process_function_library_runtime) {
+    {
+      absl::ReaderMutexLock lock(mu_);
+      if (auto it = runners_.find(loc); it != runners_.end()) {
+        TF_RETURN_IF_ERROR(ValidateCachedRunner(*it->second, loc, num_args));
+        return it->second.get();
+      }
+    }
 
-  const auto& fallback_request_state = frame.context().fallback_request_state();
+    absl::WriterMutexLock lock(mu_);
+    if (auto it = runners_.find(loc); it != runners_.end()) {
+      TF_RETURN_IF_ERROR(ValidateCachedRunner(*it->second, loc, num_args));
+      return it->second.get();
+    }
 
-  auto* runner_cache =
-      frame.context()
-          .resource_context()
-          .template GetOrCreateResource<tfrt_stub::OpKernelRunnerCache>(
-              kOpKernelRunnerCacheResourceName);
-
-  auto attr_builder = [node_def_text = frame.node_def_text(), f = frame.f()](
-                          tensorflow::AttrValueMap* attr_value_map) {
     tensorflow::NodeDef node_def;
     // TODO(182876485): Remove the conditional selection after protobuf version
     // is bumped up.
@@ -116,20 +140,76 @@ void BatchFunctionInvokeHelper(Frame& frame) {
           absl::StrCat("CreateOp: failed to parse NodeDef: ", node_def_text));
     }
 
-    *attr_value_map = node_def.attr();
+    const std::string node_name =
+        node_def.name().empty()
+            ? absl::StrCat(kMlrtBatchFunctionName, "_", loc.executable_id, "_",
+                           loc.function_index, "_", loc.kernel_index)
+            : node_def.name();
 
-    auto ptr_value = absl::bit_cast<int64_t>(f);
-    (*attr_value_map)["opaque_function_handle"].set_i(ptr_value);
+    auto attr_builder = [&node_def,
+                         f](tensorflow::AttrValueMap* attr_value_map) {
+      *attr_value_map = node_def.attr();
+      (*attr_value_map)["opaque_function_handle"].set_i(
+          absl::bit_cast<int64_t>(f));
+      return absl::OkStatus();
+    };
 
+    TF_ASSIGN_OR_RETURN(
+        auto runner,
+        tfrt_stub::OpKernelRunner::Create(
+            kMlrtBatchFunctionName, node_name, device_name, num_args,
+            attr_builder, device_manager, process_function_library_runtime));
+
+    auto runner_uptr =
+        std::make_unique<tfrt_stub::OpKernelRunner>(std::move(runner));
+    auto* runner_ptr = runner_uptr.get();
+    const bool inserted = runners_.emplace(loc, std::move(runner_uptr)).second;
+    DCHECK(inserted);
+    return runner_ptr;
+  }
+
+ private:
+  static absl::Status ValidateCachedRunner(
+      const tfrt_stub::OpKernelRunner& runner, const mlrt::KernelLocation& loc,
+      int num_args) {
+    if (ABSL_PREDICT_FALSE(runner.op_kernel()->num_inputs() != num_args)) {
+      return absl::InternalError(absl::StrCat(
+          "Cached ", kMlrtBatchFunctionName, " OpKernelRunner at (",
+          loc.executable_id, ", ", loc.function_index, ", ", loc.kernel_index,
+          ") expects ", runner.op_kernel()->num_inputs(), " inputs, got ",
+          num_args));
+    }
     return absl::OkStatus();
-  };
+  }
 
-  tfrt::Location loc;
-  loc.data = absl::bit_cast<intptr_t>(frame.f());
+  absl::Mutex mu_;
+  absl::flat_hash_map<mlrt::KernelLocation,
+                      std::unique_ptr<tfrt_stub::OpKernelRunner>>
+      runners_ ABSL_GUARDED_BY(mu_);
+};
+
+template <typename Frame>
+void BatchFunctionInvokeHelper(Frame& frame) {
+  ScopedBatchFunctionMlrtContext scoped_context(&frame.execution_context());
+
+  const auto& fallback_request_state = frame.context().fallback_request_state();
+
+  // Prefer the per-executable `client_graph_resource_context` so cached
+  // runners (which hold a raw `mlrt::bc::Function` pointer into the bytecode
+  // buffer) are destroyed whenever `ExecutableContext` is replaced (e.g. on
+  // online cost recompilation).
+  tfrt::ResourceContext* resource_context =
+      fallback_request_state.client_graph_resource_context() != nullptr
+          ? fallback_request_state.client_graph_resource_context()
+          : &frame.context().resource_context();
+
+  auto* runner_cache =
+      resource_context->GetOrCreateResource<BatchOpKernelRunnerCache>(
+          kOpKernelRunnerCacheResourceName);
 
   auto kernel_runner = runner_cache->GetOrCreate(
-      loc, kMlrtBatchFunctionName, frame.device_name(), frame.args().size(),
-      attr_builder, fallback_request_state.device_manager(),
+      frame.location(), frame.device_name(), frame.args().size(),
+      frame.node_def_text(), frame.f(), fallback_request_state.device_manager(),
       fallback_request_state.process_function_library_runtime());
 
   if (ABSL_PREDICT_FALSE(!kernel_runner.ok())) {
@@ -182,6 +262,8 @@ class MlrtBatchResource : public tensorflow::serving::BatchResourceBase {
     task->rpc_deadline =
         fallback_request_state.rpc_deadline_for_batching_task_cancellation();
     task->is_rpc_cancelled = fallback_request_state.is_rpc_cancelled_callback();
+    task->latency_priority_val = fallback_request_state.latency_priority();
+    task->admission_order_val = fallback_request_state.admission_order();
     return task;
   }
 
@@ -240,7 +322,8 @@ class MlrtBatchResource : public tensorflow::serving::BatchResourceBase {
             options.mixed_priority_batching_policy,
             options.enable_priority_aware_batch_scheduler,
             options.enable_priority_aware_batch_scheduler_resplit,
-            options.enable_batching_task_lazy_cancellation),
+            options.enable_batching_task_lazy_cancellation,
+            options.per_criticality_batch_timeout_micros),
         options.allowed_batch_sizes));
     return absl::OkStatus();
   }
@@ -344,13 +427,14 @@ void MlrtBatchResource::ProcessFuncBatchImpl(
   fallback_request_state.set_runtime_config(
       caller_fallback_request_state.runtime_config());
 
+  const uint64_t batch_activity_id = tsl::profiler::TraceMe::NewActivityId();
   tsl::profiler::TraceMeProducer activity(
       // To TraceMeConsumers in WorkQueue.
       [step_id] {
         return tsl::profiler::TraceMeEncode("RunMlrtFunction",
                                             {{"id", step_id}, {"_r", 1}});
       },
-      tsl::profiler::ContextType::kTfrtExecutor, step_id,
+      tsl::profiler::ContextType::kTfrtExecutor, batch_activity_id,
       tsl::profiler::TraceMeLevel::kInfo);
   auto trace_me_context_id = activity.GetContextId();
 
@@ -545,6 +629,7 @@ REGISTER_OP(kMlrtBatchFunctionName)
     .Attr("enable_priority_aware_batch_scheduler_resplit: bool = false")
     .Attr("enable_batching_task_lazy_cancellation: bool = false")
     .Attr("num_warmup_batch_threads: int = 0")
+    .Attr("per_criticality_batch_timeout_micros: list(int) = []")
     // An opaque function handle, which is an int64_t, for passing the batch
     // function.
     .Attr("opaque_function_handle: int")

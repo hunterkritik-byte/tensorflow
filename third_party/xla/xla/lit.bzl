@@ -15,9 +15,14 @@
 
 """Helper rules for writing LIT tests."""
 
+# This file defines macros, not rules. See go/for-macros-only.
+
 load("@bazel_skylib//lib:paths.bzl", "paths")
-load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("@xla//third_party/rules_python/python:defs.bzl", "py_binary")
+load(
+    "//xla:lit_rules.bzl",
+    _tools_on_path = "tools_on_path",
+)
 load(
     "//xla:native_test.bzl",
     "native_test",
@@ -31,7 +36,7 @@ load(
     "prepare_gpu_backend_data",
 )
 load("//xla/tsl:package_groups.bzl", "DEFAULT_LOAD_VISIBILITY")
-load("//xla/tsl:tsl.bzl", "if_google", "if_nccl", "if_oss")
+load("//xla/tsl:tsl.bzl", "if_google", "if_oss")
 load("//xla/tsl/platform/default:cuda_build_defs.bzl", "if_cuda_is_configured")
 
 visibility(DEFAULT_LOAD_VISIBILITY)
@@ -83,7 +88,6 @@ def lit_test_suite(
         timeout = None,
         default_tags = None,
         tags_override = None,
-        hermetic_cuda_data_dir = None,
         exec_properties = {},
         tags = [],
         gpu_suffix = "",
@@ -114,7 +118,6 @@ def lit_test_suite(
       timeout: timeout argument passed to the individual tests.
       default_tags: string list. Tags applied to all tests.
       tags_override: string_dict. Tags applied in addition to only select tests.
-      hermetic_cuda_data_dir: string. Unused; CUDA data dir is resolved dynamically at runtime.
       tags: string list. Tags applied to all tests and the test suite.
       exec_properties: string_dict. Properties to pass to the test rule, e.g.
         requirement to run on a GPU.
@@ -126,7 +129,6 @@ def lit_test_suite(
 
     See https://llvm.org/docs/CommandGuide/lit.html for details on lit
     """
-    _ = hermetic_cuda_data_dir  # buildifier: disable=unused-variable
 
     # If there are kwargs that need to be passed to only some of the generated
     # rules, they should be extracted into separate named arguments.
@@ -156,7 +158,6 @@ def lit_test_suite(
             timeout = timeout,
             tags = tags + default_tags + tags_override.get(test_file, []),
             exec_properties = exec_properties,
-            gpu_suffix = gpu_suffix,
             native_test_rule = native_test_rule,
             **kwargs
         )
@@ -180,7 +181,6 @@ def lit_test_suite_for_gpus(
         timeout = None,
         default_tags = None,
         tags_override = None,
-        hermetic_cuda_data_dir = None,
         exec_properties = {},
         tags = [],
         gpus = ["a6000"],
@@ -212,25 +212,23 @@ def lit_test_suite_for_gpus(
       timeout: timeout argument passed to the individual tests.
       default_tags: string list. Tags applied to all tests.
       tags_override: string_dict. Tags applied in addition to only select tests.
-      hermetic_cuda_data_dir: string. Unused; CUDA data dir is resolved dynamically at runtime.
       tags: string list. Tags applied to all tests and the test suite.
       exec_properties: string_dict. Properties to pass to the test rule, e.g.
         requirement to run on a GPU.
       gpus: string list. GPU names for which a lit test suite should be
         generated. Supported GPU names are: p100, v100, a100_pcie, a6000, h100,
-        b200, mi200, gfx1250.
+        b200, mi200, mi450, gfx1250_strict.
       disabled_on_gpus: string_dict. For a gpu name (key) contains a list of
         test files that should be skipped.
       **kwargs: additional keyword arguments to pass to all generated rules.
 
     See https://llvm.org/docs/CommandGuide/lit.html for details on lit
     """
-    _ = hermetic_cuda_data_dir  # buildifier: disable=unused-variable
 
     # If there are kwargs that need to be passed to only some of the generated
     # rules, they should be extracted into separate named arguments.
 
-    rocm_gpus = ["mi200", "gfx1250"]
+    rocm_gpus = ["mi200", "mi300", "mi350", "mi450", "gfx1250_strict"]
 
     for gpu in gpus:
         is_rocm = gpu in rocm_gpus
@@ -243,24 +241,23 @@ def lit_test_suite_for_gpus(
             "//xla/backends/gpu/target_config:all_gpu_specs",
         ]
         lit_test_suite(
-            "%s_%s" % (name, gpu),
-            filtered_srcs,
-            cfg,
-            tools,
-            gpu_args,
-            gpu_data,
-            visibility,
-            env,
-            timeout,
-            default_tags,
-            tags_override,
-            hermetic_cuda_data_dir,
-            exec_properties,
+            name = "%s_%s" % (name, gpu),
+            srcs = filtered_srcs,
+            cfg = cfg,
+            tools = tools,
+            args = gpu_args,
+            data = gpu_data,
+            visibility = visibility,
+            env = env,
+            timeout = timeout,
+            default_tags = default_tags,
+            tags_override = tags_override,
+            exec_properties = exec_properties,
             # We add the tag xla_h100 to avoid that the test suite is scheduled
             # on different GPU architectures. Technically these tests don't
             # need a GPU, but a build with GPU configured.
-            tags + ["rocm-only"] if is_rocm else ["cuda-only", "xla_h100"],
-            "_%s" % (gpu),
+            tags = tags + (["rocm-only"] if is_rocm else ["cuda-only", "xla_h100"]),
+            gpu_suffix = "_%s" % (gpu),
             **kwargs
         )
 
@@ -278,7 +275,6 @@ def lit_device_test(
         timeout = None,
         default_tags = None,
         tags_override = None,
-        hermetic_cuda_data_dir = None,
         exec_properties = {},
         backend_tags = {},
         backend_args = {},
@@ -312,7 +308,6 @@ def lit_device_test(
       timeout: timeout argument passed to the individual tests.
       default_tags: string list. Tags applied to all tests.
       tags_override: string_dict. Tags applied in addition to only select tests.
-      hermetic_cuda_data_dir: string. Unused; CUDA data dir is resolved dynamically at runtime.
       exec_properties: string_dict. Properties to pass to the test rule, e.g.
         requirement to run on a GPU.
       backend_tags: A dict mapping backend name to list of additional tags to
@@ -323,14 +318,11 @@ def lit_device_test(
 
     See https://llvm.org/docs/CommandGuide/lit.html for details on lit
     """
-    _ = hermetic_cuda_data_dir  # buildifier: disable=unused-variable
-
     backends, disabled_backends, backend_tags, backend_args = prepare_gpu_backend_data(
         backends,
         [],  # disabled_backends
         backend_tags,
         backend_args,
-        tags,
     )
     backends = [
         backend
@@ -366,23 +358,6 @@ def lit_device_test(
             **kwargs
         )
 
-def lit_script_with_xla_gpu_cuda_data_dir(
-        name,
-        input_file,
-        output_file,
-        xla_gpu_cuda_data_dir = None):
-    """Adds a line to the LIT script to set the XLA_FLAGS environment variable.
-
-    Kept for backward compatibility with external callers.
-    """
-    _ = xla_gpu_cuda_data_dir  # buildifier: disable=unused-variable
-    return native.genrule(
-        name = name,
-        srcs = [input_file],
-        outs = [output_file],
-        cmd = "cat $< > $@;",
-    )
-
 def lit_test(
         name,
         test_file,
@@ -393,9 +368,7 @@ def lit_test(
         visibility = None,
         env = None,
         timeout = None,
-        hermetic_cuda_data_dir = None,
         exec_properties = {},
-        gpu_suffix = "",
         native_test_rule = native_test,
         **kwargs):
     """Runs a single test file with LLVM's lit tool.
@@ -421,18 +394,14 @@ def lit_test(
       env: string_dict. Environment variables available during test execution.
         See the common Bazel test attribute.
       timeout: bazel test timeout string, as per common bazel definitions.
-      hermetic_cuda_data_dir: string. Unused; CUDA data dir is resolved dynamically at runtime.
       exec_properties: string_dict. Properties to pass to the test rule, e.g.
         requirement to run on a GPU.
-      gpu_suffix: string. A suffix derived from the gpu name that can be added
-        to make (file) names unique.
       native_test_rule: callable. A rule or macro to create the test target,
         instead of `native_test`.
       **kwargs: additional keyword arguments to pass to all generated rules.
 
     See https://llvm.org/docs/CommandGuide/lit.html for details on lit
     """
-    _ = (hermetic_cuda_data_dir, gpu_suffix)  # buildifier: disable=unused-variable
     args = args or []
     data = (data or []) + ["//xla:sh_test_with_runfiles.py"]
     tools = tools or []
@@ -467,9 +436,6 @@ def lit_test(
         lib_dir = lib_dir,
         deps = if_cuda_is_configured([
             "//xla/stream_executor/cuda:all_runtime",
-            "//xla/tsl/cuda:nvshmem_stub",
-        ]) + if_nccl([
-            "//xla/tsl/cuda:nccl",
         ]),
         visibility = ["//visibility:private"],
         **kwargs
@@ -520,68 +486,9 @@ def lit_test(
         env = env,
         timeout = timeout,
         exec_properties = exec_properties,
+        tags = (kwargs.pop("tags", None) or []) + ["lit_test"],
         **kwargs
     )
-
-def _tools_on_path_impl(ctx):
-    runfiles = ctx.runfiles()
-
-    # For Bazel 4.x support. Drop when Bazel 4.x is no longer supported
-    to_merge = [d[DefaultInfo].default_runfiles for d in ctx.attr.srcs]
-    if hasattr(runfiles, "merge_all"):
-        runfiles = runfiles.merge_all(to_merge)
-    else:
-        for m in to_merge:
-            runfiles = runfiles.merge(m)
-
-    runfiles_symlinks = {}
-
-    for src in ctx.attr.srcs:
-        exe = src[DefaultInfo].files_to_run.executable
-        if not exe:
-            fail("All targets used as tools by lit tests must have exactly one" +
-                 " executable, but {} has none".format(src))
-        bin_path = paths.join(ctx.attr.bin_dir, exe.basename)
-        if bin_path in runfiles_symlinks:
-            fail("All tools used by lit tests must have unique basenames, as" +
-                 " they are added to the path." +
-                 " {} and {} conflict".format(runfiles_symlinks[bin_path], exe))
-        runfiles_symlinks[bin_path] = exe
-
-    # The loop below symlinks the libraries that are used by the tools.
-    for dep in ctx.attr.deps:
-        linker_inputs = dep[CcInfo].linking_context.linker_inputs.to_list()
-        for linker_input in linker_inputs:
-            if len(linker_input.libraries) == 0:
-                continue
-            lib = linker_input.libraries[0].dynamic_library
-            if not lib:
-                continue
-            lib_path = paths.join(ctx.attr.lib_dir, lib.basename)
-            if lib_path in runfiles_symlinks:
-                if runfiles_symlinks[lib_path] == lib:
-                    continue
-                fail("All libs used by lit tests must have unique basenames, as" +
-                     " they are added to the path." +
-                     " {} and {} conflict".format(runfiles_symlinks[lib_path], lib))
-            runfiles_symlinks[lib_path] = lib
-
-    return [
-        DefaultInfo(runfiles = ctx.runfiles(
-            symlinks = runfiles_symlinks,
-        ).merge(runfiles)),
-    ]
-
-_tools_on_path = rule(
-    _tools_on_path_impl,
-    attrs = {
-        "srcs": attr.label_list(allow_files = True, mandatory = True),
-        "bin_dir": attr.string(mandatory = True),
-        "lib_dir": attr.string(mandatory = True),
-        "deps": attr.label_list(),
-    },
-    doc = "Symlinks srcs into a single lit_bin directory. All basenames must be unique.",
-)
 
 # We have to manually set "env" on the test rule because the builtin one is only
 # available in native rules. See

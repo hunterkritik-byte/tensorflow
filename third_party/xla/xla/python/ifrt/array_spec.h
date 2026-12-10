@@ -21,9 +21,9 @@ limitations under the License.
 
 #include "absl/base/nullability.h"
 #include "absl/log/log.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/python/ifrt/array_spec.pb.h"
 #include "xla/python/ifrt/dtype.h"
@@ -59,8 +59,6 @@ struct ArraySpec {
            are_pointees_equal(layout.get(), other.layout.get());
   }
 
-  bool operator!=(const ArraySpec& other) const { return !(*this == other); }
-
   template <typename H>
   friend H AbslHashValue(H h, const ArraySpec& value) {
     h = H::combine(std::move(h), value.dtype, value.shape);
@@ -78,7 +76,7 @@ struct ArraySpec {
   }
 
   // Constructs `ArraySpec` from `ArraySpecProto`.
-  static absl::StatusOr<ArraySpec> FromProto(Client* client,
+  static absl::StatusOr<ArraySpec> FromProto(Client* absl_nonnull client,
                                              const ArraySpecProto& proto);
 
   // Converts the array spec to a protobuf.

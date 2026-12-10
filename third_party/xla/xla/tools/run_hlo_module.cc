@@ -34,13 +34,13 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/evaluator/hlo_evaluator_interface.h"
@@ -49,11 +49,11 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/literal.h"
 #include "xla/literal_comparison.h"
+#include "xla/pjrt/gpu/allocator_config.h"
 #include "xla/pjrt/interpreter/interpreter_client.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
-#include "xla/pjrt/plugin/xla_gpu/xla_gpu_allocator_config.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_pjrt_client.h"
 #include "xla/service/hlo.pb.h"
@@ -242,12 +242,15 @@ absl::Status RunAndCompareInternal(
             .status());
   }
 
-  ABSL_ASSIGN_OR_RETURN(auto args,
-                   copy_result_on_failure(
-                       MakeFakeArguments(test_module.get(), engine,
-                                         options.use_large_float_range,
-                                         options.treat_gte_as_data_formatting),
-                       ModuleResult::kOtherError, test_run_result));
+  FakeArgumentsOptions fake_arguments_options;
+  fake_arguments_options.engine = engine;
+  fake_arguments_options.use_large_range = options.use_large_float_range;
+  fake_arguments_options.treat_gte_as_data_formatting =
+      options.treat_gte_as_data_formatting;
+  ABSL_ASSIGN_OR_RETURN(auto args, copy_result_on_failure(
+                                  MakeFakeArguments(test_module.get(),
+                                                    fake_arguments_options),
+                                  ModuleResult::kOtherError, test_run_result));
   // Use provided input literals as arguments, if any.
   if (iteration_literals_proto != nullptr &&
       iteration_literals_proto->arguments_size() != 0) {

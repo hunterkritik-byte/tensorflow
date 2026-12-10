@@ -23,14 +23,16 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/base/casts.h"
-#include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_cpu.h"
 #include "xla/pjrt/c/pjrt_c_api_wrapper_impl.h"
 #include "xla/pjrt/c_api_client/pjrt_c_api_client.h"
 #include "xla/pjrt/pjrt_api.h"
+#include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
 #include "xla/shape.h"
@@ -40,9 +42,14 @@ limitations under the License.
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/protobuf/error_codes.pb.h"
 #include "xla/xla_data.pb.h"
+#include "tensorflow/core/framework/resource_mgr.h"
+#include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/framework/types.pb.h"
+#include "tensorflow/core/platform/refcount.h"
 #include "tensorflow/core/tfrt/common/async_value_tensor.h"
+#include "tensorflow/core/tfrt/common/global_state.h"
+#include "tensorflow/core/tfrt/common/pjrt_state.h"
 #include "tensorflow/core/tfrt/common/pjrt_util.h"
 #include "tsl/platform/casts.h"
 
@@ -53,26 +60,26 @@ using ::testing::HasSubstr;
 using ::testing::NotNull;
 using ::tsl::testing::StatusIs;
 
-PJRT_Buffer* CreateCBuffer() {
-  auto status = pjrt::PjrtApi(DEVICE_CPU);
-  if (!status.ok()) {
-    CHECK_OK(pjrt::SetPjrtApi(DEVICE_CPU, GetPjrtApi()));
+absl::Status EnsureCpuPjrtApiRegistered() {
+  if (pjrt::PjrtApi(DEVICE_CPU).ok()) {
+    return absl::OkStatus();
   }
-  auto pjrt_client = xla::GetCApiClient(DEVICE_CPU);
-  CHECK_OK(pjrt_client.status());
-  auto c_api_client = absl::down_cast<xla::PjRtCApiClient*>(pjrt_client->get());
+  return pjrt::SetPjrtApi(DEVICE_CPU, GetPjrtApi());
+}
+
+absl::StatusOr<PJRT_Buffer*> CreateCBuffer(xla::PjRtCApiClient* c_api_client) {
   std::vector<int32_t> data(1, 0);
   xla::Shape shape = xla::ShapeUtil::MakeShape(xla::S32, {1});
+  xla::PjRtClient* client = c_api_client->pjrt_c_client()->client.get();
+  TF_ASSIGN_OR_RETURN(
+      std::unique_ptr<xla::PjRtBuffer> buffer,
+      client->BufferFromHostBuffer(
+          data.data(), shape.element_type(), shape.dimensions(),
+          /*byte_strides=*/std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          nullptr, client->memory_spaces()[0], /*device_layout=*/nullptr));
 
-  auto buffer = c_api_client->pjrt_c_client()->client->BufferFromHostBuffer(
-      data.data(), shape.element_type(), shape.dimensions(),
-      /*byte_strides=*/std::nullopt,
-      xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall, nullptr,
-      c_api_client->pjrt_c_client()->client->memory_spaces()[0],
-      /*device_layout=*/nullptr);
-  CHECK_OK(buffer.status());
-
-  return new PJRT_Buffer{std::move(*buffer), c_api_client->pjrt_c_client()};
+  return new PJRT_Buffer{std::move(buffer), c_api_client->pjrt_c_client()};
 }
 
 TEST(TensorPjRtBufferUtilTest, GetPjRtCBufferFromTensorNoBuffer) {
@@ -142,24 +149,26 @@ TEST(TensorPjRtBufferUtilTest, GetPjRtCBufferFromTensorSuccess) {
 }
 
 TEST(TensorPjRtBufferUtilTest, SetPjRtCBufferToTensorNotAsyncValueTensor) {
-  tensorflow::Tensor tensor(DT_FLOAT, {1});
+  TF_ASSERT_OK(EnsureCpuPjrtApiRegistered());
   TF_ASSERT_OK_AND_ASSIGN(auto pjrt_client, xla::GetCApiClient(DEVICE_CPU));
-  PJRT_Buffer* c_buffer = CreateCBuffer();
+  auto* c_api_client = absl::down_cast<xla::PjRtCApiClient*>(pjrt_client.get());
+  // pjrt_client must outlive tensor, which owns a buffer from it.
+  tensorflow::Tensor tensor(DT_FLOAT, {1});
+  TF_ASSERT_OK_AND_ASSIGN(PJRT_Buffer * c_buffer, CreateCBuffer(c_api_client));
 
-  TF_EXPECT_OK(SetPjRtCBufferToTensor(
-      c_buffer, absl::down_cast<xla::PjRtCApiClient*>(pjrt_client.get()),
-      &tensor));
+  TF_EXPECT_OK(SetPjRtCBufferToTensor(c_buffer, c_api_client, &tensor));
 }
 
 TEST(TensorPjRtBufferUtilTest, SetPjRtCBufferToTensorSuccess) {
+  TF_ASSERT_OK(EnsureCpuPjrtApiRegistered());
+  TF_ASSERT_OK_AND_ASSIGN(auto pjrt_client, xla::GetCApiClient(DEVICE_CPU));
+  auto* c_api_client = absl::down_cast<xla::PjRtCApiClient*>(pjrt_client.get());
+  // pjrt_client must outlive tensor, which owns a buffer from it.
   auto allocator = std::make_unique<AsyncValueAllocator>();
   tensorflow::Tensor tensor(allocator.get(), DT_FLOAT, {1});
-  TF_ASSERT_OK_AND_ASSIGN(auto pjrt_client, xla::GetCApiClient(DEVICE_CPU));
-  PJRT_Buffer* c_buffer = CreateCBuffer();
+  TF_ASSERT_OK_AND_ASSIGN(PJRT_Buffer * c_buffer, CreateCBuffer(c_api_client));
 
-  TF_EXPECT_OK(SetPjRtCBufferToTensor(
-      c_buffer, absl::down_cast<xla::PjRtCApiClient*>(pjrt_client.get()),
-      &tensor));
+  TF_EXPECT_OK(SetPjRtCBufferToTensor(c_buffer, c_api_client, &tensor));
 }
 
 TEST(TensorPjRtBufferUtilTest, GetPjRtCApiClientNotFound) {
@@ -200,6 +209,46 @@ TEST(TensorPjRtBufferUtilTest, GetPjRtCApiClientSuccess) {
       GetPjRtCApiClient(tensorflow::DeviceType(DEVICE_CPU)));
 
   EXPECT_THAT(pjrt_client_get, NotNull());
+}
+
+TEST(TensorPjRtBufferUtilTest, ResetPjRtClientSuccess) {
+  auto status = pjrt::PjrtApi(DEVICE_CPU);
+  if (!status.ok()) {
+    TF_ASSERT_OK(pjrt::SetPjrtApi(DEVICE_CPU, GetPjrtApi()));
+  }
+
+  TF_ASSERT_OK_AND_ASSIGN(auto pjrt_client, xla::GetCApiClient(DEVICE_CPU));
+  xla::PjRtClient* pjrt_client_ptr = pjrt_client.get();
+  TF_ASSERT_OK(SetPjRtClientInTFGlobalResourceManager(DEVICE_CPU,
+                                                      std::move(pjrt_client)));
+
+  ResourceMgr* rmgr = tfrt_global::GetTFGlobalResourceMgr();
+  PjRtState* pjrt_state = nullptr;
+  TF_ASSERT_OK(rmgr->Lookup(rmgr->default_container(), kPjRtStateResourceName,
+                            &pjrt_state));
+  core::ScopedUnref pjrt_state_ref(pjrt_state);
+  int initial_ref_count = pjrt_state->RefCount();
+
+  TF_ASSERT_OK(ResetPjRtClient(tensorflow::DeviceType(DEVICE_CPU)));
+
+  EXPECT_THAT(GetPjRtCApiClient(tensorflow::DeviceType(DEVICE_CPU)),
+              absl_testing::StatusIs(
+                  error::NOT_FOUND,
+                  HasSubstr(absl::StrCat(
+                      "PjRt client not found for device type ", DEVICE_CPU))));
+  // Verifies that the PJRT client is moved to unused and is still alive.
+  EXPECT_EQ(pjrt_client_ptr->platform_name(), "cpu");
+  // Verifies that ResetPjRtClient does not leak PjRtState reference count.
+  EXPECT_EQ(pjrt_state->RefCount(), initial_ref_count);
+
+  // Calling ResetPjRtClient again returns NOT_FOUND and does not leak ref
+  // count.
+  EXPECT_THAT(ResetPjRtClient(tensorflow::DeviceType(DEVICE_CPU)),
+              absl_testing::StatusIs(
+                  error::NOT_FOUND,
+                  HasSubstr(absl::StrCat(
+                      "PjRt client not found for device type ", DEVICE_CPU))));
+  EXPECT_EQ(pjrt_state->RefCount(), initial_ref_count);
 }
 
 }  // namespace

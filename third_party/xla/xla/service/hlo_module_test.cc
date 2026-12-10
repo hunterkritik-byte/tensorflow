@@ -22,6 +22,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
@@ -49,14 +50,12 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/service/buffer_value.h"
 #include "xla/service/compilation_environments.h"
-#include "xla/service/computation_placer.h"
+#include "xla/service/device_assignment.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/test_compilation_environment.pb.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
-#include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/lib/strings/proto_serialization.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/tuple_tree.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -150,7 +149,7 @@ TEST_F(HloModuleTest, CloneTest) {
   // Add a compilation environment to module
   auto env = std::make_unique<test::TestCompilationEnvironment1>();
   env->set_some_flag(10);
-  TF_ASSERT_OK(module->comp_envs().AddEnv(std::move(env)));
+  ASSERT_OK(module->comp_envs().AddEnv(std::move(env)));
 
   auto post_order = module->MakeComputationPostOrder();
   auto cloned_module = module->Clone("copy");
@@ -239,8 +238,7 @@ ENTRY entry () -> s32[] {
     backend_config="this string is opaque",
     to_apply=add_s32
 })";
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
   std::unique_ptr<HloModule> cloned_module = module->Clone();
   HloComputation* cloned_computation =
@@ -277,8 +275,7 @@ ENTRY entry () -> s32[] {
     backend_config="this string is opaque",
     called_computations={%add_s32_0, %add_s32_1}
 })";
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
   std::unique_ptr<HloModule> cloned_module = module->Clone();
   HloComputation* cloned_computation_0 =
@@ -307,8 +304,7 @@ ENTRY main {
   ROOT %fusion = s32[] fusion(%c), kind=kLoop, calls=fused_computation
 }
 )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
   std::unique_ptr<HloModule> cloned_module = module->Clone();
   HloComputation* cloned_computation =
@@ -382,9 +378,9 @@ ENTRY %axpy.v5 (alpha: f32[], x: f32[2,4], y: f32[2,4]) -> f32[2,4] {
   ROOT %add = f32[2,4]{1,0} add(f32[2,4]{1,0} %multiply, f32[2,4]{1,0} %y)
 }
 )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(text));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(text));
   ASSERT_FALSE(module->has_schedule());
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       auto module_copy,
       HloModule::CreateFromProto(module->ToProto(), module->config()));
   ASSERT_FALSE(module_copy->has_schedule());
@@ -403,13 +399,13 @@ ENTRY %axpy.v5 (alpha: f32[], x: f32[2,4], y: f32[2,4]) -> f32[2,4] {
   ROOT %add = f32[2,4]{1,0} add(f32[2,4]{1,0} %multiply, f32[2,4]{1,0} %y)
 }
 )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(text));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(text));
   ASSERT_TRUE(module->has_schedule());
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       auto module_copy,
       HloModule::CreateFromProto(module->ToProto(), module->config()));
   ASSERT_TRUE(module_copy->has_schedule());
-  TF_ASSERT_OK(module_copy->schedule().Verify());
+  ASSERT_OK(module_copy->schedule().Verify());
   EXPECT_EQ(module_copy->schedule().sequences().size(), 1);
   ASSERT_TRUE(module_copy->schedule().is_computation_scheduled(
       module_copy->entry_computation()));
@@ -439,7 +435,7 @@ ENTRY ReduceR3ToR2.v3 {
   ROOT reduce = f32[8,16]{1,0} reduce(input, constant), dimensions={2}, to_apply=add_F32.v3
 }
 )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(text));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(text));
 
   // Perform various transformations on the graph:
   //
@@ -455,7 +451,7 @@ ENTRY ReduceR3ToR2.v3 {
   HloComputation* reduction_clone =
       module->AddEmbeddedComputation(reduction->Clone());
   root->set_to_apply(reduction_clone);
-  TF_ASSERT_OK(module->RemoveEmbeddedComputation(reduction));
+  ASSERT_OK(module->RemoveEmbeddedComputation(reduction));
   HloInstruction* negate = entry->AddInstruction(
       HloInstruction::CreateUnary(root->shape(), HloOpcode::kNegate, root));
   entry->set_root_instruction(negate);
@@ -467,12 +463,12 @@ ENTRY ReduceR3ToR2.v3 {
   };
   AliasInfo alias_info;
   HloMemoryScheduler scheduler(&alias_info, size_fn);
-  TF_ASSERT_OK(scheduler.Run(module.get()).status());
+  ASSERT_OK(scheduler.Run(module.get()).status());
   ASSERT_TRUE(module->has_schedule());
 
   // Serialize and deserialize and verify that the instruction and computations
   // unique ids are the same.
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       auto module_copy,
       HloModule::CreateFromProto(module->ToProto(), module->config()));
 
@@ -537,7 +533,7 @@ TEST_F(HloModuleTest, VerifyReplaceComputationsWithReduceScatter) {
     ROOT %rs = f32[4,8,128]{2,1,0} reduce-scatter(f32[16,8,128]{2,1,0} %param), replica_groups={}, to_apply=%sum, dimensions={0}
   }
   )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(text));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(text));
 
   // Create a replacement computation
   HloComputation* new_comp;
@@ -582,7 +578,7 @@ TEST_F(HloModuleTest, VerifyReplaceComputationsWithSortOp) {
   }
   )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(text));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(text));
 
   // Create a replacement computation
   HloComputation* new_comp;
@@ -713,7 +709,7 @@ TEST_F(HloModuleTest, TwoComputationsFilterexecution_threads) {
       r0f32_, HloOpcode::kAdd, constant1, constant2));
   auto module = CreateNewVerifiedModule();
   auto* main_thread_computation = module->AddEntryComputation(builder.Build());
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       auto* async_done,
       main_thread_computation->CreateAsyncInstructions(
           add, {ShapeUtil::MakeScalarShape(U32)}, kParallelThreadName));
@@ -769,8 +765,8 @@ ENTRY ReduceR3ToR2.v3 {
   ROOT reduce = f32[8,16]{1,0} reduce(input, constant), dimensions={2}, to_apply=add_F32.v3
 }
 )";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(computation_text));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(computation_text));
 
   xla::HloModuleProtoWithConfig proto = module->ToProtoWithConfig();
   std::string serialized_module;
@@ -778,8 +774,8 @@ ENTRY ReduceR3ToR2.v3 {
   RecordProperty("serialized_module", proto.DebugString());
 
   // Verify that we can create a module from our parsed proto copy
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> reconstructed_module,
-                          HloModule::CreateFromProtoWithConfig(proto));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> reconstructed_module,
+                       HloModule::CreateFromProtoWithConfig(proto));
   xla::HloModuleProtoWithConfig reconstructed_module_proto =
       reconstructed_module->ToProtoWithConfig();
 
@@ -901,10 +897,10 @@ static absl::StatusOr<HloModuleConfigProto> MakeTestModuleConfigProto() {
 }
 
 TEST_F(HloModuleTest, HloModuleConfigCreateFromProto) {
-  TF_ASSERT_OK_AND_ASSIGN(HloModuleConfigProto input_proto,
-                          MakeTestModuleConfigProto());
-  TF_ASSERT_OK_AND_ASSIGN(auto good_config,
-                          HloModuleConfig::CreateFromProto(input_proto));
+  ASSERT_OK_AND_ASSIGN(HloModuleConfigProto input_proto,
+                       MakeTestModuleConfigProto());
+  ASSERT_OK_AND_ASSIGN(auto good_config,
+                       HloModuleConfig::CreateFromProto(input_proto));
   HloModuleConfigProto output_proto = good_config->ToProto();
 
   google::protobuf::util::MessageDifferencer diff;
@@ -917,8 +913,8 @@ TEST_F(HloModuleTest, HloModuleConfigToProto) {
   auto module = CreateNewVerifiedModule();
   const HloModuleConfig& good_config = module->config();
   HloModuleConfigProto first_proto = good_config.ToProto();
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModuleConfig> remade_config,
-                          HloModuleConfig::CreateFromProto(first_proto));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModuleConfig> remade_config,
+                       HloModuleConfig::CreateFromProto(first_proto));
   ASSERT_NE(remade_config, nullptr);
   HloModuleConfigProto second_proto = remade_config->ToProto();
 
@@ -937,7 +933,7 @@ ENTRY main {
   ROOT %result = s32[] parameter(0)
 }
 )";
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(text));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(text));
   EXPECT_TRUE(module->get_stack_frame(StackFrameId{1}).empty());
 
   auto module_proto = module->ToProto();
@@ -958,7 +954,7 @@ ENTRY main {
       ->mutable_metadata()
       ->set_stack_frame_id(1);
 
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       auto module_with_stack_frames,
       HloModule::CreateFromProto(module_proto, module->config()));
 
@@ -1000,6 +996,130 @@ TEST_F(HloModuleTest, PrintOriginalValue) {
       "entry_computation_layout={()->f32[]}\n\nENTRY %Constant () -> "
       "f32[] {\n  ROOT %constant = f32[] constant(42)\n}\n\n",
       module->ToString(HloPrintOptions().set_print_original_value(false)));
+}
+
+TEST_F(HloModuleTest, ReplaceComputationsDeterministicPostOrder) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule replace_deterministic
+
+old_0 {
+  p = f32[] parameter(0)
+  ROOT r = f32[] negate(p)
+}
+
+old_1 {
+  p = f32[] parameter(0)
+  ROOT r = f32[] abs(p)
+}
+
+old_2 {
+  p = f32[] parameter(0)
+  ROOT r = f32[] exponential(p)
+}
+
+old_3 {
+  p = f32[] parameter(0)
+  ROOT r = f32[] log(p)
+}
+
+old_4 {
+  p = f32[] parameter(0)
+  ROOT r = f32[] tanh(p)
+}
+
+old_5 {
+  p = f32[] parameter(0)
+  ROOT r = f32[] sine(p)
+}
+
+shared_old {
+  p = f32[] parameter(0)
+  ROOT r = f32[] cosine(p)
+}
+
+wrapper_0 {
+  p = f32[] parameter(0)
+  c0 = f32[] call(p), to_apply=old_0
+  c1 = f32[] call(c0), to_apply=old_1
+  c2 = f32[] call(c1), to_apply=old_2
+  c3 = f32[] call(c2), to_apply=old_3
+  c4 = f32[] call(c3), to_apply=old_4
+  c5 = f32[] call(c4), to_apply=old_5
+  ROOT s = f32[] call(c5), to_apply=shared_old
+}
+
+wrapper_1 {
+  p = f32[] parameter(0)
+  ROOT s = f32[] call(p), to_apply=shared_old
+}
+
+wrapper_2 {
+  p = f32[] parameter(0)
+  ROOT s = f32[] call(p), to_apply=shared_old
+}
+
+wrapper_3 {
+  p = f32[] parameter(0)
+  ROOT s = f32[] call(p), to_apply=shared_old
+}
+
+wrapper_4 {
+  p = f32[] parameter(0)
+  ROOT s = f32[] call(p), to_apply=shared_old
+}
+
+ENTRY main {
+  p = f32[] parameter(0)
+  w0 = f32[] call(p), to_apply=wrapper_0
+  w1 = f32[] call(w0), to_apply=wrapper_1
+  w2 = f32[] call(w1), to_apply=wrapper_2
+  w3 = f32[] call(w2), to_apply=wrapper_3
+  ROOT w4 = f32[] call(w3), to_apply=wrapper_4
+}
+)hlo";
+
+  // Keep modules alive across iterations so each run gets distinct computation
+  // and instruction pointer addresses.
+  std::vector<std::unique_ptr<VerifiedHloModule>> modules;
+  std::vector<std::string> expected_order;
+  constexpr int kNumRuns = 16;
+  modules.reserve(kNumRuns);
+  for (int run = 0; run < kNumRuns; ++run) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+    absl::flat_hash_map<HloComputation*, HloComputation*> replacements;
+    auto make_new_comp = [&](absl::string_view name) {
+      HloComputation::Builder b(name);
+      HloInstruction* p =
+          b.AddInstruction(HloInstruction::CreateParameter(0, r0f32_, "p"));
+      b.AddInstruction(
+          HloInstruction::CreateUnary(r0f32_, HloOpcode::kCopy, p));
+      return module->AddEmbeddedComputation(b.Build());
+    };
+    for (int i = 0; i < 6; ++i) {
+      HloComputation* old_comp =
+          module->GetComputationWithName(absl::StrCat("old_", i));
+      ASSERT_NE(old_comp, nullptr);
+      replacements[old_comp] = make_new_comp(absl::StrCat("new_", i));
+    }
+    HloComputation* shared_old = module->GetComputationWithName("shared_old");
+    ASSERT_NE(shared_old, nullptr);
+    replacements[shared_old] = make_new_comp("shared_new");
+
+    module->ReplaceComputations(replacements);
+
+    std::vector<std::string> actual_order;
+    for (const HloComputation* comp : module->MakeComputationPostOrder()) {
+      actual_order.emplace_back(comp->name());
+    }
+    if (run == 0) {
+      expected_order = actual_order;
+    } else {
+      EXPECT_EQ(actual_order, expected_order)
+          << "Nondeterministic computation post-order on run " << run;
+    }
+    modules.push_back(std::move(module));
+  }
 }
 
 }  // namespace

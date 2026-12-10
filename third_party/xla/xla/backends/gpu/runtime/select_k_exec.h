@@ -37,6 +37,15 @@ namespace xla::gpu {
 //   batch: Number of rows (matrices) in the batch.
 //   n: Number of columns (elements per row) in input matrices.
 //   k: Number of top elements to select per row.
+//   scratch_buffer: Pre-allocated device memory for RAFT workspace.
+//
+// Preconditions:
+//   - `__gpu$TopK` is an XLA-internal target. For unsigned integer key types
+//     (`uint32_t`, `uint64_t`) with `k <= 256`, RAFT WarpSort reserves `0` as
+//     its internal dummy sentinel when selecting maxima (`select_min = false`,
+//     upstream rapidsai/raft#1822), so callers must ensure all input keys are
+//     non-zero (for example, packed `[key, ~idx]` keys with strict `n < 65536`
+//     for `uint32_t` or `n < 2^32` for `uint64_t`).
 //
 // Returns:
 //   absl::Status indicating success or failure of the operation.
@@ -48,7 +57,8 @@ absl::Status select_k_exec(int device_ordinal,
                            ::stream_executor::DeviceAddressBase data_out,
                            ::stream_executor::DeviceAddressBase indices_out,
                            std::uint32_t batch, std::uint32_t n,
-                           std::uint32_t k);
+                           std::uint32_t k,
+                           ::stream_executor::DeviceAddressBase scratch_buffer);
 
 }  // namespace xla::gpu
 

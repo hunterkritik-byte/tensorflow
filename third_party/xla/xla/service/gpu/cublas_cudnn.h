@@ -52,12 +52,6 @@ enum class CudnnConvKind {
                        // => output
 };
 
-enum class CudnnNormKind {
-  kLayerForwardInfer,
-  kLayerForwardTrain,
-  kLayerBackward,
-};
-
 enum class CudnnfMHAKind {
   kSoftmaxDropout,
   kSoftmax,
@@ -192,8 +186,8 @@ inline constexpr absl::string_view kCudnnConvReorderFilterAndBiasCallTarget =
 // kConvolution opcode.
 bool IsCustomCallToDnnConvolution(const HloInstruction& hlo);
 
-// Returns true if `hlo` is a convolution fusion.
-bool IsConvFusion(const HloInstruction& hlo);
+// Returns true if `hlo` is a cuDNN fusion.
+bool IsCudnnFusion(const HloInstruction& hlo);
 
 // Returns true if `hlo` will be implemented as a call to cuDNN convolution
 // reordering helper (required for int8x32 convolutions).
@@ -268,6 +262,12 @@ bool IsCustomCallToBlockScaledDot(const HloInstruction& hlo);
 inline constexpr absl::string_view
     kCubDeviceRadixSortUnassignedScratchSizeTarget =
         "xla.gpu.ext.cub_sort_unassigned_scratch_size";
+inline constexpr absl::string_view
+    kCubDeviceRadixSortKeysUnassignedScratchSizeTarget =
+        "xla.gpu.ext.cub_sort_keys_unassigned_scratch_size";
+inline constexpr absl::string_view
+    kCubDeviceRadixSortPairsUnassignedScratchSizeTarget =
+        "xla.gpu.ext.cub_sort_pairs_unassigned_scratch_size";
 
 inline constexpr absl::string_view kCubDeviceRadixSortPairsTarget =
     "xla.gpu.ext.cub_sort_pairs";

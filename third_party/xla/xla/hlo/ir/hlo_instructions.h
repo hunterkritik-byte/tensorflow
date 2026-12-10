@@ -29,16 +29,16 @@ limitations under the License.
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "absl/hash/hash.h"
+#include "absl/log/check.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/comparison_util.h"
-#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_clone_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
-#include "xla/hlo/ir/hlo_domain_metadata.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_print_options.h"
@@ -46,12 +46,13 @@ limitations under the License.
 #include "xla/layout.h"
 #include "xla/literal.h"
 #include "xla/literal_pool.h"
+#include "xla/primitive_util.h"
 #include "xla/printer.h"
+#include "xla/protobuf_util.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/lib/gtl/iterator_range.h"
-#include "xla/tsl/platform/logging.h"  // IWYU pragma: keep
 #include "xla/window_util.h"
 #include "xla/xla_data.pb.h"
 
@@ -72,12 +73,17 @@ class HloDimensionsInstruction : public HloInstruction {
       case HloOpcode::kConcatenate:
       case HloOpcode::kReduce:
       case HloOpcode::kReverse:
+      case HloOpcode::kShuffle:
       case HloOpcode::kSort:
       case HloOpcode::kTranspose:
         return true;
       default:
         return false;
     }
+  }
+
+  void HashAdditionalAttributes(absl::HashState h) const override {
+    absl::HashState::combine(std::move(h), dimensions());
   }
 
  protected:
@@ -284,16 +290,17 @@ class HloAsyncInstruction : public HloInstruction {
   HloAsyncInstruction* async_chain_start() const;
   // Returns async-done instruction of the async chain.
   HloAsyncInstruction* async_chain_done() const;
+  // Returns the next async instruction in the async chain, or nullptr if this
+  // is async-done.
+  HloAsyncInstruction* async_chain_next() const;
   // Returns the chain of async op referencing this computation,
-  // where *begin(GetAsyncChain()) is the async-start op and
-  // *end(GetAsyncChain()) is the async-done op.
+  // where GetAsyncChain().front() is the async-start op and
+  // GetAsyncChain().back() is the async-done op.
   std::vector<HloAsyncInstruction*> GetAsyncChain() const;
 
   bool HasSideEffect() const override {
     return async_wrapped_instruction()->HasSideEffect();
   }
-
-  void UpdateAsyncChain();
 
   // Updates all future instructions in the async chain to match the shape of
   // the current instruction.
@@ -301,13 +308,10 @@ class HloAsyncInstruction : public HloInstruction {
 
  protected:
   // Helper to constructs async-{start,update,done}.
-  HloAsyncInstruction(HloOpcode opcode, const Shape& shape,
-                      absl::Span<HloInstruction* const> operands,
-                      HloOpcode async_wrapped_opcode);
-
-  // Constructs async-{update,done}.
-  HloAsyncInstruction(HloOpcode opcode, const Shape& shape,
-                      HloInstruction* operand);
+  HloAsyncInstruction(
+      HloOpcode opcode, const Shape& shape,
+      absl::Span<HloInstruction* const> operands,
+      std::optional<HloOpcode> async_wrapped_opcode = std::nullopt);
 
  private:
   // async-{update,done} inherit all their attributes from async-start,
@@ -348,7 +352,7 @@ class HloAsyncStartInstruction : public HloAsyncInstruction,
 
   absl::string_view async_execution_thread() const override {
     return async_execution_thread_;
-  };
+  }
   void set_async_execution_thread(
       absl::string_view async_execution_thread) override;
   void ToProto(HloInstructionProto* proto) const override;
@@ -377,6 +381,39 @@ class HloAsyncStartInstruction : public HloAsyncInstruction,
       HloCloneContext* context) const override;
 
   std::string async_execution_thread_ = kMainExecutionThread;
+};
+
+// Creates async-update.
+class HloAsyncUpdateInstruction : public HloAsyncInstruction,
+                                  public HloAliasible {
+ public:
+  using HloAliasible::output_to_operand_aliasing;
+  using HloAliasible::set_output_to_operand_aliasing;
+  HloAsyncUpdateInstruction(
+      const Shape& shape, absl::Span<HloInstruction* const> operands,
+      std::optional<HloOpcode> async_wrapped_opcode = std::nullopt);
+
+  void ToProto(HloInstructionProto* proto) const override;
+
+  static bool ClassOf(const HloInstruction* hlo) {
+    switch (hlo->opcode()) {
+      case HloOpcode::kAsyncUpdate:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+ private:
+  void PrintExtraAttributesImpl(AttributePrinter& printer,
+                                const HloPrintOptions& options) const override;
+  bool IdenticalSlowPath(
+      const HloInstruction& other,
+      absl::FunctionRef<bool(const HloComputation*, const HloComputation*)>
+          eq_computations) const override;
+  std::unique_ptr<HloInstruction> CloneWithNewOperandsImpl(
+      const Shape& shape, absl::Span<HloInstruction* const> new_operands,
+      HloCloneContext* context) const override;
 };
 
 class HloCopyStartInstruction : public HloInstruction {
@@ -417,17 +454,21 @@ class HloCopyStartInstruction : public HloInstruction {
 
 class HloCompareInstruction : public HloInstruction {
  public:
-  explicit HloCompareInstruction(const Shape& shape, HloInstruction* lhs,
-                                 HloInstruction* rhs,
-                                 ComparisonDirection direction,
-                                 std::optional<Comparison::Type> type);
+  explicit HloCompareInstruction(
+      const Shape& shape, HloInstruction* lhs, HloInstruction* rhs,
+      ComparisonDirection direction,
+      std::optional<ComparisonOrder> order = std::nullopt);
   ComparisonDirection direction() const { return compare_.GetDirection(); }
   ComparisonOrder order() const { return compare_.GetOrder(); }
-  Comparison::Type type() const { return compare_.GetType(); }
+  const Comparison& comparison() const { return compare_; }
   void ToProto(HloInstructionProto* proto) const override;
 
   static bool ClassOf(const HloInstruction* hlo) {
     return hlo->opcode() == HloOpcode::kCompare;
+  }
+
+  void HashAdditionalAttributes(absl::HashState h) const override {
+    absl::HashState::combine(std::move(h), direction(), order());
   }
 
  private:
@@ -1049,6 +1090,10 @@ class HloCollectivePermuteInstruction : public HloChannelInstruction {
            hlo->opcode() == HloOpcode::kCollectivePermuteStart;
   }
 
+  void HashAdditionalAttributes(absl::HashState h) const override {
+    absl::HashState::combine(std::move(h), source_target_pairs());
+  }
+
   // Whether this is an in-place collective permute (with dynamic slice
   // operands). Derived from the presence of slice_sizes.
   bool inplace() const { return !slice_sizes_.empty(); }
@@ -1070,9 +1115,51 @@ class HloCollectivePermuteInstruction : public HloChannelInstruction {
   const std::vector<std::vector<int64_t>> slice_sizes_;
 };
 
+class HloCollectiveReduceInstruction : public HloAllReduceInstructionBase {
+ public:
+  explicit HloCollectiveReduceInstruction(
+      const Shape& shape, absl::Span<HloInstruction* const> operands,
+      HloComputation* reduce_computation,
+      std::shared_ptr<CollectiveDeviceListBase> device_list,
+      bool constrain_layout, const std::optional<int64_t>& channel_id,
+      bool use_global_device_ids, bool has_dynamic_root);
+
+  ABSL_DEPRECATED("Use CollectiveDeviceList instead of list of ReplicaGroup.")
+  explicit HloCollectiveReduceInstruction(
+      const Shape& shape, absl::Span<HloInstruction* const> operands,
+      HloComputation* reduce_computation,
+      absl::Span<const ReplicaGroup> replica_groups, bool constrain_layout,
+      const std::optional<int64_t>& channel_id, bool use_global_device_ids,
+      bool has_dynamic_root);
+
+  bool has_dynamic_root() const { return has_dynamic_root_; }
+
+  static bool ClassOf(const HloInstruction* hlo) {
+    return hlo->opcode() == HloOpcode::kCollectiveReduce;
+  }
+
+ protected:
+  void PrintExtraAttributesImpl(AttributePrinter& printer,
+                                const HloPrintOptions& options) const override;
+  void ToProto(HloInstructionProto* proto) const override;
+
+ private:
+  bool IdenticalSlowPathIgnoringChannelIdValues(
+      const HloInstruction& other,
+      absl::FunctionRef<bool(const HloComputation*, const HloComputation*)>
+          eq_computations) const override;
+
+  std::unique_ptr<HloInstruction> CloneWithNewOperandsImpl(
+      const Shape& shape, absl::Span<HloInstruction* const> new_operands,
+      HloCloneContext* context) const override;
+
+  bool has_dynamic_root_;
+};
+
 inline bool HloAllReduceInstructionBase::ClassOf(const HloInstruction* hlo) {
   return HloAllReduceInstruction::ClassOf(hlo) ||
-         hlo->opcode() == HloOpcode::kReduceScatter;
+         hlo->opcode() == HloOpcode::kReduceScatter ||
+         HloCollectiveReduceInstruction::ClassOf(hlo);
 }
 
 inline bool HloCollectiveInstruction::ClassOf(const HloInstruction* hlo) {
@@ -1103,6 +1190,47 @@ class HloReverseInstruction : public HloDimensionsInstruction {
   std::unique_ptr<HloInstruction> CloneWithNewOperandsImpl(
       const Shape& shape, absl::Span<HloInstruction* const> new_operands,
       HloCloneContext* context) const override;
+};
+
+class HloShuffleInstruction : public HloDimensionsInstruction {
+ public:
+  explicit HloShuffleInstruction(const Shape& shape, HloInstruction* operand,
+                                 absl::Span<const int64_t> dimensions,
+                                 const ShuffleMode& mode);
+
+  static bool ClassOf(const HloInstruction* hlo) {
+    return hlo->opcode() == HloOpcode::kShuffle;
+  }
+
+  const ShuffleMode& shuffle_mode() const { return mode_; }
+  ShuffleMode* mutable_shuffle_mode() { return &mode_; }
+  ShuffleMode::ModeCase mode() const { return mode_.mode_case(); }
+  void ToProto(HloInstructionProto* proto) const override;
+
+  // Accessors for the inner attributes of each mode.
+  const ShuffleMode::Rotate& rotate() const {
+    CHECK(mode_.has_rotate());
+    return mode_.rotate();
+  }
+  ShuffleMode::Rotate* mutable_rotate() {
+    CHECK(mode_.has_rotate());
+    return mode_.mutable_rotate();
+  }
+
+ private:
+  std::unique_ptr<HloInstruction> CloneWithNewOperandsImpl(
+      const Shape& shape, absl::Span<HloInstruction* const> new_operands,
+      HloCloneContext* context) const override;
+
+  bool IdenticalSlowPath(
+      const HloInstruction& other,
+      absl::FunctionRef<bool(const HloComputation*, const HloComputation*)>
+          eq_computations) const override;
+
+  void PrintExtraAttributesImpl(AttributePrinter& printer,
+                                const HloPrintOptions& options) const override;
+
+  ShuffleMode mode_;
 };
 
 class HloConcatenateInstruction : public HloDimensionsInstruction {
@@ -1402,6 +1530,11 @@ class HloSliceInstruction : public HloInstruction {
     return hlo->opcode() == HloOpcode::kSlice;
   }
 
+  void HashAdditionalAttributes(absl::HashState h) const override {
+    absl::HashState::combine(std::move(h), slice_starts(), slice_limits(),
+                             slice_strides());
+  }
+
  private:
   void PrintExtraAttributesImpl(AttributePrinter& printer,
                                 const HloPrintOptions& options) const override;
@@ -1433,12 +1566,12 @@ class HloConstantInstruction : public HloInstruction {
   // Clone the literal if necessary (do not modify the shared instance).
   Literal* mutable_literal() {
     if (literal_.use_count() > 1) {
-      literal_.reset(new Literal(literal_->Clone()));
+      literal_ = std::make_shared<Literal>(literal_->Clone());
     }
     return literal_.get();
   }
   // Returns whether there is literal associated with this instruction.
-  bool HasLiteral() const { return static_cast<bool>(literal_); }
+  bool HasLiteral() const { return literal_ != nullptr; }
   void DropLiteral() { literal_ = nullptr; }
   void ToProto(HloInstructionProto* proto) const override;
 
@@ -1454,8 +1587,9 @@ class HloConstantInstruction : public HloInstruction {
 
   // Canonicalize constant literal using the given literal pool.
   bool Canonicalize(LiteralPool* literal_pool) {
-    if (literal_pool && literal_) {
-      auto canonical = literal_pool->GetCanonicalLiteral(literal_);
+    if (literal_pool != nullptr && literal_ != nullptr) {
+      std::shared_ptr<Literal> canonical =
+          literal_pool->GetCanonicalLiteral(literal_);
       if (canonical != literal_) {
         literal_ = std::move(canonical);
         return true;
@@ -1464,11 +1598,19 @@ class HloConstantInstruction : public HloInstruction {
     return false;
   }
 
-  // Add literal to the hash state.
+  // Hashes the literal the way Identical compares it: by value, ignoring the
+  // literal's layout, over at most 64 bytes. Literal equality compares sub
+  // byte types under a bit mask and dynamic arrays only up to their dynamic
+  // sizes, so their bytes stay out.
   void HashAdditionalAttributes(absl::HashState h) const override {
-    if (HasLiteral()) {
-      absl::HashState::combine(std::move(h),
-                               Literal::AbslHashable<true>(literal()));
+    if (!HasLiteral()) {
+      return;
+    }
+    const Shape& shape = literal().shape();
+    if (shape.IsArray() && shape.is_static() &&
+        !primitive_util::IsSubByteNonPredType(shape.element_type())) {
+      LiteralBase::Hash<absl::HashState, /*kIsLayoutSensitive=*/false,
+                        /*kByteLimit=*/64>(std::move(h), literal());
     }
   }
 
@@ -1510,13 +1652,13 @@ class HloCallableInstruction : public HloInstruction, public HloAliasible {
                          absl::Span<HloComputation* const> called_computations);
 
   HloCallableInstruction(HloOpcode opcode, const Shape& shape,
-                         absl::string_view name, absl::string_view attributes,
+                         const std::string& name, const std::string& attributes,
                          int64_t version);
 
   HloCallableInstruction(HloOpcode opcode, const Shape& shape,
                          absl::Span<HloInstruction* const> operands,
-                         HloComputation* decomposition, absl::string_view name,
-                         absl::string_view attributes, int64_t version);
+                         HloComputation* decomposition, const std::string& name,
+                         const std::string& attributes, int64_t version);
 
   ~HloCallableInstruction() override;
 
@@ -1561,12 +1703,11 @@ class HloCallableInstruction : public HloInstruction, public HloAliasible {
   }
 
   FrontendAttributes BuildFrontendAttributesForComposite(
-      absl::string_view name,
+      const std::string& name,
       std::optional<absl::string_view> attributes = std::nullopt,
       std::optional<int64_t> version = std::nullopt) {
     FrontendAttributes frontend_attributes;
-    frontend_attributes.mutable_map()->insert(
-        {"composite.name", std::string(name)});
+    frontend_attributes.mutable_map()->insert({"composite.name", name});
     frontend_attributes.mutable_map()->insert(
         {"composite.attributes",
          attributes.has_value() ? std::string(*attributes) : "{}"});
@@ -1735,13 +1876,13 @@ class HloCallInstruction : public HloCallableInstruction {
                      HloComputation* called_computation);
 
   HloCallInstruction(const Shape& shape, HloInstruction* decomposition_root,
-                     absl::string_view name, absl::string_view attributes,
+                     const std::string& name, const std::string& attributes,
                      int64_t version);
 
   HloCallInstruction(const Shape& shape,
                      absl::Span<HloInstruction* const> operands,
-                     HloComputation* decomposition, absl::string_view name,
-                     absl::string_view attributes, int64_t version);
+                     HloComputation* decomposition, const std::string& name,
+                     const std::string& attributes, int64_t version);
 
   static bool ClassOf(const HloInstruction* hlo) {
     return hlo->opcode() == HloOpcode::kCall;
@@ -1862,6 +2003,10 @@ class HloGetTupleElementInstruction : public HloInstruction {
     return hlo->opcode() == HloOpcode::kGetTupleElement;
   }
 
+  void HashAdditionalAttributes(absl::HashState h) const override {
+    absl::HashState::combine(std::move(h), tuple_index());
+  }
+
  private:
   void PrintExtraAttributesImpl(AttributePrinter& printer,
                                 const HloPrintOptions& options) const override;
@@ -1913,14 +2058,12 @@ class HloInfeedInstruction : public HloInstruction {
  public:
   explicit HloInfeedInstruction(const Shape& infeed_shape,
                                 HloInstruction* token_operand,
-                                absl::string_view config);
+                                const std::string& config);
   // Returns the infeed configuration string. The infeed configuration includes
   // any metadata needed for the backend compiler (e.g., infeed buffer address)
   // and is target-dependent.
   std::string infeed_config() const { return infeed_config_; }
-  void set_infeed_config(absl::string_view config) {
-    infeed_config_ = std::string(config);
-  }
+  void set_infeed_config(const std::string& config) { infeed_config_ = config; }
   // Returns the shape of the data received by the infeed. This is not the same
   // as the shape of the infeed instruction which produces a tuple containing
   // the infeed data shape and a TOKEN.
@@ -1962,8 +2105,8 @@ class HloOutfeedInstruction : public HloInstruction {
   Shape* mutable_outfeed_shape() { return &outfeed_shape_; }
   // Returns the config for the Outfeed instruction.
   const std::string& outfeed_config() const { return outfeed_config_; }
-  void set_outfeed_config(absl::string_view config) {
-    outfeed_config_ = std::string(config);
+  void set_outfeed_config(const std::string& config) {
+    outfeed_config_ = config;
   }
   void ToProto(HloInstructionProto* proto) const override;
 
@@ -1992,12 +2135,13 @@ class HloOutfeedInstruction : public HloInstruction {
 class HloConvolutionInstruction : public HloInstruction {
  public:
   explicit HloConvolutionInstruction(
-      const Shape& shape, HloInstruction* lhs, HloInstruction* rhs,
+      const Shape& shape, absl::Span<HloInstruction* const> operands,
       int64_t feature_group_count, int64_t batch_group_count,
       const Window& window,
       const ConvolutionDimensionNumbers& dimension_numbers,
       const PrecisionConfig& precision_config,
       const SparsityConfig& sparsity_config,
+      const BlockScalingConfig& block_scaling_config,
       ConvolutionKind convolution_kind = CONVOLUTION_KIND_UNSET);
   const Window& window() const override { return window_; }
   void set_window(const Window& window) override { window_ = window; }
@@ -2040,11 +2184,23 @@ class HloConvolutionInstruction : public HloInstruction {
     sparsity_config_ = sparsity_config;
   }
 
+  const BlockScalingConfig& block_scaling_config() const {
+    return block_scaling_config_;
+  }
+  void set_block_scaling_config(const BlockScalingConfig& config) {
+    block_scaling_config_ = config;
+  }
+
   std::string ToCategory() const override;
   void ToProto(HloInstructionProto* proto) const override;
 
   static bool ClassOf(const HloInstruction* hlo) {
     return hlo->opcode() == HloOpcode::kConvolution;
+  }
+
+  void HashAdditionalAttributes(absl::HashState h) const override {
+    absl::HashState::combine(
+        std::move(h), protobuf_util::ProtobufHashBySerialization(window()));
   }
 
  private:
@@ -2072,6 +2228,8 @@ class HloConvolutionInstruction : public HloInstruction {
   PrecisionConfig precision_config_;
   // The sparsity configuration used for the convolution.
   SparsityConfig sparsity_config_;
+  // Convolution block scaling config.
+  BlockScalingConfig block_scaling_config_;
   // Conv type (fprop, dgrad, wgrad)
   ConvolutionKind convolution_kind_ = CONVOLUTION_KIND_UNSET;
 };
@@ -2104,7 +2262,8 @@ class HloReduceWindowInstruction : public HloInstruction {
   // Returns the shapes of input tensors to be reduced.
   absl::InlinedVector<const Shape*, 2> input_shapes() const {
     absl::InlinedVector<const Shape*, 2> shapes;
-    for (const auto* op : inputs()) {
+    shapes.reserve(inputs().size());
+    for (const HloInstruction* op : inputs()) {
       shapes.push_back(&op->shape());
     }
     return shapes;
@@ -2112,7 +2271,8 @@ class HloReduceWindowInstruction : public HloInstruction {
   // Returns the init values of the reduction.
   absl::InlinedVector<const Shape*, 2> init_value_shapes() const {
     absl::InlinedVector<const Shape*, 2> shapes;
-    for (const auto* op : init_values()) {
+    shapes.reserve(init_values().size());
+    for (const HloInstruction* op : init_values()) {
       shapes.push_back(&op->shape());
     }
     return shapes;
@@ -2123,6 +2283,7 @@ class HloReduceWindowInstruction : public HloInstruction {
     if (shape().IsArray()) {
       shapes.push_back(&shape());
     } else {
+      shapes.reserve(shape().tuple_shapes().size());
       for (const Shape& tuple_element_shape : shape().tuple_shapes()) {
         shapes.push_back(&tuple_element_shape);
       }
@@ -2146,6 +2307,11 @@ class HloReduceWindowInstruction : public HloInstruction {
 
   static bool ClassOf(const HloInstruction* hlo) {
     return hlo->opcode() == HloOpcode::kReduceWindow;
+  }
+
+  void HashAdditionalAttributes(absl::HashState h) const override {
+    absl::HashState::combine(
+        std::move(h), protobuf_util::ProtobufHashBySerialization(window()));
   }
 
  private:
@@ -2339,6 +2505,10 @@ class HloCustomCallInstruction : public HloCallableInstruction {
     return hlo->opcode() == HloOpcode::kCustomCall;
   }
 
+  void HashAdditionalAttributes(absl::HashState h) const override {
+    absl::HashState::combine(std::move(h), custom_call_target());
+  }
+
   class PerInstructionStorage {
     // Abstract class for per-instruction storage.
    public:
@@ -2428,6 +2598,12 @@ class HloPadInstruction : public HloInstruction {
     return hlo->opcode() == HloOpcode::kPad;
   }
 
+  void HashAdditionalAttributes(absl::HashState h) const override {
+    absl::HashState::combine(
+        std::move(h),
+        protobuf_util::ProtobufHashBySerialization(padding_config()));
+  }
+
  private:
   void PrintExtraAttributesImpl(AttributePrinter& printer,
                                 const HloPrintOptions& options) const override;
@@ -2459,7 +2635,8 @@ class HloDynamicIndexInstruction : public HloInstruction {
   // Returns the shapes of the index operands.
   std::vector<Shape> index_shapes() const {
     std::vector<Shape> shapes;
-    auto indices = index_operands();
+    absl::Span<HloInstruction* const> indices = index_operands();
+    shapes.reserve(indices.size());
     for (const HloInstruction* index : indices) {
       shapes.push_back(index->shape());
     }
@@ -2670,6 +2847,10 @@ class HloIotaInstruction : public HloInstruction {
     return hlo->opcode() == HloOpcode::kIota;
   }
 
+  void HashAdditionalAttributes(absl::HashState h) const override {
+    absl::HashState::combine(std::move(h), iota_dimension());
+  }
+
  private:
   void PrintExtraAttributesImpl(AttributePrinter& printer,
                                 const HloPrintOptions& options) const override;
@@ -2693,6 +2874,25 @@ class HloDotInstruction : public HloInstruction {
                              HloInstruction* rhs,
                              const DotDimensionNumbers& dimension_numbers,
                              const PrecisionConfig& precision_config);
+
+  explicit HloDotInstruction(const Shape& shape,
+                             absl::Span<HloInstruction* const> operands,
+                             const DotDimensionNumbers& dimension_numbers,
+                             const PrecisionConfig& precision_config,
+                             const SparsityConfig& sparsity_config,
+                             const BlockScalingConfig& block_scaling_config);
+
+  const SparsityConfig& sparsity_config() const { return sparsity_config_; }
+  void set_sparsity_config(const SparsityConfig& sparsity_config) {
+    sparsity_config_ = sparsity_config;
+  }
+
+  const BlockScalingConfig& block_scaling_config() const {
+    return block_scaling_config_;
+  }
+  void set_block_scaling_config(const BlockScalingConfig& config) {
+    block_scaling_config_ = config;
+  }
 
   // Returns data on the dimension numbers used for a dot operation.
   const DotDimensionNumbers& dot_dimension_numbers() const {
@@ -2720,6 +2920,8 @@ class HloDotInstruction : public HloInstruction {
     return hlo->opcode() == HloOpcode::kDot;
   }
 
+  void HashAdditionalAttributes(absl::HashState h) const override;
+
  private:
   void PrintExtraAttributesImpl(AttributePrinter& printer,
                                 const HloPrintOptions& options) const override;
@@ -2738,6 +2940,71 @@ class HloDotInstruction : public HloInstruction {
   // Information used to communicate to the implementation about the algorithm
   // used to produce results. See the documentation on precision_config().
   PrecisionConfig precision_config_;
+
+  // The sparsity configuration used for the dot.
+  SparsityConfig sparsity_config_;
+
+  // Dot block scaling config.
+  BlockScalingConfig block_scaling_config_;
+};
+
+// A dot with structured sparsity, block scaling, or both. Operands 0 and 1 are
+// lhs and rhs; the remaining operands (sparsity indices, scales, zero points)
+// are referenced by index from `sparsity_config` and `block_scaling_config`.
+class HloDotGeneralInstruction : public HloInstruction {
+ public:
+  explicit HloDotGeneralInstruction(
+      const Shape& shape, absl::Span<HloInstruction* const> operands,
+      const DotDimensionNumbers& dimension_numbers,
+      const PrecisionConfig& precision_config,
+      const SparsityConfig& sparsity_config,
+      const BlockScalingConfig& block_scaling_config);
+
+  const DotDimensionNumbers& dot_dimension_numbers() const {
+    return dot_dimension_numbers_;
+  }
+  DotDimensionNumbers* mutable_dot_dimension_numbers() {
+    return &dot_dimension_numbers_;
+  }
+
+  const PrecisionConfig& precision_config() const { return precision_config_; }
+  PrecisionConfig* mutable_precision_config() { return &precision_config_; }
+
+  const SparsityConfig& sparsity_config() const { return sparsity_config_; }
+  void set_sparsity_config(const SparsityConfig& sparsity_config) {
+    sparsity_config_ = sparsity_config;
+  }
+
+  const BlockScalingConfig& block_scaling_config() const {
+    return block_scaling_config_;
+  }
+  void set_block_scaling_config(const BlockScalingConfig& config) {
+    block_scaling_config_ = config;
+  }
+
+  void ToProto(HloInstructionProto* proto) const override;
+
+  static bool ClassOf(const HloInstruction* hlo) {
+    return hlo->opcode() == HloOpcode::kDotGeneral;
+  }
+
+  void HashAdditionalAttributes(absl::HashState h) const override;
+
+ private:
+  void PrintExtraAttributesImpl(AttributePrinter& printer,
+                                const HloPrintOptions& options) const override;
+  bool IdenticalSlowPath(
+      const HloInstruction& other,
+      absl::FunctionRef<bool(const HloComputation*, const HloComputation*)>
+          eq_computations) const override;
+  std::unique_ptr<HloInstruction> CloneWithNewOperandsImpl(
+      const Shape& shape, absl::Span<HloInstruction* const> new_operands,
+      HloCloneContext* context) const override;
+
+  DotDimensionNumbers dot_dimension_numbers_;
+  PrecisionConfig precision_config_;
+  SparsityConfig sparsity_config_;
+  BlockScalingConfig block_scaling_config_;
 };
 
 class HloRaggedDotInstruction : public HloInstruction {
@@ -2870,44 +3137,6 @@ class HloScaledDotInstruction : public HloInstruction {
   PrecisionConfig precision_config_;
 };
 
-class HloDomainInstruction : public HloInstruction {
- public:
-  explicit HloDomainInstruction(
-      const Shape& shape, HloInstruction* operand,
-      std::unique_ptr<DomainMetadata> operand_side_metadata,
-      std::unique_ptr<DomainMetadata> user_side_metadata);
-
-  void ToProto(HloInstructionProto* proto) const override;
-
-  // Retrieves the operand side metadata of a kDomain instruction.
-  const DomainMetadata& operand_side_metadata() const {
-    return *operand_side_metadata_;
-  }
-  // Retrieves the user side metadata of a kDomain instruction.
-  const DomainMetadata& user_side_metadata() const {
-    return *user_side_metadata_;
-  }
-
-  static bool ClassOf(const HloInstruction* hlo) {
-    return hlo->opcode() == HloOpcode::kDomain;
-  }
-
- private:
-  void PrintExtraAttributesImpl(AttributePrinter& printer,
-                                const HloPrintOptions& options) const override;
-  bool IdenticalSlowPath(
-      const HloInstruction& other,
-      absl::FunctionRef<bool(const HloComputation*, const HloComputation*)>
-          eq_computations) const override;
-  // Implementation for non-common logic of CloneWithNewOperands.
-  std::unique_ptr<HloInstruction> CloneWithNewOperandsImpl(
-      const Shape& shape, absl::Span<HloInstruction* const> new_operands,
-      HloCloneContext* context) const override;
-
-  std::unique_ptr<DomainMetadata> operand_side_metadata_;
-  std::unique_ptr<DomainMetadata> user_side_metadata_;
-};
-
 class HloGetDimensionSizeInstruction : public HloInstruction {
  public:
   explicit HloGetDimensionSizeInstruction(const Shape& shape,
@@ -3024,6 +3253,11 @@ class HloRngBitGeneratorInstruction : public HloInstruction {
 
 inline constexpr absl::string_view kPinCustomCallTarget = "Pin";
 inline constexpr absl::string_view kUnpinCustomCallTarget = "Unpin";
+// Target name of the custom call that fans out a buffer into concurrent stream
+// views.
+inline constexpr absl::string_view kFanOutCustomCallTarget = "FanOut";
+// Target name of the custom call that fans in / joins concurrent stream views.
+inline constexpr absl::string_view kFanInCustomCallTarget = "FanIn";
 inline constexpr absl::string_view kCreateBufferCustomCallTarget =
     "CreateBuffer";
 

@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/pjrt/cpu/cpu_pjrt_compiler.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -25,6 +26,8 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "riegeli/base/any.h"
+#include "riegeli/bytes/reader.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/pjrt/cpu/cpu_client.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
@@ -32,7 +35,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology_description.h"
-#include "xla/stream_executor/platform/initialize.h"
+#include "xla/pjrt/proto/topology_description.pb.h"
 
 namespace xla::cpu {
 namespace {
@@ -47,30 +50,46 @@ absl::StatusOr<const CpuTopologyDescription*> GetCpuTopology(
   return &absl::down_cast<const xla::CpuTopologyDescription&>(topology);
 }
 
+PjRtCpuRawClient* GetRawClient(PjRtClient* client) {
+  auto* common_client = dynamic_cast<CommonPjRtClient*>(client);
+  if (!common_client) {
+    return nullptr;
+  }
+  return common_client->raw_client()->down_cast<PjRtCpuRawClient>();
+}
+
 }  // namespace
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> CpuPjRtCompiler::Compile(
+absl::StatusOr<PjRtExecutableRef> CpuPjRtCompiler::Compile(
     CompileOptions options, const XlaComputation& computation,
     const PjRtTopologyDescription& topology, PjRtClient* client) {
   ABSL_ASSIGN_OR_RETURN(const CpuTopologyDescription* cpu_topology,
                    GetCpuTopology(topology));
+  if (auto* raw_client = GetRawClient(client)) {
+    return raw_client->Compile(computation, *cpu_topology,
+                               client->process_index(), std::move(options));
+  }
 
   ABSL_ASSIGN_OR_RETURN(
       auto executable,
       CompileCpuExecutable(computation, std::move(options), *cpu_topology));
-  return std::unique_ptr<PjRtExecutable>(std::move(executable));
+  return PjRtExecutableRef(std::move(executable));
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> CpuPjRtCompiler::Compile(
+absl::StatusOr<PjRtExecutableRef> CpuPjRtCompiler::Compile(
     CompileOptions options, MaybeOwningMlirModule module,
     const PjRtTopologyDescription& topology, PjRtClient* client) {
   ABSL_ASSIGN_OR_RETURN(const CpuTopologyDescription* cpu_topology,
                    GetCpuTopology(topology));
+  if (auto* raw_client = GetRawClient(client)) {
+    return raw_client->Compile(std::move(module), *cpu_topology,
+                               client->process_index(), std::move(options));
+  }
 
   ABSL_ASSIGN_OR_RETURN(auto executable,
                    CompileCpuExecutable(std::move(module), std::move(options),
                                         *cpu_topology));
-  return std::unique_ptr<PjRtExecutable>(std::move(executable));
+  return PjRtExecutableRef(std::move(executable));
 }
 
 absl::StatusOr<std::unique_ptr<PjRtTopologyDescription>>
@@ -84,10 +103,26 @@ CpuPjRtCompiler::DeserializePjRtTopologyDescription(
   return CpuTopologyDescription::FromProto(proto);
 }
 
+absl::StatusOr<PjRtExecutableRef> CpuPjRtCompiler::DeserializeExecutable(
+    const PjRtTopologyDescription& topology,
+    riegeli::Any<riegeli::Reader*> reader,
+    std::optional<CompileOptions>&& options,
+    const DeserializeExecutableOptions& deserialize_options) {
+  ABSL_ASSIGN_OR_RETURN(auto* cpu_topology, GetCpuTopology(topology));
+  return PjRtCpuExecutable::Deserialize(std::move(reader), *cpu_topology,
+                                        std::move(options));
+}
+
 }  // namespace xla::cpu
 
-STREAM_EXECUTOR_REGISTER_MODULE_INITIALIZER(pjrt_register_cpu_compiler, {
-  std::unique_ptr<xla::PjRtCompiler> compiler =
-      std::make_unique<xla::cpu::CpuPjRtCompiler>();
-  PjRtRegisterDefaultCompiler(xla::CpuName(), std::move(compiler));
-});
+// Doesn't use STREAM_EXECUTOR_REGISTER_MODULE_INITIALIZER to ensure it is
+// always registered.
+struct RegisterPjRtCpuCompiler {
+  RegisterPjRtCpuCompiler() {
+    std::unique_ptr<xla::PjRtCompiler> compiler =
+        std::make_unique<xla::cpu::CpuPjRtCompiler>();
+    PjRtRegisterDefaultCompiler(xla::CpuName(), std::move(compiler));
+  }
+};
+
+static RegisterPjRtCpuCompiler registration;

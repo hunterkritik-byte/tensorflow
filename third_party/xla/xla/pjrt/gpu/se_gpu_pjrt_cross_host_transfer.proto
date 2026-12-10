@@ -27,9 +27,9 @@ message StreamExecutorGpuCrossHostRecvDescriptor {
   // Offset of the buffer within the allocation.
   int64 buffer_offset = 3;
 
-  // Serialized fabric handle for the allocation that contains the flag.
-  bytes flag_handle = 4;
+  // Key prefix in key-value store used by the sender to signal completion.
+  string rendezvous_key = 4;
 
-  // Offset of the flag within the allocation.
-  int64 flag_offset = 5;
+  // Total number of buffers in the batch.
+  int32 num_buffers = 5;
 }

@@ -655,6 +655,120 @@ class MapStageTest(test.TestCase):
       )
       self.evaluate(v)
 
+  def testMapUnstageNoKeyOutOfRangeIndex(self):
+    # MapUnstageNoKey with an out-of-range index after MapStage must surface
+    # a normal InvalidArgumentError from check_index(), not a fatal CHECK
+    # inside Tensor::CheckIsAlignedAndSingleElement. The CHECK can fire if
+    # popitem() reaches copy_or_move_tensors() with an empty local key
+    # tensor, because check_index() formats its error using
+    # key.scalar<int64_t>()() and Tensor::scalar() requires a 1-element
+    # tensor.
+    stage_op = data_flow_ops.gen_data_flow_ops.map_stage(
+        key=constant_op.constant([1], dtype=dtypes.int64),
+        indices=constant_op.constant([0], dtype=dtypes.int32),
+        values=[constant_op.constant([1.0], dtype=dtypes.float32)],
+        dtypes=[dtypes.float32],
+        capacity=10,
+        memory_limit=0,
+        container='',
+        shared_name='test_map_unstage_no_key_oob',
+        name=None,
+    )
+    self.evaluate(stage_op)
+    with self.assertRaisesRegex(errors.InvalidArgumentError, 'out of bounds'):
+      result = data_flow_ops.gen_data_flow_ops.map_unstage_no_key(
+          indices=[1],
+          dtypes=[dtypes.int64, dtypes.float32],
+          capacity=10,
+          memory_limit=0,
+          container='',
+          shared_name='test_map_unstage_no_key_oob',
+          name=None,
+      )
+      self.evaluate(result)
+
+  def testOrderedMapUnstageNoKeyOutOfRangeIndex(self):
+    # Parallel coverage for the ordered variant. OrderedMapUnstageNoKey
+    # shares StagingMap::popitem() with MapUnstageNoKey via the
+    # StagingMap<bool Ordered> template, so the same out-of-range-index
+    # path must surface InvalidArgumentError rather than abort.
+    stage_op = data_flow_ops.gen_data_flow_ops.ordered_map_stage(
+        key=constant_op.constant([1], dtype=dtypes.int64),
+        indices=constant_op.constant([0], dtype=dtypes.int32),
+        values=[constant_op.constant([1.0], dtype=dtypes.float32)],
+        dtypes=[dtypes.float32],
+        capacity=10,
+        memory_limit=0,
+        container='',
+        shared_name='test_ordered_map_unstage_no_key_oob',
+        name=None,
+    )
+    self.evaluate(stage_op)
+    with self.assertRaisesRegex(errors.InvalidArgumentError, 'out of bounds'):
+      result = data_flow_ops.gen_data_flow_ops.ordered_map_unstage_no_key(
+          indices=[1],
+          dtypes=[dtypes.int64, dtypes.float32],
+          capacity=10,
+          memory_limit=0,
+          container='',
+          shared_name='test_ordered_map_unstage_no_key_oob',
+          name=None,
+      )
+      self.evaluate(result)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testMapStageValuesIndicesMismatch(self):
+    # MapStage must reject an indices tensor whose element count differs from
+    # the number of values. With more indices than values the staged tuple is
+    # shorter than dtypes_, and a later MapUnstage/MapPeek then indexes the
+    # stored OptionalTuple out of bounds (heap read, then a move/reset write).
+    for name, indices, values in [
+        ('more_indices', [0, 1, 2, 3], [[1.0]]),
+        ('fewer_indices', [0], [[1.0], [2.0]]),
+    ]:
+      with self.assertRaisesRegex(
+          errors.InvalidArgumentError, 'does not match number of values'
+      ):
+        op = data_flow_ops.gen_data_flow_ops.map_stage(
+            key=constant_op.constant([1], dtype=dtypes.int64),
+            indices=constant_op.constant(indices, dtype=dtypes.int32),
+            values=[
+                constant_op.constant(v, dtype=dtypes.float32) for v in values
+            ],
+            dtypes=[dtypes.float32] * 4,
+            capacity=0,
+            memory_limit=0,
+            container='',
+            shared_name=f'test_map_stage_mismatch_{name}',
+            name=None,
+        )
+        self.evaluate(op)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testOrderedMapStageValuesIndicesMismatch(self):
+    # Parallel coverage for the ordered variant, which shares StagingMap::put.
+    for name, indices, values in [
+        ('more_indices', [0, 2], [[1.0]]),
+        ('fewer_indices', [0], [[1.0], [2.0]]),
+    ]:
+      with self.assertRaisesRegex(
+          errors.InvalidArgumentError, 'does not match number of values'
+      ):
+        op = data_flow_ops.gen_data_flow_ops.ordered_map_stage(
+            key=constant_op.constant([1], dtype=dtypes.int64),
+            indices=constant_op.constant(indices, dtype=dtypes.int32),
+            values=[
+                constant_op.constant(v, dtype=dtypes.float32) for v in values
+            ],
+            dtypes=[dtypes.float32] * 4,
+            capacity=0,
+            memory_limit=0,
+            container='',
+            shared_name=f'test_ordered_map_stage_mismatch_{name}',
+            name=None,
+        )
+        self.evaluate(op)
+
 
 if __name__ == '__main__':
   test.main()

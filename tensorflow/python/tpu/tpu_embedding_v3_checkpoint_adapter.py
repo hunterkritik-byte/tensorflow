@@ -234,7 +234,7 @@ class EmbeddingUnshardToShardCallback(checkpoint_adapter.ReshardCallback):
         checkpoint_key,
         shape_and_slice_spec,
     )
-    for i, layout in enumerate(self._to_shard_layout):
+    for i, layout in enumerate(self._to_shard_layout):  # pyrefly: ignore[bad-argument-type, not-iterable]
       sub_checkpoint_key = checkpoint_key.replace(
           self._main_checkpoint_name, self._checkpoint_local_names[i]
       )
@@ -269,7 +269,7 @@ class EmbeddingUnshardToShardCallback(checkpoint_adapter.ReshardCallback):
       The resharded tensor slice.
     """
     return _shard_from_cpu_to_sc(
-        checkpoint_values, shape_and_slice, self._to_shard_layout
+        checkpoint_values, shape_and_slice, self._to_shard_layout  # pyrefly: ignore[bad-argument-type]
     )
 
 
@@ -289,7 +289,7 @@ class EmbeddingReshardCallback(checkpoint_adapter.ReshardCallback):
     Args:
       object_local_name:  The local name of the object being restored.
       from_shard_layouts: A dictionary in stacked table name to a list of its
-        consituent table layouts.  The layouts are coming from the checkpoint
+        constituent table layouts.  The layouts are coming from the checkpoint
         being restored.
       to_shard_layouts: a list of target layouts that will be resharded to.
     """

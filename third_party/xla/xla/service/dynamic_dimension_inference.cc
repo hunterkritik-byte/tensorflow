@@ -50,9 +50,9 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_original_value.h"
+#include "xla/hlo/transforms/call_inliner.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
-#include "xla/service/call_inliner.h"
 #include "xla/service/dynamic_window_utils.h"
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/service/hlo_value.h"
@@ -97,7 +97,8 @@ WidenComputation(HloComputation* narrow_comp, const Shape& wide_shape) {
       HloInstruction::CreateCall(narrow_comp->root_instruction()->shape(),
                                  {truncated_parameter}, narrow_comp));
   call_narrow_comp->set_original_value(
-      std::make_shared<OriginalValue>(OriginalValue::SyntheticCall()));
+      std::make_shared<OriginalValue>(call_narrow_comp->shape(),
+                                      /*call_hierarchy=*/""));
   wide_comp->set_root_instruction(call_narrow_comp,
                                   /*accept_different_shape=*/true);
   ABSL_ASSIGN_OR_RETURN(auto inline_map, CallInliner::Inline(call_narrow_comp));
@@ -188,6 +189,8 @@ class DynamicDimensionInferenceVisitor : public DfsHloRewriteVisitor {
 
   absl::Status HandleReverse(HloInstruction* hlo) override;
 
+  absl::Status HandleShuffle(HloInstruction* hlo) override;
+
   absl::Status HandleSelectAndScatter(HloInstruction* hlo) override;
 
   absl::Status HandleGetTupleElement(HloInstruction* hlo) override;
@@ -216,7 +219,7 @@ class DynamicDimensionInferenceVisitor : public DfsHloRewriteVisitor {
 
   absl::Status HandleMap(HloInstruction* hlo) override;
 
-  absl::Status HandleDomain(HloInstruction* hlo) override;
+  absl::Status HandleOptimizationBarrier(HloInstruction* hlo) override;
 
   absl::Status HandleAsyncStart(HloInstruction* hlo) override;
 
@@ -483,6 +486,22 @@ absl::Status DynamicDimensionInferenceVisitor::HandleCustomCall(
         // returns the padded data output and the dynamic sizes of input
         // dimensions.
         ShapeIndex data_output = {0};
+        SetDynamicSize(hlo, data_output, i, dynamic_size);
+      }
+    }
+    return absl::OkStatus();
+  }
+
+  if (hlo->custom_call_target() == "PadRealToStatic") {
+    TF_RET_CHECK(hlo->operand_count() > 0);
+    const Shape& input_shape = hlo->operand(0)->shape();
+    TF_RET_CHECK(input_shape.IsArray());
+    TF_RET_CHECK(hlo->operand_count() >= 1 + input_shape.dimensions().size());
+
+    for (int64_t i = 0; i < input_shape.dimensions().size(); ++i) {
+      if (input_shape.is_dynamic_dimension(i)) {
+        HloInstruction* dynamic_size = hlo->mutable_operand(i + 1);
+        ShapeIndex data_output = {};
         SetDynamicSize(hlo, data_output, i, dynamic_size);
       }
     }
@@ -1117,7 +1136,7 @@ absl::Status DynamicDimensionInferenceVisitor::PassThroughDynamicDimension(
   return absl::OkStatus();
 }
 
-absl::Status DynamicDimensionInferenceVisitor::HandleDomain(
+absl::Status DynamicDimensionInferenceVisitor::HandleOptimizationBarrier(
     HloInstruction* hlo) {
   return PassThroughDynamicDimension(hlo);
 }
@@ -1669,10 +1688,26 @@ absl::Status DynamicDimensionInferenceVisitor::HandleReduceWindow(
         }
 
         if (!window_util::IsTrivialWindowDimension(window_dim)) {
+          // Explicit window padding extends the input; add it to the dynamic
+          // size. Base dilation is still ignored.
+          const int64_t total_padding =
+              window_dim.padding_low() + window_dim.padding_high();
+          if (total_padding != 0) {
+            dynamic_size = hlo->AddInstruction(HloInstruction::CreateBinary(
+                dynamic_size->shape(), HloOpcode::kAdd, dynamic_size,
+                hlo->AddInstruction(HloInstruction::CreateConstant(
+                    LiteralUtil::CreateR0<int32_t>(
+                        static_cast<int32_t>(total_padding))))));
+          }
           DynamicWindowDims dynamic_window_dims = GetWindowedOutputSize(
               dynamic_size, window_dim.size(), window_dim.window_dilation(),
               window_dim.stride(), PaddingType::PADDING_VALID);
           dynamic_size = dynamic_window_dims.output_size;
+          // Clamp at zero, as static shape inference does.
+          dynamic_size = hlo->AddInstruction(HloInstruction::CreateBinary(
+              dynamic_size->shape(), HloOpcode::kMaximum, dynamic_size,
+              hlo->AddInstruction(
+                  HloInstruction::CreateConstant(LiteralUtil::Zero(S32)))));
         }
 
         // The dimensions of all data operands of a variadic reduce window have
@@ -1843,6 +1878,27 @@ absl::Status DynamicDimensionInferenceVisitor::HandleDynamicUpdateSlice(
 absl::Status DynamicDimensionInferenceVisitor::HandleReverse(
     HloInstruction* hlo) {
   return PassThroughDynamicDimension(hlo);
+}
+
+absl::Status DynamicDimensionInferenceVisitor::HandleShuffle(
+    HloInstruction* hlo) {
+  if (!CanInfer(hlo)) {
+    return absl::OkStatus();
+  }
+  return ForEachOperandDynamicDimension(
+      hlo,
+      [&](HloInstruction* /*operand*/, ShapeIndex /*index*/, int64_t dimension,
+          int64_t /*operand_index*/,
+          HloInstruction* dynamic_size) -> absl::Status {
+        if (absl::c_linear_search(hlo->dimensions(), dimension)) {
+          return Unimplemented(
+              "Dynamic dimension propagation on shuffled dimension %d of %s is "
+              "not supported",
+              dimension, hlo->ToString());
+        }
+        SetDynamicSize(hlo, {}, dimension, dynamic_size);
+        return absl::OkStatus();
+      });
 }
 
 absl::Status DynamicDimensionInferenceVisitor::HandleGather(
@@ -2269,6 +2325,13 @@ absl::Status DynamicDimensionInferenceVisitor::HandleWhile(
   if (operands_to_add.empty()) {
     return absl::OkStatus();
   }
+  // The dynamic sizes are passed through the loop as extra tuple elements,
+  // which requires tuple-shaped loop state.
+  if (!original_shape.IsTuple()) {
+    return Unimplemented(
+        "Dynamic dimension in non-tuple while loop state is not supported: %s",
+        hlo->ToString());
+  }
 
   HloInstruction* old_tuple_operand = hlo->mutable_operand(0);
   HloInstruction* old_body_root = hlo->while_body()->root_instruction();
@@ -2480,8 +2543,8 @@ absl::StatusOr<bool> DynamicDimensionInferenceVisitor::RequiresPadToStatic(
       return true;
     }
     if (use.instruction->opcode() != HloOpcode::kCustomCall ||
-        !use.instruction->IsCustomCall({"PadToStatic", "Sharding",
-                                        "SPMDShardToFullShape",
+        !use.instruction->IsCustomCall({"PadToStatic", "PadRealToStatic",
+                                        "Sharding", "SPMDShardToFullShape",
                                         "SPMDFullToShardShape"})) {
       if (parent_->op_supports_dynamism_handler_ == nullptr) {
         return true;

@@ -53,16 +53,19 @@ do_external_licenses_check(){
 @pybind11_abseil//pybind11_abseil
 @org_tensorflow//
 @com_github_googlecloudplatform_google_cloud_cpp//google
-@com_github_grpc_grpc//src/compiler
+@grpc//src/compiler
 @com_google_protobuf//upb_generator
+@llvm-project//libc/src/__support/math
 @llvm-project//third-party/siphash
 @platforms//os
 @ml_dtypes_py//ml_dtypes
 @ruy//
+@rules_cc//
 @rules_java_builtin//toolchains
 @rules_ml_toolchain//
 @rules_python//
 @stablehlo//stablehlo/experimental
+@.*org_brotli//
 EOF
 
   # grep patterns for targets which are allowed to be extra licenses
@@ -77,6 +80,7 @@ EOF
 @com_google_absl//
 @com_google_protobuf//
 @internal_platforms_do_not_use//host
+@fpnge//
 @jpegxl//
 @pybind11_abseil//pybind11_abseil
 //external
@@ -89,6 +93,10 @@ EOF
 @ml_dtypes_py//
 @ruy//
 @rules_ml_toolchain//
+@curl//
+@platforms//host
+@png//
+@snappy//
 EOF
 
   license_query "attr('licenses', 'notice', deps($BUILD_TARGET))" > $BATS_TEST_TMPDIR/expected_licenses
@@ -221,9 +229,9 @@ EOF
     --@local_config_cuda//:enable_cuda \
     --@local_config_cuda//cuda:include_cuda_libs=false \
     --repo_env=HERMETIC_CUDA_VERSION="12.5.1" \
-    --repo_env=HERMETIC_CUDNN_VERSION="9.3.0" \
+    --repo_env=HERMETIC_CUDNN_VERSION="9.10.0" \
     --repo_env=HERMETIC_NVSHMEM_VERSION="3.2.5" \
-    --repo_env=HERMETIC_NCCL_VERSION="2.29.7" \
+    --repo_env=HERMETIC_NCCL_VERSION="2.30.7" \
     "somepath(//tensorflow/tools/pip_package:wheel, " \
     "@local_config_cuda//cuda:cudart + "\
     "@local_config_cuda//cuda:cudart + "\
@@ -247,9 +255,9 @@ EOF
     --@local_config_cuda//:enable_cuda \
     --@local_config_cuda//cuda:include_cuda_libs=false \
     --repo_env=HERMETIC_CUDA_VERSION="12.5.1" \
-    --repo_env=HERMETIC_CUDNN_VERSION="9.3.0" \
+    --repo_env=HERMETIC_CUDNN_VERSION="9.10.0" \
     --repo_env=HERMETIC_NVSHMEM_VERSION="3.2.5" \
-    --repo_env=HERMETIC_NCCL_VERSION="2.29.7" \
+    --repo_env=HERMETIC_NCCL_VERSION="2.30.7" \
     --define framework_shared_object=false \
     "somepath(//tensorflow/tools/pip_package:wheel, " \
     "@local_config_cuda//cuda:cudart + "\
@@ -322,7 +330,7 @@ EOF
 
 # See b/279852433 (internal).
 @test "Verify that it's possible to query every TensorFlow target without BUILD errors" {
-    bazel query --keep_going --deleted_packages=tensorflow/tools/toolchains/win/20240424,tensorflow/tools/toolchains/win/tf_win_05022023,tensorflow/tools/toolchains/win/bazel_211,tensorflow/tools/toolchains/win2022/20260322,tensorflow/tools/toolchains/win2022/20241118,tensorflow/tools/lib_package "deps(//tensorflow/... - attr(tags, 'manual|no_oss|gpu|metal|tflite|android|ios', //tensorflow/...) - //tensorflow/tools/pip_package:prebuilt_tf_py_import - //tensorflow/tools/pip_package:prebuilt_tf_py_import_unpacked_wheel)" > /dev/null
+    bazel query --keep_going --deleted_packages=tensorflow/tools/toolchains/win/20240424,tensorflow/tools/toolchains/win/tf_win_05022023,tensorflow/tools/toolchains/win/bazel_211,tensorflow/tools/toolchains/win2022/20260322,tensorflow/tools/toolchains/win2022/20241118,tensorflow/tools/toolchains/win2022/t20260812,tensorflow/tools/lib_package "deps(//tensorflow/... - attr(tags, 'manual|no_oss|gpu|metal|tflite|android|ios', //tensorflow/...) - //tensorflow/tools/pip_package:prebuilt_tf_py_import - //tensorflow/tools/pip_package:prebuilt_tf_py_import_unpacked_wheel)" > /dev/null
 }
 
 teardown_file() {

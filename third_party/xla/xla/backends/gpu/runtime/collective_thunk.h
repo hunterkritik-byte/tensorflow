@@ -30,6 +30,8 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
+#include "xla/backends/gpu/collectives/gpu_communicator.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
@@ -38,15 +40,16 @@ limitations under the License.
 #include "xla/core/collectives/communicator.h"
 #include "xla/hlo/ir/collective_op_group_mode.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/layout.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/service/rendezvous.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -80,9 +83,7 @@ struct FirstCallRendezvousKey {
     return H::combine(std::move(h), key.clique_key);
   }
   friend bool operator==(const FirstCallRendezvousKey& a,
-                         const FirstCallRendezvousKey& b) {
-    return a.clique_key == b.clique_key;
-  }
+                         const FirstCallRendezvousKey& b) = default;
 };
 
 //===----------------------------------------------------------------------===//
@@ -105,6 +106,11 @@ class CollectiveThunk : public Command {
     int64_t source_memory_space;
     int64_t destination_memory_space;
 
+    bool IsRMA() const {
+      return source_memory_space == Layout::kCollectiveMemorySpace &&
+             destination_memory_space == Layout::kCollectiveMemorySpace;
+    }
+
     absl::StatusOr<CollectiveBufferProto> ToProto() const;
     static absl::StatusOr<Buffer> FromProto(
         const CollectiveBufferProto& buffer_proto,
@@ -121,7 +127,7 @@ class CollectiveThunk : public Command {
   static std::string GetDeviceString(const CollectiveParams& params);
 
   virtual CollectiveCliqueRequests::CliqueRequirements GetCliqueRequirements(
-      const GpuCliqueKey& clique_key) {
+      const GpuCliqueKey& clique_key, const PrepareParams& params) {
     return {};
   }
 
@@ -130,7 +136,6 @@ class CollectiveThunk : public Command {
   bool requires_warmup() const override { return true; }
 
   absl::Status Prepare(const PrepareParams& params) override;
-  absl::Status Initialize(const InitializeParams& params) override;
   absl::Status ExecuteOnStream(const ExecuteParams& params) override;
   absl::StatusOr<const se::CommandBuffer::Command*> Record(
       const ExecuteParams& execute_params, const RecordParams& record_params,
@@ -151,6 +156,13 @@ class CollectiveThunk : public Command {
   bool use_symmetric_memory() const;
   bool use_peer_memory() const;
 
+  // Returns true if RunCollective records a launch-completion event when
+  // executed with `params`.
+  virtual absl::StatusOr<bool> SupportsLaunchCompletion(
+      const ExecuteParams& params) const {
+    return false;
+  }
+
  protected:
   // Returns true if the first call to this collective operation has to be
   // guarded with a rendezvous synchronization with other local participants
@@ -168,15 +180,6 @@ class CollectiveThunk : public Command {
   // for one-sided or device-initiated collectives.
   virtual absl::Status PrepareCollective(const PrepareParams& params,
                                          const GpuCliqueKey& clique_key) {
-    return absl::OkStatus();
-  }
-
-  // Initializes collective operation for execution.
-  //
-  // At this stage it is possible to resolve buffer slices from a buffer
-  // assignment, but the content of all buffers is undefined.
-  virtual absl::Status InitializeCollective(const InitializeParams& params,
-                                            const GpuCliqueKey& clique_key) {
     return absl::OkStatus();
   }
 
@@ -199,6 +202,12 @@ class CollectiveThunk : public Command {
   virtual const CollectiveConfig& config() const = 0;
 
   virtual bool CanUseSymmetricBuffer() const { return false; }
+
+  // Returns true when at least one buffer in `buffers` has non-zero elements,
+  // the collective clique has more than one rank, and the communicator
+  // supports launch-completion events.
+  absl::StatusOr<bool> CommSupportsLaunchCompletion(
+      const ExecuteParams& params, absl::Span<const Buffer> buffers) const;
 
   const absl::StatusOr<std::vector<std::vector<GlobalDeviceId>>>&
   device_groups() const {
@@ -292,6 +301,12 @@ struct DeviceBufferPair {
   se::DeviceAddressBase destination_buffer;
   int64_t source_memory_space;
   int64_t destination_memory_space;
+
+  // Only buffers in the collective memory space are remotely accessible.
+  bool IsRMA() const {
+    return source_memory_space == Layout::kCollectiveMemorySpace &&
+           destination_memory_space == Layout::kCollectiveMemorySpace;
+  }
 };
 
 absl::StatusOr<std::vector<DeviceBufferPair>> ConvertToDeviceBuffers(
@@ -303,6 +318,14 @@ absl::StatusOr<std::vector<DeviceBufferPair>> ConvertToDeviceBuffers(
 absl::StatusOr<std::vector<CollectiveThunk::Buffer>> GetCollectiveBuffers(
     const BufferAssignment& buffer_assignment, const HloInstruction* inst,
     Thunk::Kind kind, bool has_dynamic_root);
+
+// One call per buffer, the largest alone with the event after the other calls.
+// Takes the launch event only if there is at least one launch that records it.
+absl::Status LaunchInGroups(
+    GpuCommunicator& comm, absl::Span<const DeviceBufferPair> buffers,
+    absl::FunctionRef<absl::StatusOr<stream_executor::Event*>()>
+        take_launch_event,
+    absl::FunctionRef<absl::Status(int64_t, stream_executor::Event*)> launch);
 
 }  // namespace xla::gpu
 

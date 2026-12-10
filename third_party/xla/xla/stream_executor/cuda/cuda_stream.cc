@@ -41,9 +41,11 @@ limitations under the License.
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "xla/stream_executor/activate_context.h"
 #include "xla/stream_executor/cuda/cuda_context.h"
+#include "xla/stream_executor/cuda/cuda_device_allocator.h"
 #include "xla/stream_executor/cuda/cuda_event.h"
 #include "xla/stream_executor/cuda/cuda_executor.h"
 #include "xla/stream_executor/cuda/cuda_status.h"
+#include "xla/stream_executor/cuda/green_context.h"
 #include "xla/stream_executor/cuda/host_callback_registry.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/event.h"
@@ -92,7 +94,7 @@ absl::StatusOr<CUstream> CreateStream(StreamExecutor* executor, int priority) {
         cuStreamCreateWithPriority(&stream, CU_STREAM_NON_BLOCKING, priority)));
   }
 
-  VLOG(2) << "successfully created stream " << stream << " for executor "
+  VLOG(2) << "Successfully created stream " << stream << " for executor "
           << executor << " on thread";
   return stream;
 }
@@ -115,7 +117,7 @@ absl::Status AsynchronousMemcpyD2H(StreamExecutor* executor, void* host_dst,
   ABSL_RETURN_IF_ERROR(
       cuda::ToStatus(cuMemcpyDtoHAsync(host_dst, gpu_src, size, stream)));
 
-  VLOG(2) << "successfully enqueued async memcpy d2h of " << size
+  VLOG(2) << "Successfully enqueued async memcpy D2H of " << size
           << " bytes from " << absl::bit_cast<void*>(gpu_src) << " to "
           << host_dst << " on stream " << stream;
   return absl::OkStatus();
@@ -128,7 +130,7 @@ absl::Status AsynchronousMemcpyH2D(StreamExecutor* executor,
   ABSL_RETURN_IF_ERROR(
       cuda::ToStatus(cuMemcpyHtoDAsync(gpu_dst, host_src, size, stream)));
 
-  VLOG(2) << "successfully enqueued async memcpy h2d of " << size << " bytes"
+  VLOG(2) << "Successfully enqueued async memcpy H2D of " << size << " bytes"
           << " from " << host_src << " to " << absl::bit_cast<void*>(gpu_dst)
           << " on stream " << stream;
   return absl::OkStatus();
@@ -138,7 +140,9 @@ bool IsFabricMemory(CUdeviceptr ptr) {
   if (ptr == 0) {
     return false;
   }
-  unsigned int handle_types = 0;
+  // The driver writes CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES as a 64-bit
+  // value, so a narrower variable leads to a stack buffer overflow.
+  uint64_t handle_types = 0;
   CUresult result = cuPointerGetAttribute(
       &handle_types, CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, ptr);
   return result == CUDA_SUCCESS &&
@@ -178,7 +182,7 @@ absl::Status AsynchronousMemcpyD2D(StreamExecutor* executor,
     }
   }
 
-  VLOG(2) << "successfully enqueued async memcpy d2d of " << size << " bytes"
+  VLOG(2) << "Successfully enqueued async memcpy D2H of " << size << " bytes"
           << " from " << absl::bit_cast<void*>(gpu_src) << " to "
           << absl::bit_cast<void*>(gpu_dst) << " on stream " << stream;
   return absl::OkStatus();
@@ -202,6 +206,12 @@ CudaStream::CaptureHandle::BeginCapture(CudaStream* stream, CUgraph graph,
                                         const CUgraphEdgeData* dependency_data,
                                         size_t num_dependencies,
                                         CUstreamCaptureMode mode) {
+  if (stream->parent()->GetDeviceDescription().driver_version() <
+      SemanticVersion{12, 3, 0}) {
+    return absl::UnimplementedError(
+        "Stream capture to graph requires CUDA driver 12.3 or newer");
+  }
+
   if (stream->type_ == CudaStreamType::kCudaGraphCapture) {
     return absl::FailedPreconditionError(
         "Cannot begin capture on a capture stream.");
@@ -210,7 +220,8 @@ CudaStream::CaptureHandle::BeginCapture(CudaStream* stream, CUgraph graph,
   absl::call_once(stream->capture_stream_once_, [stream]() {
     auto* executor = static_cast<CudaExecutor*>(stream->parent());
     stream->capture_stream_ = executor->CreateStream(
-        stream->priority(), CudaStreamType::kCudaGraphCapture);
+        stream->priority(), CudaStreamType::kCudaGraphCapture,
+        stream->green_context_);
   });
   if (!stream->capture_stream_.ok()) {
     return stream->capture_stream_.status();
@@ -221,12 +232,16 @@ CudaStream::CaptureHandle::BeginCapture(CudaStream* stream, CUgraph graph,
   if (is_capturing) {
     return absl::FailedPreconditionError("Capture stream is already capturing");
   }
+  auto* executor = static_cast<CudaExecutor*>(stream->parent());
+  executor->EnterStreamCapture();
+  absl::Cleanup exit_capture_on_error = [&] { executor->ExitStreamCapture(); };
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(
       cuStreamBeginCaptureToGraph(capture_stream->stream_handle_, graph,
                                   /*dependencies=*/dependencies,
                                   /*dependencyData=*/dependency_data,
                                   /*numDependencies=*/num_dependencies, mode),
       "Failed to begin stream capture to graph"));
+  std::move(exit_capture_on_error).Cancel();
   return CudaStream::CaptureHandle(capture_stream, graph);
 }
 
@@ -239,6 +254,7 @@ CudaStream::CaptureHandle::CaptureHandle(CaptureHandle&& other)
 absl::Status CudaStream::CaptureHandle::EndCapture() {
   if (stream_ != nullptr && graph_ != nullptr) {
     absl::Cleanup cleanup = [this] {
+      static_cast<CudaExecutor*>(stream_->parent())->ExitStreamCapture();
       stream_ = nullptr;
       graph_ = nullptr;
     };
@@ -259,12 +275,14 @@ CudaStream::CaptureHandle::~CaptureHandle() { EndCapture().IgnoreError(); }
 CudaStream::CudaStream(
     CudaExecutor* executor, CudaEvent completed_event,
     std::optional<std::variant<StreamPriority, int>> priority,
-    CUstream stream_handle, CudaStreamType type)
+    CUstream stream_handle, CudaStreamType type,
+    const GreenContext* green_context)
     : StreamCommon(executor, priority),
       executor_(executor),
       completed_event_(std::move(completed_event)),
       stream_handle_(stream_handle),
       type_(type),
+      green_context_(green_context),
       callback_registry_handle_(
           type == CudaStreamType::kCudaGraphCapture
               ? nullptr
@@ -278,7 +296,7 @@ CudaStream::CudaStream(
 absl::StatusOr<std::unique_ptr<CudaStream>> CudaStream::Create(
     CudaExecutor* executor,
     std::optional<std::variant<StreamPriority, int>> priority,
-    CudaStreamType type) {
+    CudaStreamType type, const GreenContext* green_context) {
   int stream_priority = [&]() {
     if (priority.has_value() && std::holds_alternative<int>(priority.value())) {
       return std::get<int>(priority.value());
@@ -287,14 +305,25 @@ absl::StatusOr<std::unique_ptr<CudaStream>> CudaStream::Create(
     return executor->GetGpuStreamPriority(
         std::get<StreamPriority>(priority.value_or(StreamPriority::Default)));
   }();
-  ABSL_ASSIGN_OR_RETURN(auto stream_handle, CreateStream(executor, stream_priority));
+
+  CUstream stream_handle;
+  if (green_context != nullptr) {
+    // Green-context streams are created with the device's primary context
+    // current; the green context scopes launches to its SM partition.
+    std::unique_ptr<ActivateContext> activation = executor->Activate();
+    ABSL_ASSIGN_OR_RETURN(stream_handle,
+                     green_context->CreateStream(stream_priority));
+  } else {
+    ABSL_ASSIGN_OR_RETURN(stream_handle, CreateStream(executor, stream_priority));
+  }
 
   ABSL_ASSIGN_OR_RETURN(auto completed_event,
                    CudaEvent::Create(executor,
                                      /*allow_timing=*/false));
 
-  return std::unique_ptr<CudaStream>(new CudaStream(
-      executor, std::move(completed_event), priority, stream_handle, type));
+  return std::unique_ptr<CudaStream>(
+      new CudaStream(executor, std::move(completed_event), priority,
+                     stream_handle, type, green_context));
 }
 
 absl::Status CudaStream::WaitFor(Stream* other) {
@@ -328,15 +357,15 @@ void DestroyStream(StreamExecutor* executor, CUstream stream) {
   std::unique_ptr<ActivateContext> activation = executor->Activate();
   CUresult res = cuStreamQuery(stream);
   if (res != CUDA_SUCCESS) {
-    LOG(ERROR) << "stream not idle on destroy: " << cuda::ToStatus(res);
+    LOG(ERROR) << "Stream not idle on destroy: " << cuda::ToStatus(res);
   }
 
   auto status = cuda::ToStatus(cuStreamDestroy(stream));
   if (!status.ok()) {
-    LOG(ERROR) << "failed to destroy CUDA stream for executor " << executor
+    LOG(ERROR) << "Failed to destroy CUDA stream for executor " << executor
                << ": " << status;
   } else {
-    VLOG(2) << "successfully destroyed stream " << stream << " for executor "
+    VLOG(2) << "Successfully destroyed stream " << stream << " for executor "
             << executor;
   }
 }
@@ -526,14 +555,14 @@ absl::Status LaunchCudaKernel(
     unsigned int grid_dim_z, unsigned int block_dim_x, unsigned int block_dim_y,
     unsigned int block_dim_z, unsigned int shared_mem_bytes, CUstream stream,
     void** kernel_params, void** extra, std::optional<ClusterDim> cluster_dims,
-    bool use_pdl) {
+    bool use_pdl, Event* launch_completion_event) {
   TraceMe trace0([] { return TraceMeEncode("LaunchCudaKernel", {}); },
                  /*level=*/TraceMeLevel::kVerbose);
 
   std::unique_ptr<ActivateContext> activation = executor->Activate();
 
   if (VLOG_IS_ON(2)) {
-    std::string msg = absl::StrCat("launching kernel: ", kernel_name);
+    std::string msg = absl::StrCat("Launching kernel: ", kernel_name);
     if (cluster_dims.has_value()) {
       absl::StrAppend(&msg, "; cdx: ", cluster_dims->x,
                       " cdy: ", cluster_dims->y, " cdz: ", cluster_dims->z);
@@ -562,7 +591,8 @@ absl::Status LaunchCudaKernel(
     return cuda::ToStatus(result, msg);
   };
 
-  if (cluster_dims.has_value() || use_pdl) {
+  if (cluster_dims.has_value() || use_pdl ||
+      launch_completion_event != nullptr) {
     CUlaunchConfig launch_config;
     memset(&launch_config, 0, sizeof(launch_config));
     launch_config.blockDimX = block_dim_x;
@@ -574,7 +604,7 @@ absl::Status LaunchCudaKernel(
     launch_config.hStream = stream;
     launch_config.sharedMemBytes = shared_mem_bytes;
 
-    absl::InlinedVector<CUlaunchAttribute, 2> attrs;
+    absl::InlinedVector<CUlaunchAttribute, 3> attrs;
 
     if (cluster_dims.has_value()) {
       CUlaunchAttribute attr{};
@@ -589,6 +619,21 @@ absl::Status LaunchCudaKernel(
       CUlaunchAttribute attr{};
       attr.id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
       attr.value.programmaticStreamSerializationAllowed = 1;
+      attrs.push_back(attr);
+    }
+
+    // Records once the last block has been dispatched, not on completion.
+    if (launch_completion_event != nullptr) {
+      if (executor->GetDeviceDescription().driver_version() <
+          SemanticVersion{12, 3, 0}) {
+        return absl::UnimplementedError(
+            "Launch completion events require CUDA driver 12.3 or newer");
+      }
+      CUlaunchAttribute attr{};
+      attr.id = CU_LAUNCH_ATTRIBUTE_LAUNCH_COMPLETION_EVENT;
+      attr.value.launchCompletionEvent.event =
+          absl::down_cast<CudaEvent*>(launch_completion_event)->GetHandle();
+      attr.value.launchCompletionEvent.flags = 0;
       attrs.push_back(attr);
     }
 
@@ -616,14 +661,24 @@ absl::Status CudaStream::LaunchKernel(
     const ThreadDim& thread_dims, const BlockDim& block_dims,
     const std::optional<ClusterDim>& cluster_dims, void* function,
     absl::string_view name, void** args, int64_t shmem_bytes, bool use_pdl) {
+  return LaunchKernelWithCompletionEvent(thread_dims, block_dims, cluster_dims,
+                                         function, name, args, shmem_bytes,
+                                         use_pdl, nullptr);
+}
+
+absl::Status CudaStream::LaunchKernelWithCompletionEvent(
+    const ThreadDim& thread_dims, const BlockDim& block_dims,
+    const std::optional<ClusterDim>& cluster_dims, void* function,
+    absl::string_view name, void** args, int64_t shmem_bytes, bool use_pdl,
+    Event* launch_completion_event) {
   TraceMe trace([] { return TraceMeEncode("CudaStream::LaunchKernel", {}); },
                 /*level=*/TraceMeLevel::kVerbose);
 
-  return LaunchCudaKernel(executor_, name, static_cast<CUfunction>(function),
-                          block_dims.x, block_dims.y, block_dims.z,
-                          thread_dims.x, thread_dims.y, thread_dims.z,
-                          shmem_bytes, stream_handle_, args,
-                          /*extra=*/nullptr, cluster_dims, use_pdl);
+  return LaunchCudaKernel(
+      executor_, name, static_cast<CUfunction>(function), block_dims.x,
+      block_dims.y, block_dims.z, thread_dims.x, thread_dims.y, thread_dims.z,
+      shmem_bytes, stream_handle_, args,
+      /*extra=*/nullptr, cluster_dims, use_pdl, launch_completion_event);
 }
 
 void CudaStream::SetName(std::string name) {

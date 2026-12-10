@@ -20,7 +20,7 @@ load("//third_party:repo.bzl", "tf_http_archive", "tf_mirror_urls")
 def repo():
     tf_http_archive(
         name = "slinky",
-        sha256 = "f9e718f65bcf2710450e00b0ed383a1025bc9a8bf3abfda85e49587f9f34929d",
-        strip_prefix = "slinky-36852ece52b3101a5c56b741c20866988428ae21",
-        urls = tf_mirror_urls("https://github.com/dsharlet/slinky/archive/36852ece52b3101a5c56b741c20866988428ae21.zip"),
+        sha256 = "066d6f62a2a6d8eeff6ea75c88aa1d3dc63b754342083e139534133416e9a979",
+        strip_prefix = "slinky-713283a0e7c9968e15b33df80feba7337cb19de1",
+        urls = tf_mirror_urls("https://github.com/dsharlet/slinky/archive/713283a0e7c9968e15b33df80feba7337cb19de1.zip"),
     )

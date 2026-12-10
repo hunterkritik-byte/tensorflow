@@ -15,7 +15,10 @@ limitations under the License.
 
 #include "xla/service/dot_as_convolution_util.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <optional>
+#include <vector>
 
 #include "absl/status/status_macros.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -150,6 +153,12 @@ CreateShardedConvForDotGeneralConvolution(
         conv_dnums.input_spatial_dimensions(dim.spatial_dim)));
     wd->set_stride(std::max<int64_t>(1, wd->size() - 1));
     wd->set_base_dilation(wd->size());
+    // Clear padding, window dilation, and window reversal from alternative
+    // SpatialIsBatch forms when rewriting to the unpadded stride form.
+    wd->set_padding_low(0);
+    wd->set_padding_high(0);
+    wd->set_window_dilation(1);
+    wd->set_window_reversal(false);
   }
   for (const auto& dim : dot_dnums.contracting_dims) {
     if (dim.spatial_dim < 0) {
@@ -177,12 +186,16 @@ CreateShardedConvForDotGeneralConvolution(
                        conv_dnums, conv.sparsity_config(),
                        /*preferred_element_type=*/conv.shape().element_type()));
   *sharded_conv_shape.mutable_layout() = conv.shape().layout();
-  CHECK(!conv.sparsity_config().has_lhs() && !conv.sparsity_config().has_rhs());
+  std::vector<HloInstruction*> operands(conv.operands().begin(),
+                                        conv.operands().end());
+  operands[0] = sharded_lhs_hlo;
+  operands[1] = sharded_rhs_hlo;
   return HloInstruction::CreateConvolve(
-      sharded_conv_shape, sharded_lhs_hlo, sharded_rhs_hlo,
+      sharded_conv_shape, operands,
       /*feature_group_count=*/conv.feature_group_count(),
       /*batch_group_count=*/conv.batch_group_count(), window, conv_dnums,
-      conv.precision_config(), conv.sparsity_config());
+      conv.precision_config(), conv.sparsity_config(),
+      conv.block_scaling_config());
 }
 
 DotConvolutionDimsInfo ParseDotGeneralFromDot(const HloInstruction* dot) {

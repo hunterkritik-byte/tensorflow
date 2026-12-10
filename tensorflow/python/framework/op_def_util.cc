@@ -201,9 +201,17 @@ Safe_PyObjectPtr ConvertListAttr(PyObject* value, T convert_functor) {
   // invalidating the raw items pointer.
   for (Py_ssize_t i = 0; i < PyList_Size(result.get()); ++i) {
     if (!PyFloat_Check(value)) {
+#ifdef Py_GIL_DISABLED
+      // Keep a strong reference across conversion because convert_functor may
+      // execute arbitrary Python code.
+      Safe_PyObjectPtr elem(PyList_GetItemRef(result.get(), i));
+      if (!elem) return nullptr;
+      Safe_PyObjectPtr item = convert_functor(elem.get());
+#else
       PyObject* elem = PyList_GetItem(result.get(), i);
       if (!elem) return nullptr;
       Safe_PyObjectPtr item = convert_functor(elem);
+#endif
       if (!item) return nullptr;
       if (PyList_SetItem(result.get(), i, item.release()) < 0) return nullptr;
     }
@@ -263,7 +271,9 @@ Safe_PyObjectPtr AttrValueListToPyObject(AttrValue::ListValue list) {
   if (list.s_size()) {
     Safe_PyObjectPtr result(PyList_New(list.s_size()));
     for (int i = 0; i < list.s_size(); ++i) {
-      PyList_SET_ITEM(result.get(), i, PY_STRING_FROMSTRING(list.s(i).c_str()));
+      Safe_PyObjectPtr item(PY_STRING_FROMSTRING(list.s(i).c_str()));
+      if (!item) return nullptr;
+      PyList_SET_ITEM(result.get(), i, item.release());
     }
     return result;
   } else if (list.i_size()) {
@@ -288,16 +298,16 @@ Safe_PyObjectPtr AttrValueListToPyObject(AttrValue::ListValue list) {
     Safe_PyObjectPtr result(PyList_New(list.type_size()));
     for (int i = 0; i < list.type_size(); ++i) {
       Safe_PyObjectPtr item(DataTypeToPyObject(list.type(i)));
-      Py_INCREF(item.get());
-      PyList_SET_ITEM(result.get(), i, item.get());
+      if (!item) return nullptr;
+      PyList_SET_ITEM(result.get(), i, item.release());
     }
     return result;
   } else if (list.shape_size()) {
     Safe_PyObjectPtr result(PyList_New(list.shape_size()));
     for (int i = 0; i < list.shape_size(); ++i) {
       Safe_PyObjectPtr item(TensorShapeProtoToPyObject(list.shape(i)));
-      Py_INCREF(item.get());
-      PyList_SET_ITEM(result.get(), i, item.get());
+      if (!item) return nullptr;
+      PyList_SET_ITEM(result.get(), i, item.release());
     }
     return result;
   } else if (list.tensor_size() || list.func_size()) {

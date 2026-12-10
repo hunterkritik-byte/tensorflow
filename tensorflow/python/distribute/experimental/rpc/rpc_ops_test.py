@@ -93,6 +93,22 @@ class RpcOpsTest(test.TestCase):
 
     rpc_ops.gen_rpc_ops.delete_rpc_future_resource(future_resource, deleter)
 
+    with self.assertRaisesRegex(
+        errors.NotFoundError, "Future resource no longer exists"
+    ):
+      rpc_ops.gen_rpc_ops.rpc_check_status(future_resource)
+
+    with self.assertRaisesRegex(
+        errors.NotFoundError, "Future resource no longer exists"
+    ):
+      rpc_ops.gen_rpc_ops.rpc_get_value(future_resource, Tout=[dtypes.int32])
+
+    with self.assertRaises(errors.InvalidArgumentError):
+      rpc_ops.gen_rpc_ops.rpc_check_status(server_resource)
+
+    with self.assertRaises(errors.InvalidArgumentError):
+      rpc_ops.gen_rpc_ops.rpc_get_value(server_resource, Tout=[dtypes.int32])
+
   def test_exported_rpc_api_static_factory(self):
 
     @eager_def_function.function(input_signature=[
@@ -414,13 +430,13 @@ class RpcOpsTest(test.TestCase):
       return math_ops.add(a, b)
 
     server = rpc_ops.GrpcServer(address)
+    server.register("add", add)
 
     def start_server():
       # Delay server start to simulate deadline exceeded for 1st RPC call
       # response. Client waits till server is started, thus it can trigger
       # deadline exceeded.
       time.sleep(1)
-      server.register("add", add)
       server.start()
 
     t = threading.Thread(target=start_server)
@@ -469,17 +485,19 @@ class RpcOpsTest(test.TestCase):
 
     # Specifying reasonable timeout for call should succeed.
     result_or = client.call(
-        "add", [constant_op.constant(20),
-                constant_op.constant(30)],
-        timeout_in_ms=5000)
+        "add",
+        [constant_op.constant(20), constant_op.constant(30)],
+        timeout_in_ms=20000,
+    )
     self.assertAllEqual(result_or.is_ok(), True)
-    error_code, _ = result_or.get_error()
 
     # Test timeouts for convenience methods
 
     # Restart server again with delay to simulate deadline exceeded.
+    t.join()
     del server
     server = rpc_ops.GrpcServer(address)
+    server.register("add", add)
     t = threading.Thread(target=start_server)
     t.start()
 
@@ -489,8 +507,10 @@ class RpcOpsTest(test.TestCase):
 
     # Succeeds with reasonable timeout.
     result_or = client.add(
-        constant_op.constant(20), constant_op.constant(30), timeout_in_ms=5000)
+        constant_op.constant(20), constant_op.constant(30), timeout_in_ms=20000
+    )
     self.assertAllEqual(result_or.is_ok(), True)
+    t.join()
 
   def test_async_call_op_wrapper(self):
     v = variables.Variable(initial_value=0, dtype=dtypes.int64)
@@ -558,7 +578,7 @@ class RpcOpsTest(test.TestCase):
 
       self.assertAllEqual(True, result_or.is_ok())
       result = result_or.get_value()
-      self.assertEqual(len(result), 1)  # Call returns a list(tensors)
+      self.assertLen(result, 1)  # Call returns a list(tensors)
       # TODO(ishark): Shape for output tensor is unknown currently.
       # Add attribute for capturing TensorSpec for output and enable
       # check below:
@@ -821,6 +841,71 @@ class RpcOpsTest(test.TestCase):
 
     for e in elements:
       self.assertAllEqual(e, queue.dequeue())
+
+  def test_type_confusion_bug_512810573(self):
+    @eager_def_function.function(input_signature=[])
+    def return_string():
+      return constant_op.constant("malicious_string", dtype=dtypes.string)
+
+    port = portpicker.pick_unused_port()
+    address = "localhost:{}".format(port)
+    server_resource = rpc_ops.GrpcServer(address)
+    server_resource.register("return_string", return_string)
+    server_resource.start()
+
+    client = rpc_ops.GrpcClient(
+        address=address, name="test_client_type_confusion"
+    )
+
+    result_or = client.call(
+        args=[],
+        method_name="return_string",
+        output_specs=[tensor_spec.TensorSpec([], dtypes.float32)],
+    )
+
+    with self.assertRaisesRegex(errors.InvalidArgumentError, "Type mismatch"):
+      result_or.get_value()
+
+  def test_get_value_on_failed_rpc(self):
+    port = portpicker.pick_unused_port()
+    address = "localhost:{}".format(port)
+    client = rpc_ops.GrpcClient(address)
+
+    result_or = client.call("non_existent_method", timeout_in_ms=1)
+    with self.assertRaises((
+        errors.DeadlineExceededError,
+        errors.UnavailableError,
+        errors.NotFoundError,
+    )):
+      result_or.get_value()
+
+  def test_incorrect_number_of_output_types(self):
+    @eager_def_function.function(input_signature=[])
+    def return_one():
+      return constant_op.constant(1, dtype=dtypes.int32)
+
+    port = portpicker.pick_unused_port()
+    address = "localhost:{}".format(port)
+    server_resource = rpc_ops.GrpcServer(address)
+    server_resource.register("return_one", return_one)
+    server_resource.start()
+
+    client = rpc_ops.GrpcClient(address)
+
+    result_or = client.call(
+        args=[],
+        method_name="return_one",
+        output_specs=[
+            tensor_spec.TensorSpec([], dtypes.int32),
+            tensor_spec.TensorSpec([], dtypes.int32),
+        ],
+    )
+
+    with self.assertRaisesRegex(
+        errors.InvalidArgumentError,
+        "Incorrect number of output types specified",
+    ):
+      result_or.get_value()
 
   def test_multi_device_resource_cpu(self):
     with ops.device("/device:cpu:1"):

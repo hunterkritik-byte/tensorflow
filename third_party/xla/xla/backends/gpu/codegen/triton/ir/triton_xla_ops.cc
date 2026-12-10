@@ -57,7 +57,13 @@ ParseResult parseAsMemRefType(OpAsmParser& parser, Type& type,
   if (auto attr = dyn_cast_or_null<IntegerAttr>(memref_type.getMemorySpace())) {
     address_space = attr.getInt();
   }
-  type = PointerType::get(memref_type.getElementType(), address_space);
+  auto addr_space = mlir::triton::symbolizePtrAddrSpace(address_space);
+  if (!addr_space) {
+    parser.emitError(parser.getCurrentLocation())
+        << "invalid address space " << address_space;
+    return failure();
+  }
+  type = PointerType::get(memref_type.getElementType(), *addr_space);
   shape = DenseI64ArrayAttr::get(parser.getContext(), memref_type.getShape());
 
   LayoutAttr layout = dyn_cast<LayoutAttr>(memref_type.getLayout());
@@ -77,8 +83,10 @@ void printAsMemRefType(OpAsmPrinter& printer, Operation* op, PointerType type,
   auto layout = LayoutAttr::get(
       op->getContext(), DenseI64ArrayAttr::get(op->getContext(), order));
   Attribute memory_space;
-  if (int addr_space = type.getAddressSpace(); addr_space != 1) {
-    memory_space = Builder(op).getI32IntegerAttr(addr_space);
+  if (auto addr_space = type.getAddressSpace();
+      addr_space != mlir::triton::PtrAddrSpace::Global) {
+    memory_space =
+        Builder(op).getI32IntegerAttr(static_cast<int32_t>(addr_space));
   }
   printer << MemRefType::get(shape, type.getPointeeType(), layout,
                              memory_space);
@@ -168,8 +176,10 @@ void ExtractOp::build(OpBuilder& b, OperationState& result,
                       ValueRange offsets, ArrayRef<int64_t> sizes,
                       ArrayRef<int64_t> strides, ArrayRef<int64_t> shape,
                       ArrayRef<int64_t> layout) {
-  build(b, result, result_type, src, getAsOpFoldResult(offsets), sizes, strides,
-        shape, layout);
+  SmallVector<OpFoldResult> mixed_offsets(offsets.begin(), offsets.end());
+  (void)foldDynamicIndexList(mixed_offsets, /*onlyNonNegative=*/true);
+  build(b, result, result_type, src, mixed_offsets, sizes, strides, shape,
+        layout);
 }
 
 class ExtractOpOffsetsSizesStridesFolder final
@@ -226,8 +236,9 @@ void InsertOp::build(OpBuilder& b, OperationState& result, Value src, Value dst,
                      ValueRange offsets, ArrayRef<int64_t> sizes,
                      ArrayRef<int64_t> strides, ArrayRef<int64_t> shape,
                      ArrayRef<int64_t> layout) {
-  build(b, result, src, dst, getAsOpFoldResult(offsets), sizes, strides, shape,
-        layout);
+  SmallVector<OpFoldResult> mixed_offsets(offsets.begin(), offsets.end());
+  (void)foldDynamicIndexList(mixed_offsets, /*onlyNonNegative=*/true);
+  build(b, result, src, dst, mixed_offsets, sizes, strides, shape, layout);
 }
 
 class InsertOpOffsetsSizesStridesFolder final
@@ -312,6 +323,26 @@ LogicalResult PtrToMemrefOp::verify() {
     return failure();
   }
 
+  return success();
+}
+
+LogicalResult BlockBarrierOp::verify() {
+  if (getBarrierMode() == BarrierMode::kSymmetric) {
+    if (getSignalSlot() || getSignalStride() != 0) {
+      return emitOpError(
+          "symmetric barrier_mode requires signal_slot to be omitted and "
+          "signal_stride to be 0");
+    }
+    return success();
+  }
+  if (getSignalStride() <= 0) {
+    return emitOpError(
+        "asymmetric barrier_mode requires a positive signal_stride");
+  }
+  if (!getSignalSlot()) {
+    return emitOpError(
+        "asymmetric barrier_mode requires signal_slot to be specified");
+  }
   return success();
 }
 

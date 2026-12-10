@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -154,9 +155,8 @@ static absl::StatusOr<HloComputation*> ScalarizeComputation(
         break;
       default: {
         if (!inst->IsElementwise()) {
-          return absl::InvalidArgumentError(
-              absl::StrCat("Instruction is not elementwise: ",
-                           HloOpcodeString(inst->opcode())));
+          return InvalidArgumentStrCat("Instruction is not elementwise: ",
+                                       HloOpcodeString(inst->opcode()));
         }
         ABSL_ASSIGN_OR_RETURN(Shape shape, get_scalar_shape(inst->shape()));
         new_inst = builder.AddInstruction(
@@ -273,8 +273,14 @@ static int64_t ExpandToNewMajorDimension(
     Shape tiled_shape = input->shape();
     tiled_shape.set_dimensions(last_dim, num_columns);
 
-    pass->UpdateLayout(&tiled_shape);
     ShapeUtil::AppendMajorDimension(base_length, &tiled_shape);
+    if (input->shape().has_layout()) {
+      if (std::optional<Shape> aligned_shape =
+              ShapeUtil::AlignLayouts(input->shape(), tiled_shape)) {
+        tiled_shape = *aligned_shape;
+      }
+    }
+    pass->UpdateLayout(&tiled_shape);
     tiled_shapes.push_back(tiled_shape);
     tiled_inputs.push_back(hlo_computation->AddInstruction(
         HloInstruction::CreateReshape(tiled_shape, input)));
@@ -616,6 +622,12 @@ static absl::StatusOr<bool> TryOptimizeCumSumOrProd(
   const int64_t scan_dim = non_trivial_window_dimensions.front();
   const int64_t scan_length = operand_shape.dimensions(scan_dim);
 
+  // Tiling reshapes the scan dimension, which DynamicDimensionInference
+  // cannot track exactly for dynamic sizes.
+  if (operand_shape.is_dynamic_dimension(scan_dim)) {
+    return false;
+  }
+
   // Early checks to avoid unnecessary work.
   if (scan_length <= base_length) {
     return false;
@@ -733,8 +745,11 @@ static absl::StatusOr<bool> TryOptimizeAssociativeScan(
     return false;
   }
 
+  // Dynamic scan dimensions cannot use the tree rewrite (it reshapes the
+  // scan dimension); keep the single reduce-window form.
   const bool use_single_reduce_window =
-      base_length == 0 || scan_length <= base_length;
+      base_length == 0 || scan_length <= base_length ||
+      operand_shape.is_dynamic_dimension(scan_dim);
   if (!use_single_reduce_window && !IsTreeRewriteSafeInit(scan, init_source)) {
     // The tree rewrite folds the init into both tree levels, which is only
     // correct when the extra fold is a no-op (an identity, idempotent, or
@@ -810,15 +825,21 @@ absl::StatusOr<bool> ReduceWindowRewriter::RunImpl(
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   bool changed = false;
 
-  if (base_length_ == 0) {
+  // If base_length_ <= 1, tree reduction makes zero progress and would loop
+  // infinitely in HloPassFix.
+  if (base_length_ <= 1) {
     return false;
   }
 
-  for (const auto& computation : module->computations(execution_threads)) {
+  for (const HloComputation* computation :
+       module->MakeNonfusionComputations(execution_threads)) {
     for (HloInstruction* instruction :
          computation->MakeInstructionPostOrder()) {
       if (auto* reduce_window =
               DynCast<HloReduceWindowInstruction>(instruction)) {
+        if (filter_ && !filter_(reduce_window)) {
+          continue;
+        }
         ABSL_ASSIGN_OR_RETURN(bool result, TryOptimizeCumSumOrProd(
                                           this, base_length_, reduce_window));
         if (result) {
@@ -839,11 +860,15 @@ absl::StatusOr<bool> ReduceWindowRewriter::RunImpl(
 absl::StatusOr<bool> AssociativeScanRewriter::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  // base_length_ == 0 decomposes all scans into a single reduce-window.
+  // base_length_ == 1 cannot make progress with tree reduction, so skip.
+  if (base_length_ == 1) {
+    return false;
+  }
+
   bool changed = false;
-  for (const auto& computation : module->computations(execution_threads)) {
-    if (computation->IsFusionComputation()) {
-      continue;
-    }
+  for (const HloComputation* computation :
+       module->MakeNonfusionComputations(execution_threads)) {
     for (HloInstruction* instruction :
          computation->MakeInstructionPostOrder()) {
       if (auto* scan = DynCast<HloScanInstruction>(instruction)) {

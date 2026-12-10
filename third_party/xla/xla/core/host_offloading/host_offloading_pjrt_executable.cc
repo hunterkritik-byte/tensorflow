@@ -23,18 +23,17 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/base/attributes.h"
 #include "absl/base/const_init.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/core/host_offloading/host_offloading_buffer.h"
 #include "xla/core/host_offloading/host_offloading_executable.h"
 #include "xla/core/host_offloading/host_offloading_executable.pb.h"
@@ -107,7 +106,7 @@ absl::Status VerifyBufferAliasing(
 }
 
 // A mutex for a global PJRT CPU client initialization.
-ABSL_CONST_INIT absl::Mutex host_offloading_client_mutex(absl::kConstInit);
+constinit absl::Mutex host_offloading_client_mutex(absl::kConstInit);
 
 // Returns a global PJRT CPU client for host offloading computations.
 absl::StatusOr<PjRtClient*> GetHostOffloadingPjRtClient() {
@@ -259,7 +258,8 @@ HostOffloadingPjRtExecutable::Execute(
       .context = execute_options.context,
       // Host offloading executables dispatched into async work runner, and
       // there is no need to introduce another level of asynchronicity.
-      .execution_mode = ::xla::ExecuteOptions::ExecutionMode::kSynchronous};
+      .execution_mode = ::xla::ExecuteOptions::ExecutionMode::kSynchronous,
+      .custom_options = execute_options.custom_options};
 
   // We immediately throw away result buffers because all of them must be
   // aliased with parameters or result buffers passed in arguments.

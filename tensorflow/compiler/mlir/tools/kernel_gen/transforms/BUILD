@@ -23,6 +23,7 @@ load(
     "@xla//xla/tsl/platform/default:cuda_build_defs.bzl",
     "if_cuda_is_configured",
 )
+load("//tensorflow:tensorflow.bzl", "tf_cc_test")
 load("//tensorflow:tensorflow.default.bzl", "get_compatible_with_portable")
 
 package(
@@ -111,6 +112,27 @@ gentbl_cc_library(
 )
 
 cc_library(
+    name = "gpu_asm_opts_util",
+    srcs = ["gpu_asm_opts_util.cc"],
+    hdrs = ["gpu_asm_opts_util.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        "@xla//xla:xla_proto_cc",
+        "@xla//xla/stream_executor/gpu:gpu_asm_opts",
+    ],
+)
+
+tf_cc_test(
+    name = "gpu_asm_opts_util_test",
+    srcs = ["gpu_asm_opts_util_test.cc"],
+    deps = [
+        ":gpu_asm_opts_util",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla:xla_proto_cc",
+    ],
+)
+
+cc_library(
     name = "gpu_passes",
     srcs = [
         "gpu_kernel_to_blob_pass.cc",
@@ -120,73 +142,55 @@ cc_library(
     copts = if_cuda_is_configured(["-DGOOGLE_CUDA=1"]) + if_rocm_is_configured(["-DTENSORFLOW_USE_ROCM=1"]),
     deps = [
         ":embed_tf_framework",
+        ":gpu_asm_opts_util",
         ":kernel_gen_passes_inc_gen",
-        "//tensorflow/compiler/mlir/tensorflow",
         "//tensorflow/compiler/mlir/tools/kernel_gen/ir:tf_framework_ops",
         "//tensorflow/core:lib",
         "//tensorflow/core/platform:errors",
+        "@com_google_absl//absl/status:statusor",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:TargetParser",
         "@llvm-project//llvm:TransformUtils",
-        "@llvm-project//mlir:AffineDialect",
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:ArithToLLVM",
         "@llvm-project//mlir:ArithTransforms",
         "@llvm-project//mlir:ComplexDialect",
         "@llvm-project//mlir:ComplexToLLVM",
-        "@llvm-project//mlir:ControlFlowDialect",
         "@llvm-project//mlir:ControlFlowToLLVM",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:FuncToLLVM",
-        "@llvm-project//mlir:FuncTransforms",
         "@llvm-project//mlir:GPUDialect",
         "@llvm-project//mlir:GPUToGPURuntimeTransforms",
-        "@llvm-project//mlir:GPUTransforms",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:LLVMCommonConversion",
         "@llvm-project//mlir:LLVMDialect",
-        "@llvm-project//mlir:LinalgDialect",
-        "@llvm-project//mlir:LinalgTransforms",
         "@llvm-project//mlir:MathDialect",
         "@llvm-project//mlir:MathToLLVM",
         "@llvm-project//mlir:MathToLibm",
-        "@llvm-project//mlir:MemRefDialect",
         "@llvm-project//mlir:MemRefToLLVM",
         "@llvm-project//mlir:MemRefTransforms",
         "@llvm-project//mlir:NVVMToLLVMIRTranslation",  # buildcleaner: keep
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:ROCDLToLLVMIRTranslation",  # buildcleaner: keep
         "@llvm-project//mlir:ReconcileUnrealizedCasts",
-        "@llvm-project//mlir:SCFDialect",
-        "@llvm-project//mlir:SCFToControlFlow",
-        "@llvm-project//mlir:SCFTransforms",
-        "@llvm-project//mlir:ShapeDialect",
-        "@llvm-project//mlir:ShapeToStandard",
-        "@llvm-project//mlir:ShapeTransforms",
-        "@llvm-project//mlir:Support",
-        "@llvm-project//mlir:TensorDialect",
-        "@llvm-project//mlir:TensorTransforms",
         "@llvm-project//mlir:ToLLVMIRTranslation",
         "@llvm-project//mlir:TransformUtils",
-        "@llvm-project//mlir:Transforms",
-        "@llvm-project//mlir:VectorDialect",
         "@llvm-project//mlir:VectorToLLVM",
-        "@llvm-project//mlir:VectorTransforms",
         "@xla//xla:debug_options_flags",
         "@xla//xla:xla_proto_cc",
         "@xla//xla/mlir_hlo",
-        "@xla//xla/mlir_hlo:mhlo_passes",
-        "@xla//xla/mlir_hlo:type_conversion",
-        "@xla//xla/service/gpu:gpu_asm_opts_util",
         "@xla//xla/service/gpu:target_constants",
         "@xla//xla/stream_executor:device_description",
     ] + if_cuda_is_configured([
-        "@tsl//tsl/platform:cuda_root_path",
+        "@xla//xla/backends/gpu/target_lowering:nvptx_backend",
+        "@xla//xla/stream_executor/cuda:assemble_compilation_provider",
+        "@xla//xla/stream_executor/cuda:compilation_provider",
+        "@xla//xla/stream_executor/cuda:compilation_provider_options",
         "@xla//xla/stream_executor/cuda:cuda_asm_compiler",
-        "@xla//xla/service/gpu/llvm_gpu_backend:nvptx_backend",
+        "@tsl//tsl/platform:cuda_root_path",
     ]) + if_rocm_is_configured([
+        "@xla//xla/backends/gpu/target_lowering:amdgpu_backend",
         "@xla//xla/stream_executor/gpu:asm_compiler",
-        "@xla//xla/service/gpu/llvm_gpu_backend:amdgpu_backend",
         "//tensorflow/core/platform:rocm_rocdl_path",
     ]),
 )

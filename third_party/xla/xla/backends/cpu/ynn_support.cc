@@ -17,7 +17,9 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <tuple>
+#include <vector>
 
 #include "ynnpack/include/ynnpack.h"
 #include "absl/algorithm/container.h"
@@ -51,6 +53,7 @@ const absl::flat_hash_map<HloOpcode, ynn_unary_operator>& GetYnnUnaryOpMap() {
           {HloOpcode::kAbs, ynn_unary_abs},
           {HloOpcode::kCeil, ynn_unary_ceil},
           {HloOpcode::kConvert, ynn_unary_convert},
+          {HloOpcode::kCos, ynn_unary_cos},
           {HloOpcode::kErf, ynn_unary_erf},
           {HloOpcode::kExp, ynn_unary_exp},
           {HloOpcode::kExpm1, ynn_unary_expm1},
@@ -60,10 +63,12 @@ const absl::flat_hash_map<HloOpcode, ynn_unary_operator>& GetYnnUnaryOpMap() {
           {HloOpcode::kLogistic, ynn_unary_sigmoid},
           {HloOpcode::kNegate, ynn_unary_negate},
           {HloOpcode::kRoundNearestEven, ynn_unary_round},
-          {HloOpcode::kRsqrt, ynn_unary_reciprocal_square_root},
+          {HloOpcode::kRsqrt, ynn_unary_rsqrt},
           {HloOpcode::kSign, ynn_unary_sign},
-          {HloOpcode::kSqrt, ynn_unary_square_root},
+          {HloOpcode::kSin, ynn_unary_sin},
+          {HloOpcode::kSqrt, ynn_unary_sqrt},
           {HloOpcode::kTanh, ynn_unary_tanh},
+          {HloOpcode::kTan, ynn_unary_tan},
       });
   return *unary_op_map;
 }
@@ -127,7 +132,16 @@ bool IsLayoutSupportedByYnn(const Shape& shape) {
     // TODO(b/460602165): We should eliminate this limitation.
     return false;
   }
-  return !shape.has_layout() || LayoutUtil::HasDescendingLayout(shape.layout());
+  if (!shape.has_layout()) {
+    return true;
+  }
+  std::vector<int64_t> minor_to_major;
+  for (int64_t dim : shape.layout().minor_to_major()) {
+    if (shape.dimensions(dim) != 1) {
+      minor_to_major.push_back(dim);
+    }
+  }
+  return absl::c_is_sorted(minor_to_major, std::greater<int64_t>());
 }
 
 namespace {
@@ -160,6 +174,28 @@ bool IsBitcastOpSupportedByYnn(const HloInstruction* hlo) {
   }
 
   return hlo->shape().element_type() == input->shape().element_type();
+}
+
+bool IsCopyOpSupportedByYnn(const HloInstruction* hlo) {
+  CHECK_EQ(hlo->opcode(), HloOpcode::kCopy);
+  if (!CheckOperandCount(hlo, 1)) {
+    return false;
+  }
+  if (!YnnType(hlo->shape().element_type()).ok()) {
+    return false;
+  }
+  const HloInstruction* input = hlo->operand(0);
+  if (hlo->shape().element_type() != input->shape().element_type()) {
+    return false;
+  }
+  if (hlo->shape().dimensions() != input->shape().dimensions()) {
+    return false;
+  }
+  if (!IsLayoutSupportedByYnn(hlo->shape()) ||
+      !IsLayoutSupportedByYnn(input->shape())) {
+    return false;
+  }
+  return true;
 }
 
 bool IsReshapeOpSupportedByYnn(const HloInstruction* hlo) {
@@ -345,10 +381,26 @@ bool IsElementwiseOpSupportedByYnn(const HloInstruction* hlo) {
     return false;
   }
 
+  const bool is_8bit_int =
+      hlo->shape().element_type() == S8 || hlo->shape().element_type() == U8;
+
   switch (hlo->operand_count()) {
     case 1:
+      // YNNPACK computes 8-bit integer unary ops in fp32 and saturates the
+      // result, e.g. negate(s8(-128)) gives 127 instead of -128.
+      if (is_8bit_int && hlo->opcode() != HloOpcode::kConvert &&
+          hlo->opcode() != HloOpcode::kSign) {
+        return false;
+      }
       return YnnUnaryOperator(hlo->opcode()).ok();
     case 2:
+      // YNNPACK's 8-bit integer arithmetic saturates and its integer division
+      // rounds, while XLA's integer arithmetic wraps and its division
+      // truncates. Only maximum and minimum give the same results.
+      if (is_8bit_int && hlo->opcode() != HloOpcode::kMaximum &&
+          hlo->opcode() != HloOpcode::kMinimum) {
+        return false;
+      }
       return YnnBinaryOperator(hlo->opcode()).ok();
     default:
       return false;
@@ -377,6 +429,7 @@ absl::StatusOr<bool> IsDotSupportedByYnn(const HloInstruction* hlo) {
           // TODO(b/449998002): We don't have fast fp16 kernels yet.
           // {F16, F16, F32},
           {BF16, BF16, F32},
+          {BF16, BF16, BF16},
           {S8, S8, S32},
           {U8, S8, S32},
           // TODO(b/441600372): We don't have fast int4 kernels yet. Even the
@@ -405,11 +458,13 @@ absl::StatusOr<bool> IsDotSupportedByYnn(const HloInstruction* hlo) {
   ABSL_ASSIGN_OR_RETURN(DotCanonicalDims dot_canonical_dims,
                    GetDotCanonicalDims(dot_dimensions, dot_shape));
 
-  if (dot_canonical_dims.m == 1 || dot_canonical_dims.n == 1) {
-    // TODO(b/430079105): YNNPACK does not handle vectors in dots. We could
-    // insert dummy extent 1 dimensions to handle this case. We don't expect to
-    // see this because XLA handles these with its own codegen, but if dots get
-    // pulled into fusions, we need to reject them (b/469236467).
+  if (dot_canonical_dims.n == 1 ||
+      dot_shape.lhs_matmul_shape.dimensions().size() != 2 ||
+      dot_shape.rhs_matmul_shape.dimensions().size() != 2) {
+    // TODO(b/430079105): YNNPACK does not handle vectors on the RHS in dots.
+    // We don't expect to see n == 1 because XLA handles these with its own
+    // codegen, but if dots get pulled into fusions, we need to reject them
+    // (b/469236467).
     return false;
   }
 
@@ -421,10 +476,8 @@ absl::StatusOr<bool> IsDotSupportedByYnn(const HloInstruction* hlo) {
   }
 
   // YNNPACK supports transposing the inputs efficiently if possible (they will
-  // fuse with dot packing), but we don't currently support generating the
-  // necessary transposes.
-  if (!dot_canonical_dims.lhs_canonical ||
-      dot_canonical_dims.lhs_column_major ||
+  // fuse with dot packing), including a non-canonical LHS.
+  if (dot_canonical_dims.lhs_column_major ||
       dot_canonical_dims.rhs_column_major) {
     return false;
   }
@@ -464,15 +517,17 @@ bool IsReduceLikeOpSupportedByYnn(const HloInstruction* hlo) {
     const Window& window = reduce_window->window();
     int new_axis_count = 0;
     for (const WindowDimension& dim : window.dimensions()) {
+      // Base dilation changes the output even when the window size and stride
+      // are 1, and DefineReduceWindowOp does not implement it.
+      if (dim.base_dilation() != 1) {
+        return false;
+      }
       if (dim.size() > 1 || dim.stride() > 1) {
         // TODO(ashaposhnikov): consider relaxing the constraints below.
         if (dim.size() > 1 && dim.stride() != dim.size()) {
           // When a reduce-window has a stride greater than 1 on a dimension
           // with size 1, it effectively skips input elements, resulting in a
           // smaller output dimension.
-          return false;
-        }
-        if (dim.base_dilation() != 1) {
           return false;
         }
         if (dim.window_dilation() != 1) {
@@ -508,6 +563,12 @@ bool IsReduceLikeOpSupportedByYnn(const HloInstruction* hlo) {
 
   const HloComputation* to_apply = hlo->to_apply();
   CHECK_NE(to_apply, nullptr);
+  // DefineReduceOp and DefineReduceWindowOp in ynn_emitter.cc only map the
+  // reducer root, so the reducer must be exactly the two parameters and the
+  // root (no side effects).
+  if (to_apply->instruction_count() != 3) {
+    return false;
+  }
   if (Match(to_apply->root_instruction(),
             match::AnyOf<HloInstruction>(match::Add())
                 .WithBinaryOperandsAnyOrder(match::Parameter(0),
@@ -679,6 +740,21 @@ bool IsInstructionPreferredByYnn(const HloInstruction* instr) {
     }
   }
   return false;
+}
+
+void MarkConstantYnnFusionOperands(HloFusionInstruction* fusion) {
+  const HloComputation* computation = fusion->fused_instructions_computation();
+  for (const HloInstruction* param : computation->parameter_instructions()) {
+    HloInstruction* operand =
+        fusion->mutable_operand(param->parameter_number());
+    const HloInstruction* root = operand;
+    while (root->opcode() == HloOpcode::kBitcast) {
+      root = root->operand(0);
+    }
+    if (root->IsConstant() || IsConstant(root) || IsConstant(param)) {
+      SetConstant(operand);
+    }
+  }
 }
 
 uint32_t YnnFlags(const DebugOptions& debug_options) {

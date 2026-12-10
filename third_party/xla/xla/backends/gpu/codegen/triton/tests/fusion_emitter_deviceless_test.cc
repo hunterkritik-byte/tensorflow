@@ -15,18 +15,26 @@ limitations under the License.
 
 #include <memory>
 #include <string>
+#include <utility>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/Type.h"
 #include "llvm/TargetParser/Triple.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
+#include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -36,17 +44,18 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/model/block_level_parameters.h"
 #include "xla/service/gpu/target_constants.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/xla.pb.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
 namespace {
 
+using ::testing::HasSubstr;
 using TritonEmitterDevicelessTest = HloHardwareIndependentTestBase;
+using ::xla::xtile::BlockLevelParameters;
 
 class WarpSpecializationTritonEmitterTest : public TritonEmitterDevicelessTest {
  public:
@@ -60,12 +69,38 @@ class WarpSpecializationTritonEmitterTest : public TritonEmitterDevicelessTest {
 };
 
 class ExperimentalTilingTritonEmitterTest : public TritonEmitterDevicelessTest {
- public:
-  DebugOptions GetDebugOptionsForTest() const override {
-    DebugOptions debug_options =
-        TritonEmitterDevicelessTest::GetDebugOptionsForTest();
-    debug_options.set_xla_gpu_experimental_enable_tiling_propagation(true);
-    return debug_options;
+ protected:
+  // Emits and compiles the Triton fusion that is the root of `hlo_text` and
+  // returns the Triton IR before the conversion to the TritonGPU dialect.
+  absl::StatusOr<std::string> EmitAndCompileTritonFusion(
+      absl::string_view hlo_text) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> hlo_module,
+                     ParseAndReturnVerifiedModule(hlo_text));
+    const HloFusionInstruction& fusion = *Cast<HloFusionInstruction>(
+        hlo_module->entry_computation()->root_instruction());
+    ABSL_ASSIGN_OR_RETURN(GpuBackendConfig backend_config,
+                     fusion.backend_config<GpuBackendConfig>());
+    BlockLevelParameters block_level_parameters =
+        BlockLevelParameters::FromBlockLevelFusionConfig(
+            backend_config.fusion_backend_config().block_level_fusion_config());
+    const se::DeviceDescription dev_info =
+        TestGpuDeviceInfo::RTXA6000DeviceInfo();
+    mlir::MLIRContext mlir_context;
+    RegisterSymbolicExprStorage(&mlir_context);
+
+    ABSL_ASSIGN_OR_RETURN(TritonKernelSource triton_source,
+                     CreateTritonModule("test_fn", fusion, dev_info,
+                                        block_level_parameters, mlir_context));
+    absl::Status status =
+        TritonWrapper("test_fn", fusion, dev_info.gpu_compute_capability(),
+                      dev_info, block_level_parameters,
+                      llvm::Triple(nvptx::TargetTriple()), nvptx::DataLayout(),
+                      mlir_context)
+            .status();
+    if (!status.ok()) {
+      return status;
+    }
+    return triton_source.ToString();
   }
 };
 
@@ -111,6 +146,64 @@ ENTRY entry {
           absl::StatusCode::kFailedPrecondition,
           ::testing::HasSubstr(
               "(num_warps, num_ctas, num_stages) must be positive")));
+}
+
+TEST_F(TritonEmitterDevicelessTest, FailsGracefullyForInvalidNumCtas) {
+  constexpr absl::string_view kHloText = R"(
+triton_computation {
+  p0 = f32[10,10] parameter(0)
+  p1 = f32[10,10] parameter(1)
+  ROOT add = f32[10,10] add(p0, p1)
+}
+
+ENTRY entry {
+  p0 = f32[10,10] parameter(0)
+  p1 = f32[10,10] parameter(1)
+  ROOT r = f32[10,10] fusion(p0, p1),
+    kind=kCustom, calls=triton_computation,
+    backend_config={"fusion_backend_config": {
+      "kind":"__triton",
+      "block_level_fusion_config": {"output_tiles":[{"sizes": ["1","1"]}]}}}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  const HloFusionInstruction* triton_fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  const se::DeviceDescription dev_info =
+      TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  llvm::Triple triple(nvptx::TargetTriple());
+  std::string data_layout = nvptx::DataLayout();
+  mlir::MLIRContext mlir_context;
+  RegisterSymbolicExprStorage(&mlir_context);
+
+  BlockLevelParameters block_level_parameters;
+  block_level_parameters.output_tile_sizes = {{1, 1}};
+  block_level_parameters.num_warps = 4;
+  block_level_parameters.num_stages = 1;
+
+  // CTA clusters require Hopper or newer CUDA GPUs.
+  block_level_parameters.num_ctas = 2;
+  EXPECT_THAT(
+      TritonWrapper(
+          "test_fn", *triton_fusion,
+          se::GpuComputeCapability{se::CudaComputeCapability::Ampere()},
+          dev_info, block_level_parameters, triple, data_layout, mlir_context),
+      absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition,
+                             HasSubstr("require Hopper or newer")));
+
+  // Non-power-of-two and >8 (non-portable) cluster sizes are rejected.
+  const se::DeviceDescription h100_info =
+      TestGpuDeviceInfo::H100SXMDeviceInfo();
+  for (int invalid_num_ctas : {3, 16}) {
+    SCOPED_TRACE(invalid_num_ctas);
+    block_level_parameters.num_ctas = invalid_num_ctas;
+    EXPECT_THAT(TritonWrapper("test_fn", *triton_fusion,
+                              h100_info.gpu_compute_capability(), h100_info,
+                              block_level_parameters, triple, data_layout,
+                              mlir_context),
+                absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition,
+                                       HasSubstr("power of two <= 8")));
+  }
 }
 
 TEST_F(TritonEmitterDevicelessTest,
@@ -266,7 +359,7 @@ ENTRY entry {
 }
 
 TEST_F(ExperimentalTilingTritonEmitterTest, ScanEmitOk) {
-  const std::string kHloText = R"(
+  constexpr absl::string_view kHloText = R"(
 scan_computation {
   p_carry = f32[] parameter(0)
   p_input = f32[] parameter(1)
@@ -288,7 +381,7 @@ ENTRY main {
     "fusion_backend_config": {
       "kind": "__triton_nested_gemm_fusion",
       "block_level_fusion_config": {
-        "output_tiles": [{"sizes": ["1024"]}],
+        "output_tiles": [{"sizes": []}],
         "num_warps": 4,
         "num_ctas": 1,
         "num_stages": 1
@@ -298,44 +391,260 @@ ENTRY main {
 }
 )";
 
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> hlo_module,
-                       ParseAndReturnVerifiedModule(kHloText));
-  const HloFusionInstruction* triton_fusion = Cast<HloFusionInstruction>(
-      hlo_module->entry_computation()->root_instruction());
-  const se::DeviceDescription dev_info =
-      TestGpuDeviceInfo::RTXA6000DeviceInfo();
-  mlir::MLIRContext mlir_context;
-  RegisterSymbolicExprStorage(&mlir_context);
-  ASSERT_OK_AND_ASSIGN(auto backend_config,
-                       triton_fusion->backend_config<GpuBackendConfig>());
+  ASSERT_OK_AND_ASSIGN(std::string triton_ir,
+                       EmitAndCompileTritonFusion(kHloText));
 
-  ASSERT_OK_AND_ASSIGN(
-      TritonKernelSource triton_source,
-      CreateTritonModule("test_fn", *triton_fusion, dev_info,
-                         BlockLevelParameters::FromBlockLevelFusionConfig(
-                             backend_config.fusion_backend_config()
-                                 .block_level_fusion_config()),
-                         mlir_context));
-
-  std::string triton_mlir = triton_source.ToString();
-
+  // The scan fits into a single tile, so there is no loop and no carry. The
+  // unit-dimension init is broadcast to the tile shape, which folds into the
+  // splat of the scalar init value.
   constexpr absl::string_view kPattern = R"(
 // CHECK-LABEL: @test_fn
 // CHECK:         %[[INPUT:.*]] = xtile.extract %arg0[%c0] [1024] [1] : memref<1024xf32> -> tensor<1024xf32>
 // CHECK:         %[[INIT:.*]] = xtile.extract %arg1[] [] [] : memref<f32> -> tensor<f32>
+// CHECK:         %[[INIT_SCALAR:.*]] = tensor.extract %[[INIT]][] : tensor<f32>
 // CHECK:         %[[SCAN:.*]] = "tt.scan"(%[[INPUT]]) <{axis = 0 : i32, reverse = false}> ({
 // CHECK:         ^bb0(%[[LHS:.*]]: f32, %[[RHS:.*]]: f32):
 // CHECK:           %[[ADD:.*]] = arith.addf %[[LHS]], %[[RHS]] : f32
 // CHECK:           tt.scan.return %[[ADD]] : f32
 // CHECK:         }) : (tensor<1024xf32>) -> tensor<1024xf32>
-// CHECK:         %[[BCAST_INIT:.*]] = stablehlo.broadcast_in_dim %[[INIT]], dims = [] : (tensor<f32>) -> tensor<1024xf32>
+// CHECK:         %[[BCAST_INIT:.*]] = tt.splat %[[INIT_SCALAR]] : f32 -> tensor<1024xf32>
 // CHECK:         %[[OUTPUT:.*]] = arith.addf %[[BCAST_INIT]], %[[SCAN]] : tensor<1024xf32>
+// CHECK-NOT:     tt.reshape
 // CHECK:         xtile.insert %[[OUTPUT]] into %arg2[%c0] [1024] [1] : tensor<1024xf32> -> memref<1024xf32>
 )";
 
-  EXPECT_THAT(RunFileCheck(triton_mlir, kPattern),
+  EXPECT_THAT(RunFileCheck(triton_ir, kPattern),
               absl_testing::IsOkAndHolds(true))
-      << triton_mlir;
+      << triton_ir;
+}
+
+TEST_F(ExperimentalTilingTritonEmitterTest, Scan1DTiledEmitOk) {
+  constexpr absl::string_view kHloText = R"(
+scan_computation {
+  p_carry = f32[] parameter(0)
+  p_input = f32[] parameter(1)
+  add = f32[] add(p_carry, p_input)
+  ROOT tuple = (f32[], f32[]) tuple(add, add)
+}
+
+fusion_computation {
+  p0 = f32[1024]{0} parameter(0)
+  p1 = f32[] parameter(1)
+  scan = (f32[1024]{0}, f32[]) scan(p0, p1), dimensions={0}, num_carries=1, is_associative=true, to_apply=scan_computation, backend_config={"sizes": [256]}
+  ROOT gte = f32[1024]{0} get-tuple-element(scan), index=0
+}
+
+ENTRY main {
+  param0 = f32[1024]{0} parameter(0)
+  param1 = f32[] parameter(1)
+  ROOT triton_fusion = f32[1024]{0} fusion(param0, param1), kind=kCustom, calls=fusion_computation, backend_config={
+    "fusion_backend_config": {
+      "kind": "__triton_nested_gemm_fusion",
+      "block_level_fusion_config": {
+        "output_tiles": [{"sizes": []}],
+        "num_warps": 4,
+        "num_ctas": 1,
+        "num_stages": 1
+      }
+    }
+  }
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::string triton_ir,
+                       EmitAndCompileTritonFusion(kHloText));
+
+  // The carry of a tiled 1D scan is a rank-1 tensor, not a rank-zero tensor,
+  // which TritonGPU does not support. It is the last element of the scan
+  // output, selected with a masked reduction.
+  constexpr absl::string_view kPattern = R"(
+// CHECK-LABEL: @test_fn
+// CHECK:         %[[LOOP:.*]] = scf.for {{.*}} iter_args(%[[CARRY:.*]] = %{{.*}}) -> (tensor<1xf32>)
+// CHECK:           %[[BCAST_CARRY:.*]] = tt.broadcast %[[CARRY]] : tensor<1xf32> -> tensor<256xf32>
+// CHECK:           %[[OUTPUT:.*]] = arith.addf %[[BCAST_CARRY]], %{{.*}} : tensor<256xf32>
+// CHECK:           %[[MASKED:.*]] = arith.select %{{.*}}, %{{.*}}, %{{.*}} : tensor<256xi1>, tensor<256xi32>
+// CHECK:           %[[REDUCE:.*]] = "tt.reduce"(%[[MASKED]]) <{axis = 0 : i32}> ({
+// CHECK:             arith.ori
+// CHECK:           }) : (tensor<256xi32>) -> i32
+// CHECK:           %[[SPLAT:.*]] = tt.splat %[[REDUCE]] : i32 -> tensor<1xi32>
+// CHECK:           %[[NEXT_CARRY:.*]] = tt.bitcast %[[SPLAT]] : tensor<1xi32> -> tensor<1xf32>
+// CHECK-NOT:       tt.gather
+// CHECK:           scf.yield %[[NEXT_CARRY]] : tensor<1xf32>
+)";
+
+  EXPECT_THAT(RunFileCheck(triton_ir, kPattern),
+              absl_testing::IsOkAndHolds(true))
+      << triton_ir;
+}
+
+TEST_F(ExperimentalTilingTritonEmitterTest, Scan1DReverseTiledEmitOk) {
+  constexpr absl::string_view kHloText = R"(
+scan_computation {
+  p_carry = f32[] parameter(0)
+  p_input = f32[] parameter(1)
+  add = f32[] add(p_carry, p_input)
+  ROOT tuple = (f32[], f32[]) tuple(add, add)
+}
+
+fusion_computation {
+  p0 = f32[1024]{0} parameter(0)
+  p1 = f32[] parameter(1)
+  scan = (f32[1024]{0}, f32[]) scan(p0, p1), dimensions={0}, is_reverse=true, num_carries=1, is_associative=true, to_apply=scan_computation, backend_config={"sizes": [256]}
+  ROOT gte = f32[1024]{0} get-tuple-element(scan), index=0
+}
+
+ENTRY main {
+  param0 = f32[1024]{0} parameter(0)
+  param1 = f32[] parameter(1)
+  ROOT triton_fusion = f32[1024]{0} fusion(param0, param1), kind=kCustom, calls=fusion_computation, backend_config={
+    "fusion_backend_config": {
+      "kind": "__triton_nested_gemm_fusion",
+      "block_level_fusion_config": {
+        "output_tiles": [{"sizes": []}],
+        "num_warps": 4,
+        "num_ctas": 1,
+        "num_stages": 1
+      }
+    }
+  }
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::string triton_ir,
+                       EmitAndCompileTritonFusion(kHloText));
+
+  // In a reverse tiled scan, the carry is element 0 of the scan output.
+  constexpr absl::string_view kPattern = R"(
+// CHECK-LABEL: @test_fn
+// CHECK:         %[[LOOP:.*]] = scf.for {{.*}} iter_args(%[[CARRY:.*]] = %{{.*}}) -> (tensor<1xf32>)
+// CHECK:           %[[BCAST_CARRY:.*]] = tt.broadcast %[[CARRY]] : tensor<1xf32> -> tensor<256xf32>
+// CHECK:           %[[OUTPUT:.*]] = arith.addf %[[BCAST_CARRY]], %{{.*}} : tensor<256xf32>
+// CHECK:           %[[MASKED:.*]] = arith.select %{{.*}}, %{{.*}}, %{{.*}} : tensor<256xi1>, tensor<256xi32>
+// CHECK:           %[[REDUCE:.*]] = "tt.reduce"(%[[MASKED]]) <{axis = 0 : i32}> ({
+// CHECK:             arith.ori
+// CHECK:           }) : (tensor<256xi32>) -> i32
+// CHECK:           %[[SPLAT:.*]] = tt.splat %[[REDUCE]] : i32 -> tensor<1xi32>
+// CHECK:           %[[NEXT_CARRY:.*]] = tt.bitcast %[[SPLAT]] : tensor<1xi32> -> tensor<1xf32>
+// CHECK-NOT:       tt.gather
+// CHECK:           scf.yield %[[NEXT_CARRY]] : tensor<1xf32>
+)";
+
+  EXPECT_THAT(RunFileCheck(triton_ir, kPattern),
+              absl_testing::IsOkAndHolds(true))
+      << triton_ir;
+}
+
+// The carry is extracted by bitcasting the scan output to an integer of the
+// same width, which is i16 for bf16. Compiling the fusion covers lowering the
+// `or` reduction over i16, which cannot use the 32-bit `redux.sync` fast path.
+TEST_F(ExperimentalTilingTritonEmitterTest, ScanBf16TiledEmitOk) {
+  constexpr absl::string_view kHloText = R"(
+scan_computation {
+  p_carry = bf16[] parameter(0)
+  p_input = bf16[] parameter(1)
+  add = bf16[] add(p_carry, p_input)
+  ROOT tuple = (bf16[], bf16[]) tuple(add, add)
+}
+
+fusion_computation {
+  p0 = bf16[1024]{0} parameter(0)
+  p1 = bf16[] parameter(1)
+  scan = (bf16[1024]{0}, bf16[]) scan(p0, p1), dimensions={0}, num_carries=1, is_associative=true, to_apply=scan_computation, backend_config={"sizes": [256]}
+  ROOT gte = bf16[1024]{0} get-tuple-element(scan), index=0
+}
+
+ENTRY main {
+  param0 = bf16[1024]{0} parameter(0)
+  param1 = bf16[] parameter(1)
+  ROOT triton_fusion = bf16[1024]{0} fusion(param0, param1), kind=kCustom, calls=fusion_computation, backend_config={
+    "fusion_backend_config": {
+      "kind": "__triton_nested_gemm_fusion",
+      "block_level_fusion_config": {
+        "output_tiles": [{"sizes": []}],
+        "num_warps": 4,
+        "num_ctas": 1,
+        "num_stages": 1
+      }
+    }
+  }
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::string triton_ir,
+                       EmitAndCompileTritonFusion(kHloText));
+
+  constexpr absl::string_view kPattern = R"(
+// CHECK-LABEL: @test_fn
+// CHECK:         %[[LOOP:.*]] = scf.for {{.*}} iter_args(%[[CARRY:.*]] = %{{.*}}) -> (tensor<1xbf16>)
+// CHECK:           %[[MASKED:.*]] = arith.select %{{.*}}, %{{.*}}, %{{.*}} : tensor<256xi1>, tensor<256xi16>
+// CHECK:           %[[REDUCE:.*]] = "tt.reduce"(%[[MASKED]]) <{axis = 0 : i32}> ({
+// CHECK:             arith.ori
+// CHECK:           }) : (tensor<256xi16>) -> i16
+// CHECK:           %[[SPLAT:.*]] = tt.splat %[[REDUCE]] : i16 -> tensor<1xi16>
+// CHECK:           %[[NEXT_CARRY:.*]] = tt.bitcast %[[SPLAT]] : tensor<1xi16> -> tensor<1xbf16>
+// CHECK-NOT:       tt.gather
+// CHECK:           scf.yield %[[NEXT_CARRY]] : tensor<1xbf16>
+)";
+
+  EXPECT_THAT(RunFileCheck(triton_ir, kPattern),
+              absl_testing::IsOkAndHolds(true))
+      << triton_ir;
+}
+
+TEST_F(ExperimentalTilingTritonEmitterTest, Scan2DTiledEmitOk) {
+  constexpr absl::string_view kHloText = R"(
+scan_computation {
+  p_carry = f32[16]{0} parameter(0)
+  p_input = f32[16]{0} parameter(1)
+  add = f32[16]{0} add(p_carry, p_input)
+  ROOT tuple = (f32[16]{0}, f32[16]{0}) tuple(add, add)
+}
+
+fusion_computation {
+  p0 = f32[16,1024]{1,0} parameter(0)
+  p1 = f32[16]{0} parameter(1)
+  scan = (f32[16,1024]{1,0}, f32[16]{0}) scan(p0, p1), dimensions={1}, num_carries=1, is_associative=true, to_apply=scan_computation, backend_config={"sizes": [256]}
+  ROOT gte = f32[16,1024]{1,0} get-tuple-element(scan), index=0
+}
+
+ENTRY main {
+  param0 = f32[16,1024]{1,0} parameter(0)
+  param1 = f32[16]{0} parameter(1)
+  ROOT triton_fusion = f32[16,1024]{1,0} fusion(param0, param1), kind=kCustom, calls=fusion_computation, backend_config={
+    "fusion_backend_config": {
+      "kind": "__triton_nested_gemm_fusion",
+      "block_level_fusion_config": {
+        "output_tiles": [{"sizes": [16]}],
+        "num_warps": 4,
+        "num_ctas": 1,
+        "num_stages": 1
+      }
+    }
+  }
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::string triton_ir,
+                       EmitAndCompileTritonFusion(kHloText));
+
+  constexpr absl::string_view kPattern = R"(
+// CHECK-LABEL: @test_fn
+// CHECK:         %[[LOOP:.*]] = scf.for {{.*}} iter_args(%[[CARRY:.*]] = %{{.*}}) -> (tensor<16x1xf32>)
+// CHECK:           %[[BCAST_CARRY:.*]] = tt.broadcast %[[CARRY]] : tensor<16x1xf32> -> tensor<16x256xf32>
+// CHECK:           %[[OUTPUT:.*]] = arith.addf %[[BCAST_CARRY]], %{{.*}} : tensor<16x256xf32>
+// CHECK:           %[[MASKED:.*]] = arith.select %{{.*}}, %{{.*}}, %{{.*}} : tensor<16x256xi1>, tensor<16x256xi32>
+// CHECK:           %[[REDUCE:.*]] = "tt.reduce"(%[[MASKED]]) <{axis = 1 : i32}> ({
+// CHECK:             arith.ori
+// CHECK:           }) : (tensor<16x256xi32>) -> tensor<16xi32>
+// CHECK:           %[[EXPAND:.*]] = tt.expand_dims %[[REDUCE]] {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+// CHECK:           %[[NEXT_CARRY:.*]] = tt.bitcast %[[EXPAND]] : tensor<16x1xi32> -> tensor<16x1xf32>
+// CHECK-NOT:       tt.gather
+// CHECK:           scf.yield %[[NEXT_CARRY]] : tensor<16x1xf32>
+)";
+
+  EXPECT_THAT(RunFileCheck(triton_ir, kPattern),
+              absl_testing::IsOkAndHolds(true))
+      << triton_ir;
 }
 
 class UnsignedIntegerOpsTest
@@ -426,6 +735,172 @@ INSTANTIATE_TEST_SUITE_P(
       return std::string(
           primitive_util::LowercasePrimitiveTypeName(info.param));
     });
+
+// Regression test for b/545031850: verifies that multi-stage pipelined fusions
+// with unaligned broadcast operands compile cleanly on Blackwell without
+// crashing in Triton's loop pipeliner.
+TEST_F(TritonEmitterDevicelessTest,
+       Sub128ByteTileBroadcastCompilesWithoutPipelinerCrash) {
+  constexpr absl::string_view kHloText = R"(
+gemm_fusion_dot_computation {
+  parameter_0 = f16[4,512]{1,0} parameter(0)
+  broadcast_0 = f16[546,4,512]{2,1,0} broadcast(parameter_0), dimensions={1,2}
+  parameter_1 = f16[4,512,512]{2,1,0} parameter(1)
+  ROOT dot = f32[4,546,512]{2,1,0} dot(broadcast_0, parameter_1),
+    lhs_batch_dims={1}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1},
+    backend_config={"sizes":["32"]}
+}
+
+ENTRY entry {
+  p0 = f16[4,512]{1,0} parameter(0)
+  p1 = f16[4,512,512]{2,1,0} parameter(1)
+  ROOT fusion = f32[4,546,512]{2,1,0} fusion(p0, p1), kind=kCustom,
+    calls=gemm_fusion_dot_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton_nested_gemm_fusion","block_level_fusion_config":{"num_warps":"4","output_tiles":[{"sizes":["1","64","32"]}],"num_ctas":1,"num_stages":2,"is_tma_allowed":true,"is_warp_specialization_allowed":false,"waves_per_eu":0,"num_tiles_per_pid":0}}}
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  const auto* fusion = Cast<HloFusionInstruction>(
+      module->entry_computation()->root_instruction());
+  ASSERT_NE(fusion, nullptr);
+  const se::DeviceDescription dev_info = TestGpuDeviceInfo::B200SXMDeviceInfo();
+  const llvm::Triple triple(nvptx::TargetTriple());
+  const std::string data_layout = nvptx::DataLayout();
+  mlir::MLIRContext mlir_context;
+  RegisterSymbolicExprStorage(&mlir_context);
+  ASSERT_OK_AND_ASSIGN(const auto gpu_backend_config,
+                       fusion->backend_config<GpuBackendConfig>());
+  EXPECT_OK(TritonWrapper("test_fn", *fusion,
+                          se::CudaComputeCapability::Blackwell(), dev_info,
+                          BlockLevelParameters::FromBlockLevelFusionConfig(
+                              gpu_backend_config.fusion_backend_config()
+                                  .block_level_fusion_config()),
+                          triple, data_layout, mlir_context));
+}
+
+TEST_F(TritonEmitterDevicelessTest, AllGatherFusionUsesTiledHloComputation) {
+  constexpr absl::string_view kHloText = R"(
+f {
+  param0 = f32[128,128]{1,0} parameter(0)
+  ROOT result = f32[256,128]{1,0} all-gather(param0),
+    replica_groups={{0,1}}, dimensions={0}
+}
+
+ENTRY entry {
+  p0 = f32[128,128]{1,0} parameter(0)
+  ROOT fusion = f32[256,128]{1,0} fusion(p0),
+    kind=kCustom, calls=f,
+    backend_config={
+      "fusion_backend_config": {
+        "kind": "__triton_collective",
+        "block_level_fusion_config": {
+          "num_warps": "4",
+          "output_tiles": [{sizes: [16,16]}],
+          "num_ctas": 1,
+          "num_stages": 1,
+          "is_tma_allowed": false,
+          "is_warp_specialization_allowed": false
+        }
+      }
+    }
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHloText));
+
+  const auto* fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  ASSERT_NE(fusion, nullptr);
+
+  const se::DeviceDescription dev_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
+  mlir::MLIRContext mlir_context;
+  RegisterSymbolicExprStorage(&mlir_context);
+
+  ASSERT_OK_AND_ASSIGN(const auto gpu_backend_config,
+                       fusion->backend_config<GpuBackendConfig>());
+  EXPECT_OK(CreateTritonModule("test_fn", *fusion, dev_info,
+                               BlockLevelParameters::FromBlockLevelFusionConfig(
+                                   gpu_backend_config.fusion_backend_config()
+                                       .block_level_fusion_config()),
+                               mlir_context));
+}
+
+TEST_F(TritonEmitterDevicelessTest, RocmAllocatesSharedMemoryStatically) {
+  constexpr absl::string_view kHloText = R"(
+gemm_fusion_dot_computation {
+  p0 = f16[256,256]{1,0} parameter(0)
+  p1 = f16[256,256]{1,0} parameter(1)
+  ROOT dot = f32[256,256]{1,0} dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    backend_config={"sizes":["32"]}
+}
+
+ENTRY entry {
+  p0 = f16[256,256]{1,0} parameter(0)
+  p1 = f16[256,256]{1,0} parameter(1)
+  ROOT fusion = f32[256,256]{1,0} fusion(p0, p1), kind=kCustom,
+    calls=gemm_fusion_dot_computation,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton_nested_gemm_fusion",
+      "block_level_fusion_config":{
+        "num_warps":"4",
+        "output_tiles":[{"sizes":["64","64"]}],
+        "num_ctas":1,
+        "num_stages":2,
+        "is_tma_allowed":false,
+        "is_warp_specialization_allowed":false}}}
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  const auto* fusion = Cast<HloFusionInstruction>(
+      module->entry_computation()->root_instruction());
+  ASSERT_NE(fusion, nullptr);
+  ASSERT_OK_AND_ASSIGN(const auto gpu_backend_config,
+                       fusion->backend_config<GpuBackendConfig>());
+  const BlockLevelParameters block_level_parameters =
+      BlockLevelParameters::FromBlockLevelFusionConfig(
+          gpu_backend_config.fusion_backend_config()
+              .block_level_fusion_config());
+
+  se::DeviceDescription dev_info = TestGpuDeviceInfo::AMDMI350DeviceInfo();
+  const llvm::Triple triple(amdgpu::TargetTriple());
+  const std::string data_layout = amdgpu::DataLayout();
+  mlir::MLIRContext mlir_context;
+  RegisterSymbolicExprStorage(&mlir_context);
+
+  ASSERT_OK_AND_ASSIGN(
+      TritonWrapperResult result,
+      TritonWrapper("test_fn", *fusion, dev_info.gpu_compute_capability(),
+                    dev_info, block_level_parameters, triple, data_layout,
+                    mlir_context));
+
+  // Triton allocates LDS statically in `global_smem`, so dynamic shared memory
+  // requested at launch must be 0 to avoid double-allocating LDS.
+  EXPECT_EQ(result.shmem_bytes, 0);
+  auto llvm_module = std::move(result.kernel_source).thread_safe_module();
+  ASSERT_NE(llvm_module.getModuleUnlocked(), nullptr);
+  llvm::GlobalVariable* global_smem =
+      llvm_module.getModuleUnlocked()->getNamedGlobal("global_smem");
+  ASSERT_NE(global_smem, nullptr);
+  EXPECT_TRUE(global_smem->hasInternalLinkage());
+  EXPECT_EQ(global_smem->getAddressSpace(), 3);
+  ASSERT_TRUE(global_smem->getValueType()->isArrayTy());
+  EXPECT_GT(global_smem->getValueType()->getArrayNumElements(), 0);
+
+  // LowerTritonToLlvmDialect must still enforce the device LDS limit against
+  // the static `ttg.shared` allocation.
+  dev_info.set_shared_memory_per_block_optin(1);
+  EXPECT_THAT(
+      TritonWrapper("test_fn", *fusion, dev_info.gpu_compute_capability(),
+                    dev_info, block_level_parameters, triple, data_layout,
+                    mlir_context),
+      absl_testing::StatusIs(
+          absl::StatusCode::kResourceExhausted,
+          ::testing::HasSubstr("Shared memory size limit exceeded")));
+}
 
 }  // namespace
 }  // namespace xla::gpu

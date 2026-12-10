@@ -53,8 +53,10 @@ xla_test(
         "//xla:literal_util",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
+        "//xla/tests:hlo_interpreter_reference_mixin",
         "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
         "//xla/tests:hlo_pjrt_test_base",
+        "//xla/tests:hlo_test_base",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/base:no_destructor",
@@ -62,6 +64,17 @@ xla_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+xla_test(
+    name = "mock_custom_call_test",
+    srcs = ["mock_custom_call_test.cc"],
+    backends = ["cpu"],
+    deps = [
+        "//xla:xla_proto_cc",
+        "//xla/tests:hlo_test_base",
         "@com_google_googletest//:gtest_main",
     ],
 )

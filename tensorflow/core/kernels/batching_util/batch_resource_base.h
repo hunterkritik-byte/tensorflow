@@ -66,6 +66,7 @@ struct BatchResourceOptions {
   bool enable_priority_aware_batch_scheduler_resplit;
   bool enable_batching_task_lazy_cancellation;
   int32_t num_warmup_batch_threads;
+  std::vector<int64_t> per_criticality_batch_timeout_micros;
 };
 
 // Base class for resource that encapsulating the state and logic for batching
@@ -159,6 +160,17 @@ class BatchResourceBase : public ResourceBase {
     tsl::criticality::Criticality criticality() const override {
       return criticality_val;
     };
+
+    // The latency priority and admission order of the task. See
+    // serving::BatchTask.
+    int32_t latency_priority_val = 0;
+    std::optional<int64_t> admission_order_val;
+
+    int32_t latency_priority() const override { return latency_priority_val; }
+
+    std::optional<int64_t> admission_order() const override {
+      return admission_order_val;
+    }
 
     // If nonzero, make a batch of this size entirely out of padding. This
     // batch is processed, but is not propagated to the kernel outputs.
@@ -285,7 +297,8 @@ class BatchResourceBase : public ResourceBase {
       MixedPriorityBatchingPolicy mixed_priority_batching_policy,
       bool enable_priority_aware_batch_scheduler,
       bool enable_priority_aware_batch_scheduler_resplit,
-      bool enable_batching_task_lazy_cancellation);
+      bool enable_batching_task_lazy_cancellation,
+      const std::vector<int64_t>& per_criticality_batch_timeout_micros);
 
   static AdaptiveBatcherT::QueueOptions GetAdaptiveBatcherQueueOptions(
       int32_t max_batch_size, int32_t batch_timeout_micros,
@@ -380,6 +393,16 @@ class BatchResourceBase : public ResourceBase {
       OpKernelContext* context,
       std::vector<Tensor>* concatenated_tensors) const;
 
+  // Splits each tensor in `combined_outputs` along dimension 0 and gives each
+  // task in `batch` and `unbatched_tasks` its rows; padding rows are dropped.
+  // When every task's rows start at an aligned address and the batch has no
+  // more padding rows than task rows, the tasks get zero-copy slices of
+  // `combined_outputs` instead of copies. A slice keeps the whole batched
+  // output allocated, including the other tasks' rows and the padding, until it
+  // is released, and `Tensor::AllocatedBytes()` on a slice reports the size of
+  // the whole batched output. Callers that keep a task's outputs after the
+  // batch finishes, such as caches or asynchronous post-processing, therefore
+  // keep the whole batched output allocated.
   Status SplitOutputTensors(
       const std::vector<Tensor>& combined_outputs, BatchT* batch,
       std::vector<std::unique_ptr<BatchTask>>& unbatched_tasks) const;

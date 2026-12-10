@@ -13,7 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
-load("@com_github_grpc_grpc//bazel:cc_grpc_library.bzl", "cc_grpc_library")
+load("@grpc//bazel:cc_grpc_library.bzl", "cc_grpc_library")
 load(
     "//tensorflow:tensorflow.bzl",
     "tf_cc_test",
@@ -37,9 +37,7 @@ package_group(
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
-    default_visibility = [
-        "//tensorflow:internal",
-    ],
+    default_visibility = ["//tensorflow:internal"],
     licenses = ["notice"],
 )
 
@@ -213,7 +211,11 @@ cc_library(
     # copybara:uncomment copts = ["-Wthread-safety-analysis"],
     deps = [
         "//tensorflow/core:lib",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@xla//xla/tsl/platform:errors",
     ] + tf_grpc_cc_dependencies(),
 )
 
@@ -243,6 +245,7 @@ cc_library(
         "//tensorflow/core/platform:statusor",
         "//tensorflow/core/platform:thread_annotations",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/strings:string_view",
     ],
 )
 
@@ -268,8 +271,12 @@ tf_cc_test(
         "//tensorflow/core/platform:statusor",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
+        "@xla//xla/tsl/lib/monitoring:test_utils",
+        "@xla//xla/tsl/platform:env",
     ],
 )
 
@@ -344,6 +351,7 @@ cc_library(
         ":common_proto_cc",
         ":dispatcher_state",
         ":utils",
+        ":validate_utils",
         "//tensorflow/core:lib",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/memory",
@@ -535,6 +543,7 @@ cc_library(
     hdrs = ["grpc_dispatcher_impl.h"],
     # copybara:uncomment copts = ["-Wthread-safety-analysis"],
     deps = [
+        ":credentials_factory",
         ":dispatcher_cc_grpc_proto",
         ":dispatcher_impl",
         ":export_proto_cc",
@@ -603,6 +612,7 @@ cc_library(
     hdrs = ["grpc_worker_impl.h"],
     # copybara:uncomment copts = ["-Wthread-safety-analysis"],
     deps = [
+        ":credentials_factory",
         ":export_proto_cc",
         ":worker_cc_grpc_proto",
         ":worker_impl",
@@ -691,6 +701,9 @@ cc_library(
     # copybara:uncomment copts = ["-Wthread-safety-analysis"],
     deps = [
         ":credentials_factory",
+        "//tensorflow/core/platform",
+        "@com_google_absl//absl/base",
+        "@com_google_absl//absl/log",
     ],
 )
 
@@ -714,6 +727,7 @@ cc_library(
         ":worker_client",
         "//tensorflow/core:lib",
         "//tensorflow/core:protos_all_cc",
+        "//tensorflow/core/platform:mutex",
         "//tensorflow/core/profiler/rpc:profiler_service_impl",
         "@com_google_absl//absl/strings",
     ] + tf_grpc_cc_dependencies(),
@@ -826,8 +840,11 @@ tf_cc_test(
         "//tensorflow/core/platform:status",
         "//tensorflow/core/platform:status_matchers",
         "//tensorflow/core/platform:statusor",
+        "//tensorflow/core/platform:thread_annotations",
         "//tensorflow/core/platform:tstring",
         "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
     ],
 )
 
@@ -1019,6 +1036,8 @@ cc_library(
         "//tensorflow/core/platform:protobuf",
         "//tensorflow/core/platform:status",
         "//tensorflow/core/platform:statusor",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ],
 )
 

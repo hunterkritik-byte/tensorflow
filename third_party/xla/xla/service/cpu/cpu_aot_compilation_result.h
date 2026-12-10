@@ -73,8 +73,7 @@ class CpuAotCompilationOptions : public AotCompilationOptions {
 
   CpuAotCompilationOptions(std::string triple, std::string cpu_name,
                            std::string features, std::string entry_point_name,
-                           RelocationModel relocation_model,
-                           bool compile_copy_as_llvm_kernel = false);
+                           RelocationModel relocation_model);
 
   ~CpuAotCompilationOptions() override;
 
@@ -90,11 +89,6 @@ class CpuAotCompilationOptions : public AotCompilationOptions {
   const std::string& entry_point_name() const { return entry_point_name_; }
   // The relocation model used for compilation.
   RelocationModel relocation_model() const { return relocation_model_; }
-  // Whether to compile copy as LLVM kernel. This is used to avoid dependencies
-  // on pjrt/transpose for tfcompiled models.
-  bool compile_copy_as_llvm_kernel() const {
-    return compile_copy_as_llvm_kernel_;
-  }
 
  private:
   const std::string triple_;
@@ -102,8 +96,9 @@ class CpuAotCompilationOptions : public AotCompilationOptions {
   const std::string features_;
   const std::string entry_point_name_;
   const RelocationModel relocation_model_;
-  const bool compile_copy_as_llvm_kernel_;
 };
+
+void StripPayloadFromLiteralProto(HloProto& proto);
 
 // This class represents the result of a CPU AOT compilation.
 class CpuAotCompilationResult : public CompiledModule {
@@ -147,14 +142,6 @@ class CpuAotCompilationResult : public CompiledModule {
     std::vector<absl::string_view> obj_files;
     for (const auto& obj_file : proto_.object_files()) {
       obj_files.push_back(obj_file.contents());
-    }
-    return obj_files;
-  }
-
-  std::vector<ObjFileProto> obj_files_protos() const {
-    std::vector<ObjFileProto> obj_files;
-    for (const auto& obj_file : proto_.object_files()) {
-      obj_files.push_back(obj_file);
     }
     return obj_files;
   }
@@ -205,6 +192,9 @@ class CpuAotCompilationResult : public CompiledModule {
       : proto_(std::move(proto)),
         module_(std::move(module)),
         function_library_(std::move(function_library)) {}
+
+  absl::StatusOr<std::unique_ptr<Executable>> LoadExecutableImpl(
+      bool embed_ir_in_executable) &&;
 
   CompilationResultProto proto_;
   std::shared_ptr<HloModule> module_;

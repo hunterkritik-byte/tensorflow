@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,9 +25,9 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -37,7 +36,6 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/future.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
@@ -118,7 +116,7 @@ class ProxyWithMockBackend {
                          /*byte_strides=*/std::nullopt, sharding,
                          /*layout=*/nullptr,
                          Client::HostBufferSemantics::kImmutableOnlyDuringCall,
-                         /*on_done_with_host_buffer=*/nullptr));
+                         /*host_buffer_hold=*/nullptr));
 
     return client_arr;
   }
@@ -147,12 +145,12 @@ class ProxyWithMockBackend {
       std::optional<absl::Span<const int64_t>> byte_strides,
       ShardingRef sharding, LayoutRef layout,
       Client::HostBufferSemantics semantics,
-      std::function<void()> on_done_with_host_buffer) {
+      std::shared_ptr<const void> host_buffer_hold) {
     ArrayId array_id = *reinterpret_cast<const uint64_t*>(data);
     ABSL_ASSIGN_OR_RETURN(auto delegated,
                      mock_backend_->delegated()->MakeArrayFromHostBuffer(
                          data, dtype, shape, byte_strides, sharding, layout,
-                         semantics, on_done_with_host_buffer));
+                         semantics, std::move(host_buffer_hold)));
     auto result = tsl::MakeRef<NiceMock<MockArray>>(delegated);
     testing::Mock::AllowLeak(result.get());
 
@@ -187,7 +185,7 @@ class ProxyWithMockBackend {
     testing::Mock::AllowLeak(mock_backend_.get());
 
     ON_CALL(*mock_backend_, MakeArrayFromHostBuffer)
-        .WillByDefault(absl::bind_front(
+        .WillByDefault(std::bind_front(
             &ProxyWithMockBackend::MockBackendMakeArrayFromHostBuffer, this));
 
     ON_CALL(*mock_backend_, GetReadyFuture)

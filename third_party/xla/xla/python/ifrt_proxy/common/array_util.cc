@@ -15,19 +15,20 @@
 #include "xla/python/ifrt_proxy/common/array_util.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/python/ifrt/dtype.h"
 #include "xla/python/ifrt/shape.h"
 #include "xla/python/ifrt_proxy/common/array_util.pb.h"
@@ -81,11 +82,12 @@ absl::StatusOr<ArrayMemRegion> ArrayMemRegion::FromZerothElementPointer(
   // is different from mem_region_start.
   void* const mem_region_start = const_cast<void*>(zeroth_element);
 
+  const int64_t num_elements = shape.num_elements();
   if (!byte_strides.has_value() ||
       (byte_strides->empty() && shape.dims().empty())) {
-    return ArrayMemRegion(mem_region_start, byte_size * shape.num_elements());
+    return ArrayMemRegion(mem_region_start, byte_size * num_elements);
   }
-  if (shape.num_elements() == 0) {
+  if (num_elements == 0) {
     return ArrayMemRegion(mem_region_start, 0);
   }
   if (shape.dims().size() != byte_strides->size()) {
@@ -106,10 +108,7 @@ absl::StatusOr<ArrayMemRegion> ArrayMemRegion::FromZerothElementPointer(
   uint64_t last_element_byte_offset = 0;
   for (int i = 0; i < byte_strides->size(); ++i) {
     int64_t stride = (*byte_strides)[i];
-    if (shape.dims()[i] < 0) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("A shape dimension is negative: ", shape));
-    } else if (shape.dims()[i] == 1) {
+    if (shape.dims()[i] == 1) {
       // The stride shouldn't matter in this case, so continue without checking
       // validity of the given stride.
       continue;
@@ -122,13 +121,36 @@ absl::StatusOr<ArrayMemRegion> ArrayMemRegion::FromZerothElementPointer(
           "byte_stride[", i, "] is not a multiple of the data-type's size: ",
           StridesAsStr(byte_strides), ", dtype=", dtype));
     } else {
-      // `shape.dims()[i]` cannot be negative (we explicitly check for this
-      // above) or zero (we return early for `shape.num_elements() == 0`).
+      // `shape.dims()[i]` cannot be negative (`Shape` enforces non-negative
+      // dimensions) or zero (we return early for `num_elements == 0`).
       DCHECK_GT(shape.dims()[i], 0);
-      last_element_byte_offset += (stride * (shape.dims()[i] - 1));
+      int64_t product;
+      if (__builtin_mul_overflow(stride, shape.dims()[i] - 1, &product)) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "byte_stride[", i, "] * (dim[", i,
+            "] - 1) overflows: stride=", stride, " dim=", shape.dims()[i]));
+      }
+      // Each product is independently in int64 range (checked above), but the
+      // uint64 accumulation of those products can still wrap. Example:
+      // shape=[2,2,2], strides=[INT64_MAX, INT64_MAX, 2] -> each mul succeeds
+      // and the running sum is 2^64 == 0.
+      const uint64_t term = static_cast<uint64_t>(product);
+      if (__builtin_add_overflow(last_element_byte_offset, term,
+                                 &last_element_byte_offset)) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "byte-stride span overflows uint64 while accumulating byte_stride[",
+            i, "] * (dim[", i, "] - 1): stride=", stride,
+            " dim=", shape.dims()[i]));
+      }
     }
   }
-  return ArrayMemRegion(mem_region_start, last_element_byte_offset + byte_size);
+  uint64_t total_size;
+  if (__builtin_add_overflow(last_element_byte_offset,
+                             static_cast<uint64_t>(byte_size), &total_size)) {
+    return absl::InvalidArgumentError(
+        "byte-stride span overflows uint64: last-element offset + dtype size");
+  }
+  return ArrayMemRegion(mem_region_start, total_size);
 }
 
 absl::StatusOr<ArrayMemRegion> ArrayMemRegion::FromMinimalMemRegion(

@@ -41,7 +41,7 @@ limitations under the License.
 #if defined(PLATFORM_GOOGLE)
 #include "third_party/gloop/strings/cord_bytestream.h"
 #endif
-#include "xla/tsl/platform/status_macros.h"
+#include "absl/status/status_macros.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout.h"
 #include "xla/pjrt/host_callback.h"
@@ -345,8 +345,7 @@ class LoadedExecutable::OutputSpecCache {
 
 LoadedExecutable::LoadedExecutable(
     xla::ifrt::Client* client, std::shared_ptr<RpcHelper> rpc_helper,
-    uint64_t handle, std::string name, int num_devices,
-    std::optional<DeviceListRef> devices,
+    uint64_t handle, std::string name, std::optional<DeviceListRef> devices,
     std::vector<xla::ifrt::Device*> addressable_devices,
     absl::StatusOr<std::optional<std::string>> fingerprint,
     std::vector<tsl::RCReference<xla::ifrt::LoadedHostCallback>>
@@ -356,9 +355,7 @@ LoadedExecutable::LoadedExecutable(
       rpc_helper_(std::move(rpc_helper)),
       handle_(handle),
       name_(std::move(name)),
-      num_devices_(num_devices),
       devices_(devices),
-      addressable_devices_(std::move(addressable_devices)),
       fingerprint_(std::move(fingerprint)),
       user_context_(xla::ifrt::UserContextScope::current()),
       output_spec_cache_(
@@ -551,8 +548,6 @@ absl::StatusOr<std::string> LoadedExecutable::Serialize() const {
       "underlying serialization format is not stable");
 }
 
-int LoadedExecutable::num_devices() const { return num_devices_; }
-
 int64_t LoadedExecutable::SizeOfGeneratedCodeInBytes() const {
   tsl::profiler::TraceMe traceme_ifrt_entrypoint(
       "IfrtProxyEntrypointLoadedExecutableSizeOfGeneratedCodeInBytes");
@@ -712,6 +707,10 @@ LoadedExecutable::Execute(absl::Span<xla::ifrt::ArrayRef> args,
                           std::optional<xla::ifrt::DeviceListRef> devices) {
   tsl::profiler::TraceMe traceme_ifrt_entrypoint(
       "IfrtProxyEntrypointLoadedExecutableExecute");
+  if (options.fill_recovery_future) {
+    return absl::UnimplementedError(
+        "IFRT proxy does not support fill_recovery_future");
+  }
   auto req = std::make_unique<LoadedExecutableExecuteRequest>();
   req->set_loaded_executable_handle(handle_);
 
@@ -767,6 +766,16 @@ LoadedExecutable::Execute(absl::Span<xla::ifrt::ArrayRef> args,
       output_spec_cache_->Retrieve().has_value();
 
   xla::ifrt::LoadedExecutable::ExecuteResult result;
+  // A cancellation handle is issued only when the execution status is tracked,
+  // since the server releases its cancellation state when the status future
+  // becomes ready.
+  if (result_needs_exec_status &&
+      rpc_helper_->protocol_version() >= protocol_version::kCancelExecution) {
+    const uint64_t cancellation_handle = rpc_helper_->NextHandle();
+    req->set_cancellation_handle(cancellation_handle);
+    result.cancellation_handle =
+        std::make_shared<proxy::CancellationHandle>(cancellation_handle);
+  }
   // TODO(hyeontaek): `GetOutputLayouts()` uses a concrete layout for a
   // default layout. This will change as proper IFRT layout support is fleshed
   // out. While the code here using `layouts` will automatically benefit from
@@ -805,7 +814,10 @@ LoadedExecutable::Execute(absl::Span<xla::ifrt::ArrayRef> args,
     if (result_needs_exec_status) {
       req->set_result_status_handle(status_handle);
     }
-    rpc_helper_->LoadedExecutableExecute(std::move(req));
+
+    // Fire and forget the RPC.
+    (void)rpc_helper_->LoadedExecutableExecute(std::move(req));
+
     if (result_needs_exec_status) {
       // Note that the RPCs within `FetchExecuteResult` need to be sent after
       // `LoadedExecutableExecute` above, or the server will not recognize the
@@ -877,11 +889,6 @@ LoadedExecutable::ExecuteBundle(absl::Span<BundleRef> args,
 }
 std::optional<DeviceListRef> LoadedExecutable::devices() const {
   return devices_;
-}
-
-absl::Span<xla::ifrt::Device* const> LoadedExecutable::addressable_devices()
-    const {
-  return addressable_devices_;
 }
 
 tsl::Future<> LoadedExecutable::FetchExecuteResult(

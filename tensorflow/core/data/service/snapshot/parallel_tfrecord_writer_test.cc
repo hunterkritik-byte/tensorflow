@@ -120,7 +120,7 @@ absl::StatusOr<std::vector<T>> ReadRecords(const std::string& filename,
     TF_RETURN_IF_ERROR(status);
 
     for (const Tensor& tensor : record) {
-      result.push_back(tensor.unaligned_flat<T>().data()[0]);
+      result.push_back(tensor.unaligned_flat<T>()(0));
     }
   }
   return result;
@@ -288,7 +288,6 @@ TEST(ParallelTFRecordWriterTest, WriteNoRecord) {
 
 TEST(ParallelTFRecordWriterTest, CannotWriteFinalizedWriter) {
   TF_ASSERT_OK_AND_ASSIGN(std::string test_dir, TestDir());
-  std::string file_prefix = "file";
   ParallelTFRecordWriter parallel_tfrecord_writer(
       test_dir, tsl::io::compression::kNone, tsl::Env::Default());
 

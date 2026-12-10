@@ -44,8 +44,10 @@ bool GpuFloatSupport::SupportsMixedPrecisions(const HloInstruction& hlo) const {
       // We accept any scaled dot, because there is a rewrite pass that will
       // lower it to a dot + multiply for unsupported types.
       return true;
-    // Handled by Triton GEMM or cuBLAS.
-    case HloOpcode::kDot: {
+    // Handled by Triton GEMM or cuBLAS; ragged dots additionally by the Triton
+    // XTile emitter, gpuBLASLt grouped matmul or cuDNN.
+    case HloOpcode::kDot:
+    case HloOpcode::kRaggedDot: {
       const PrimitiveType lhs_type = hlo.operand(0)->shape().element_type();
       const PrimitiveType rhs_type = hlo.operand(1)->shape().element_type();
       const PrimitiveType result_type = hlo.shape().element_type();
@@ -140,7 +142,14 @@ bool GpuFloatSupport::IsSupported(const HloInstruction& hlo) const {
     // Elementwise ops.
     case HloOpcode::kExp:
       if (LowPrecisionType() == BF16) {
-        return compute_capability_.IsCuda();
+        if (compute_capability_.IsCuda()) {
+          return true;
+        }
+        // Every AMD GPU lowers bf16 exp as exp2(x * log2(e)) in f32 and rounds
+        // to bf16 once, so it never needs upcasting here.
+        if (compute_capability_.rocm_compute_capability() != nullptr) {
+          return true;
+        }
       }
       return false;
     case HloOpcode::kLog:
@@ -148,10 +157,10 @@ bool GpuFloatSupport::IsSupported(const HloInstruction& hlo) const {
         if (compute_capability_.IsCuda()) {
           return true;
         }
-        // gfx1250 has a native bf16 logarithm instruction, so there is no
-        // need to upcast bf16 log to f32.
-        if (auto* rocm_cc = compute_capability_.rocm_compute_capability()) {
-          return rocm_cc->has_bf16_transcendental_support();
+        // Every AMD GPU lowers bf16 log as log2(x) * ln(2) in f32 and rounds
+        // to bf16 once, so it never needs upcasting here.
+        if (compute_capability_.rocm_compute_capability() != nullptr) {
+          return true;
         }
       }
       return false;
@@ -178,6 +187,12 @@ bool GpuFloatSupport::IsSupported(const HloInstruction& hlo) const {
                cuda_compute_capability->IsAtLeastAmpere();
       }
       return false;
+    case HloOpcode::kFma:
+      // Never normalize an existing low-precision fma to a wider fma (which
+      // would double-round); unsupported target/type combinations return
+      // Unimplemented during codegen. Return false when queried on a
+      // higher-precision fma so f32 fma is never demoted to low precision.
+      return hlo.shape().element_type() == LowPrecisionType();
     case HloOpcode::kAdd:
     case HloOpcode::kMultiply:
     case HloOpcode::kSubtract: {

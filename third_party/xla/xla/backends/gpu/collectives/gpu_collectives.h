@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/runtime/device_id.h"
 #include "xla/runtime/process_id.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/util.h"
@@ -97,14 +98,20 @@ class GpuCollectives : public Collectives {
   // GPU collectives executor is just a wrapper around the Stream.
   class Executor : public Communicator::Executor {
    public:
-    explicit Executor(stream_executor::Stream* stream);
+    explicit Executor(stream_executor::Stream* stream,
+                      stream_executor::Event* launch_event = nullptr);
     stream_executor::Stream* stream() const;
+    stream_executor::Event* launch_event() const { return launch_event_; }
 
    private:
     stream_executor::Stream* stream_;
+    stream_executor::Event* launch_event_;
   };
 
-  static Executor On(se::Stream& stream) { return Executor(&stream); }
+  static Executor On(se::Stream& stream,
+                     stream_executor::Event* launch_event = nullptr) {
+    return Executor(&stream, launch_event);
+  }
 
   // GPU communicator configuration.
   //
@@ -133,6 +140,9 @@ class GpuCollectives : public Collectives {
     // utilization (i.e SM) during runtime. This is mainly used for overlapping
     // with compute to avoid taking up compute resources.
     bool use_minimal_resource = false;
+
+    // Whether GXL communicators should be attached to this clique.
+    bool use_gxl = false;
   };
 
   // A cancelable version of Collectives::CreateCommunicators.
@@ -155,6 +165,13 @@ class GpuCollectives : public Collectives {
                                std::shared_ptr<CancellationToken> cancel) {
     // By default, we ignore cancel.
     return SplitCommunicators(comms, color, keys, config, ranks);
+  }
+
+  // Attaches GXL communicators to the given communicators if supported.
+  virtual absl::Status MaybeAttachGxlCommunicators(
+      const CliqueKey& clique_key, absl::Span<const DeviceRank> ranks,
+      absl::Span<Communicator* const> comms) {
+    return absl::OkStatus();
   }
 
   // Returns true if GPU collectives are implemented.
@@ -187,18 +204,6 @@ class GpuCollectives : public Collectives {
   virtual absl::StatusOr<std::unique_ptr<Communicator>>
   CreateCommunicator() = 0;
 };
-
-enum class FabricHomogeneity {
-  kUnknown = 0,       // Default: Unable to determine (e.g. legacy drivers)
-  kHomogeneous = 1,   // Confirmed: All devices share the same FabricInfo
-  kHeterogeneous = 2  // Confirmed: Devices belong to different clusters/cliques
-};
-
-// Checks whether the devices in clique_key have homogeneous NVML FabricInfo.
-// This is required as a safety check before launching one-shot kernels on
-// GB200/NVL72 racks.
-FabricHomogeneity CheckFabricHomogeneity(se::StreamExecutor* executor,
-                                         const CliqueKey& clique_key);
 
 }  // namespace xla::gpu
 

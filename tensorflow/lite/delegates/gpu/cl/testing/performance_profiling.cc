@@ -15,6 +15,9 @@ limitations under the License.
 
 #include <algorithm>
 #include <chrono>  // NOLINT(build/c++11)
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -260,7 +263,7 @@ absl::Status RunCommandBufferSample(int num_tests, double model_time_ms,
     for (auto& cb : cbs) {
       RETURN_IF_ERROR(cb.Enqueue(env->queue()));
     }
-    clFinish(env->queue()->queue());
+    env->queue()->WaitForCompletion().IgnoreError();
     const auto end = std::chrono::high_resolution_clock::now();
     const double total_time_ms = (end - start).count() * 1e-6f;
     const double average_inference_time =

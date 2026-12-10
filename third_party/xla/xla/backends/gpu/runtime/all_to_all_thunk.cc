@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <cstdlib>
-#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,28 +24,32 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
-#include "absl/container/flat_hash_map.h"
+#include "absl/base/casts.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
-#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/collectives/gpu_collectives.h"
+#include "xla/backends/gpu/collectives/gpu_communicator.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
+#include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_execution.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
+#include "xla/backends/gpu/runtime/per_device_state.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
-#include "xla/backends/gpu/transforms/collectives/collective_ops_utils.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/rank_id.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/rendezvous.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -74,26 +77,66 @@ AllToAllConfig GetAllToAllConfig(const HloAllToAllInstruction* instr) {
 struct BufferRendezvousValue {
   uint16_t rank;
   uint64_t buffer;
+  se::Event* event;
 };
+
+struct AllToAllSendRecvBuffers {
+  absl::InlinedVector<se::DeviceAddressBase, 4> send;
+  absl::InlinedVector<se::DeviceAddressBase, 4> recv;
+  size_t count;
+};
+
+absl::StatusOr<AllToAllSendRecvBuffers> BuildAllToAllSendRecvBuffers(
+    bool has_split_dimension, absl::Span<const DeviceBufferPair> buffers,
+    int32_t num_ranks) {
+  AllToAllSendRecvBuffers result;
+  if (has_split_dimension) {
+    PrimitiveType element_type = buffers[0].element_type;
+    int64_t element_count = buffers[0].element_count;
+    TF_RET_CHECK(element_count % num_ranks == 0)
+        << "Buffer element count must be an exact multiple of the number of "
+           "participants";
+    result.count = element_count / num_ranks;
+    for (const DeviceBufferPair& buffer : buffers) {
+      for (int peer = 0; peer < num_ranks; ++peer) {
+        result.send.push_back(
+            GpuCollectives::Slice(buffer.source_buffer, element_type,
+                                  peer * result.count, result.count));
+        result.recv.push_back(
+            GpuCollectives::Slice(buffer.destination_buffer, element_type,
+                                  peer * result.count, result.count));
+      }
+    }
+  } else {
+    result.count = buffers[0].element_count;
+    for (const DeviceBufferPair& buffer : buffers) {
+      result.send.push_back(buffer.source_buffer);
+      result.recv.push_back(buffer.destination_buffer);
+    }
+  }
+  return result;
+}
 
 }  // namespace
 
 AllToAllThunk::AllToAllThunk(ThunkInfo thunk_info, const AllToAllConfig& config,
                              std::vector<CollectiveThunk::Buffer> buffers,
-                             bool p2p_memcpy_enabled)
+                             bool p2p_memcpy_enabled, int devices_per_host)
     : CollectiveThunk(Thunk::kAllToAll, thunk_info, std::move(buffers)),
       config_(config),
-      p2p_memcpy_enabled_(p2p_memcpy_enabled) {
+      p2p_memcpy_enabled_(p2p_memcpy_enabled),
+      per_device_states_(devices_per_host) {
   CHECK_EQ(config_.config.operand_element_type.size(), this->buffers().size());
 }
 
 AllToAllThunk::AllToAllThunk(ThunkInfo thunk_info,
                              const HloAllToAllInstruction* instr,
                              std::vector<CollectiveThunk::Buffer> buffers,
-                             bool p2p_memcpy_enabled)
+                             bool p2p_memcpy_enabled, int devices_per_host)
     : CollectiveThunk(Thunk::kAllToAll, thunk_info, std::move(buffers)),
       config_(GetAllToAllConfig(instr)),
-      p2p_memcpy_enabled_(p2p_memcpy_enabled) {
+      p2p_memcpy_enabled_(p2p_memcpy_enabled),
+      per_device_states_(devices_per_host) {
   CHECK_EQ(config_.config.operand_element_type.size(), this->buffers().size());
 }
 
@@ -124,7 +167,6 @@ AllToAllThunk::AllToAllThunk(ThunkInfo thunk_info,
 }
 
 absl::Status AllToAllThunk::Initialize(const InitializeParams& params) {
-  ABSL_RETURN_IF_ERROR(CollectiveThunk::Initialize(params));
   CHECK_GT(params.local_device_count, 0);
   XLA_VLOG_DEVICE(5, params.executor->device_ordinal())
       << "Local device count : " << params.local_device_count;
@@ -146,24 +188,15 @@ absl::Status AllToAllThunk::Initialize(const InitializeParams& params) {
     ABSL_ASSIGN_OR_RETURN(int32_t num_ranks, comm->NumRanks());
 
     se::StreamExecutor* executor = params.executor;
-    {
-      absl::MutexLock lock(pointer_maps_mutex_);
-      if (!receive_pointer_maps_.count(executor)) {
-        ABSL_ASSIGN_OR_RETURN(
-            std::unique_ptr<se::MemoryAllocation> alloc,
-            executor->HostMemoryAllocate(num_ranks * sizeof(uint64_t)));
-        bool inserted =
-            receive_pointer_maps_.insert({executor, std::move(alloc)}).second;
-        CHECK(inserted);
-      }
+    ABSL_ASSIGN_OR_RETURN(DeviceState * state, per_device_states_.GetOrCreate(
+                                              executor->device_ordinal()));
+    if (!state->receive_pointer_map) {
+      ABSL_ASSIGN_OR_RETURN(
+          state->receive_pointer_map,
+          executor->HostMemoryAllocate(num_ranks * sizeof(uint64_t)));
     }
-    {
-      absl::MutexLock lock(events_mutex_);
-      if (!events_.count(executor)) {
-        ABSL_ASSIGN_OR_RETURN(std::unique_ptr<se::Event> event,
-                         executor->CreateEvent());
-        events_.insert({executor, std::move(event)});
-      }
+    if (!state->event) {
+      ABSL_ASSIGN_OR_RETURN(state->event, executor->CreateEvent());
     }
     std::optional<RankId> rank =
         clique_key.rank(params.collective_params->global_device_id);
@@ -178,6 +211,7 @@ absl::Status AllToAllThunk::Initialize(const InitializeParams& params) {
     for (int peer = 0; peer < num_ranks; ++peer) {
       BufferRendezvousValue buffer_rendezvous_value;
       buffer_rendezvous_value.rank = rank.value().value();
+      buffer_rendezvous_value.event = state->event.get();
       int buffer_idx = (rank.value().value() + peer) % num_ranks;
       if (config_.has_split_dimension) {
         buffer_rendezvous_value.buffer = reinterpret_cast<uint64_t>(
@@ -208,17 +242,48 @@ absl::Status AllToAllThunk::Initialize(const InitializeParams& params) {
               }));
       int peer_buffer_idx =
           (rank.value().value() - peer + num_ranks) % num_ranks;
-      uint64_t* recv_ptr;
-      {
-        absl::MutexLock lock(pointer_maps_mutex_);
-        recv_ptr = reinterpret_cast<uint64_t*>(
-            receive_pointer_maps_[executor]->address().opaque());
-      }
+      uint64_t* recv_ptr = reinterpret_cast<uint64_t*>(
+          state->receive_pointer_map->address().opaque());
       recv_ptr[config_.has_split_dimension ? peer_buffer_idx : peer] =
           (*rendezvous_results)[peer_buffer_idx].buffer;
+      if (peer == 0 && state->events.empty()) {
+        state->events.reserve(num_ranks);
+        for (const BufferRendezvousValue& result : *rendezvous_results) {
+          state->events.push_back(result.event);
+        }
+      }
     }
   }
   return absl::OkStatus();
+}
+
+absl::StatusOr<bool> AllToAllThunk::SupportsLaunchCompletion(
+    const ExecuteParams& params) const {
+  // Split CollectiveGroupThunk groups only on rank-uniform conditions; tuple
+  // all-to-all pointer contiguity can vary across ranks and cause group
+  // boundary mismatches. RMA/Copy-Engine collectives do not record launch
+  // events.
+  if (buffers().empty() || !config_.has_split_dimension ||
+      buffers().size() != 1 || buffers()[0].IsRMA() ||
+      buffers()[0].element_count == 0) {
+    return false;
+  }
+  if (p2p_memcpy_enabled_ && params.collective_params->local_device_count > 0 &&
+      IsAllReplicasLocal(params.collective_params->local_device_count,
+                         config_.config.replica_groups,
+                         config_.config.group_mode)) {
+    return false;
+  }
+  ABSL_ASSIGN_OR_RETURN(GpuCliqueKey clique_key, GetCliqueKey(params));
+  ABSL_ASSIGN_OR_RETURN(Communicator * comm,
+                   params.collective_cliques->GetComm(
+                       clique_key, params.collective_params->global_device_id));
+  auto* gpu_comm = absl::down_cast<GpuCommunicator*>(comm);
+  ABSL_ASSIGN_OR_RETURN(int32_t num_ranks, comm->NumRanks());
+  if (num_ranks <= 1 || buffers()[0].element_count % num_ranks != 0) {
+    return false;
+  }
+  return gpu_comm->SupportsLaunchCompletion();
 }
 
 absl::Status AllToAllThunk::RunCollective(const ExecuteParams& params,
@@ -229,41 +294,31 @@ absl::Status AllToAllThunk::RunCollective(const ExecuteParams& params,
                    ConvertToDeviceBuffers(params.buffer_allocations, buffers(),
                                           config_.config.operand_element_type));
 
-  if (IsAllReplicasLocal(params.collective_params->local_device_count,
+  if (p2p_memcpy_enabled_ && params.collective_params->local_device_count > 0 &&
+      IsAllReplicasLocal(params.collective_params->local_device_count,
                          config_.config.replica_groups,
-                         config_.config.group_mode) &&
-      p2p_memcpy_enabled_) {
-    uint64_t* receive_pointer_map = nullptr;
-    {
-      absl::MutexLock lock(pointer_maps_mutex_);
-      receive_pointer_map = reinterpret_cast<uint64_t*>(
-          receive_pointer_maps_[stream.parent()]->address().opaque());
-    }
+                         config_.config.group_mode)) {
+    DeviceState* state =
+        per_device_states_.Find(stream.parent()->device_ordinal());
+    TF_RET_CHECK(state != nullptr);
+    uint64_t* receive_pointer_map = reinterpret_cast<uint64_t*>(
+        state->receive_pointer_map->address().opaque());
     std::optional<RankId> rank =
         clique_key.rank(params.collective_params->global_device_id);
-    se::Event* event = nullptr;
-    {
-      absl::MutexLock lock(events_mutex_);
-      event = events_[stream.parent()].get();
-    }
-    std::vector<se::Event*> events;
-    {
-      absl::MutexLock lock(events_mutex_);
-      absl::c_transform(events_, std::back_inserter(events),
-                        [](const auto& pair) { return pair.second.get(); });
-    }
-    return xla::gpu::RunMemCpyAllToAll(
-        config_.has_split_dimension, device_buffers, stream, comm,
-        receive_pointer_map, clique_key, *rank, event, events);
+    return xla::gpu::RunMemCpyAllToAll(config_.has_split_dimension,
+                                       device_buffers, stream, comm,
+                                       receive_pointer_map, clique_key, *rank,
+                                       state->event.get(), state->events);
   }
-  return xla::gpu::RunAllToAll(config_.has_split_dimension, device_buffers,
-                               stream, comm,
-                               config_.config.use_symmetric_buffer);
+  return xla::gpu::RunAllToAll(
+      config_.has_split_dimension, device_buffers, stream, comm,
+      [&] { return params.TakeLaunchEvent(this, &stream); });
 }
 
 absl::StatusOr<std::unique_ptr<AllToAllThunk>> AllToAllThunk::FromProto(
     ThunkInfo thunk_info, const AllToAllThunkProto& thunk_proto,
-    absl::Span<const BufferAllocation> buffer_allocations) {
+    absl::Span<const BufferAllocation> buffer_allocations,
+    int devices_per_host) {
   std::vector<CollectiveThunk::Buffer> buffers;
   buffers.reserve(thunk_proto.buffers_size());
   for (const CollectiveBufferProto& proto : thunk_proto.buffers()) {
@@ -279,7 +334,7 @@ absl::StatusOr<std::unique_ptr<AllToAllThunk>> AllToAllThunk::FromProto(
   return std::make_unique<AllToAllThunk>(
       std::move(thunk_info),
       AllToAllConfig{config, thunk_proto.has_split_dimension()}, buffers,
-      thunk_proto.p2p_memcpy_enabled());
+      thunk_proto.p2p_memcpy_enabled(), devices_per_host);
 }
 
 absl::StatusOr<ThunkProto> AllToAllThunk::ToProto() const {
@@ -300,10 +355,10 @@ absl::StatusOr<ThunkProto> AllToAllThunk::ToProto() const {
   return proto;
 }
 
-absl::Status RunAllToAll(bool has_split_dimension,
-                         std::vector<DeviceBufferPair>& buffers,
-                         se::Stream& stream, Communicator& comm,
-                         bool use_symmetric_buffer) {
+absl::Status RunAllToAll(
+    bool has_split_dimension, std::vector<DeviceBufferPair>& buffers,
+    se::Stream& stream, Communicator& comm,
+    absl::FunctionRef<absl::StatusOr<se::Event*>()> take_launch_event) {
   int device_ordinal = stream.parent()->device_ordinal();
   XLA_VLOG_DEVICE(3, device_ordinal)
       << "Performing all-to-all, has_split_dimension: " << has_split_dimension;
@@ -328,41 +383,29 @@ absl::Status RunAllToAll(bool has_split_dimension,
   // in which case inputs are split and outputs concatenated in that dimension
   // (here, we only support dimension 0), or it takes a list of inputs
   // and produces a tuple of outputs.
-  absl::InlinedVector<se::DeviceAddressBase, 4> send_buffers;
-  absl::InlinedVector<se::DeviceAddressBase, 4> recv_buffers;
+  ABSL_ASSIGN_OR_RETURN(
+      AllToAllSendRecvBuffers send_recv,
+      BuildAllToAllSendRecvBuffers(has_split_dimension, buffers, num_ranks));
 
-  if (has_split_dimension) {
-    TF_RET_CHECK(element_count % num_ranks == 0)
-        << "Buffer element count must be an exact multiple of the number of "
-           "participants";
-    size_t chunk_element_count = element_count / num_ranks;
+  bool is_rma = absl::c_all_of(
+      buffers, [](const DeviceBufferPair& buffer) { return buffer.IsRMA(); });
 
-    for (const DeviceBufferPair& buffer : buffers) {
-      for (int peer = 0; peer < num_ranks; ++peer) {
-        send_buffers.push_back(GpuCollectives::Slice(
-            buffer.source_buffer, element_type, peer * chunk_element_count,
-            chunk_element_count));
-        recv_buffers.push_back(GpuCollectives::Slice(
-            buffer.destination_buffer, element_type, peer * chunk_element_count,
-            chunk_element_count));
-      }
-    }
-
-    auto future = comm.AllToAll(
-        std::move(send_buffers), std::move(recv_buffers), element_type,
-        chunk_element_count, GpuCollectives::On(stream));
-    ABSL_RETURN_IF_ERROR(future.Await());
-  } else {
-    for (const DeviceBufferPair& buffer : buffers) {
-      send_buffers.push_back(buffer.source_buffer);
-      recv_buffers.push_back(buffer.destination_buffer);
-    }
-
-    auto future =
-        comm.AllToAll(std::move(send_buffers), std::move(recv_buffers),
-                      element_type, element_count, GpuCollectives::On(stream));
-    ABSL_RETURN_IF_ERROR(future.Await());
+  auto* gpu_comm = absl::down_cast<GpuCommunicator*>(&comm);
+  // An event without a launch that records it must not be taken.
+  // RMA/Copy-Engine, single-rank, and zero-element collectives do not record
+  // launch-completion events.
+  se::Event* launch_event = nullptr;
+  if (!is_rma && num_ranks > 1 && send_recv.count > 0 &&
+      gpu_comm->AllToAllSupportsLaunchCompletion(send_recv.send,
+                                                 send_recv.recv)) {
+    ABSL_ASSIGN_OR_RETURN(launch_event, take_launch_event());
   }
+  auto future = gpu_comm->GroupExecute([&]() -> absl::Status {
+    return gpu_comm->LaunchAllToAll(
+        std::move(send_recv.send), std::move(send_recv.recv), element_type,
+        send_recv.count, GpuCollectives::On(stream, launch_event), is_rma);
+  });
+  ABSL_RETURN_IF_ERROR(future.Await());
 
   return absl::OkStatus();
 }
@@ -371,7 +414,8 @@ absl::Status RunAllToAll(bool has_split_dimension,
 absl::Status SyncProgress(absl::string_view name,
                           const GpuCliqueKey& clique_key, RankId rank,
                           int64_t num_ranks, se::Stream& stream,
-                          se::Event* event, std::vector<se::Event*>& events) {
+                          se::Event* event,
+                          absl::Span<se::Event* const> events) {
   // Record event for this device.
   ABSL_RETURN_IF_ERROR(stream.RecordEvent(event));
 
@@ -397,7 +441,7 @@ absl::Status RunMemCpyAllToAll(bool has_split_dimension,
                                uint64_t receive_pointer_map[],
                                const GpuCliqueKey& clique_key, RankId rank,
                                se::Event* event,
-                               std::vector<se::Event*>& events) {
+                               absl::Span<se::Event* const> events) {
   int device_ordinal = stream.parent()->device_ordinal();
   XLA_VLOG_DEVICE(3, device_ordinal) << "Performing mem-copy-all-to-all";
   ABSL_ASSIGN_OR_RETURN(int32_t num_ranks, comm.NumRanks());

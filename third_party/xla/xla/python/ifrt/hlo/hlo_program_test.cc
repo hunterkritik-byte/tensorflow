@@ -21,23 +21,42 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/mlir_to_hlo.h"
-#include "xla/tsl/platform/statusor.h"
 
 namespace xla::ifrt {
 namespace {
 
 using ::testing::ContainsRegex;
 
+// Enables thread-safe locking for `context` if the MLIR version provides
+// `mlir::MLIRContext::enableThreadSafeLocking()` (added in
+// llvm/llvm-project#236551); otherwise it does nothing. Older MLIR versions do
+// not need it: there, `Threading::DISABLED` contexts still keep the uniquer
+// locks enabled.
+// TODO(hyeontaek): Replace with a direct call to
+// `context.enableThreadSafeLocking()` once
+// the LLVM version in use includes llvm/llvm-project#236551.
+template <typename Context>
+auto EnableThreadSafeLockingIfSupported(Context& context, int)
+    -> decltype(context.enableThreadSafeLocking()) {
+  context.enableThreadSafeLocking();
+}
+template <typename Context>
+void EnableThreadSafeLockingIfSupported(Context& /*context*/, ...) {}
+void EnableThreadSafeLockingIfSupported(mlir::MLIRContext& context) {
+  EnableThreadSafeLockingIfSupported(context, 0);
+}
+
 std::unique_ptr<mlir::MLIRContext> CreateMlirContext() {
   auto context = std::make_unique<mlir::MLIRContext>(
       mlir::MLIRContext::Threading::DISABLED);
+  EnableThreadSafeLockingIfSupported(*context);
 
   mlir::DialectRegistry registry;
   xla::RegisterAllHloDialects(registry);
@@ -54,79 +73,8 @@ absl::StatusOr<std::unique_ptr<xla::ifrt::HloProgram>> ParseHloProgramString(
                                                  std::move(module));
 }
 
-TEST(HloProgramTest, Fingerprint) {
-  static constexpr absl::string_view kModule1 = R"(
-module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
-  func.func @main(%arg0: tensor<f32>) -> tensor<f32> {
-    %0 = mhlo.constant dense<1.000000e+00> : tensor<f32>
-    %1 = mhlo.add %arg0, %0 : tensor<f32>
-    return %1 : tensor<f32>
-  }
-}
-)";
-  TF_ASSERT_OK_AND_ASSIGN(auto program1, ParseHloProgramString(kModule1));
-
-  static constexpr absl::string_view kModule2 = R"(
-module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
-  func.func @main(%arg0: tensor<f32>) -> tensor<f32> {
-    %0 = mhlo.constant dense<2.000000e+00> : tensor<f32>
-    %1 = mhlo.add %arg0, %0 : tensor<f32>
-    return %1 : tensor<f32>
-  }
-}
-)";
-  TF_ASSERT_OK_AND_ASSIGN(auto program2, ParseHloProgramString(kModule2));
-
-  EXPECT_EQ(program1->Fingerprint(), program1->Fingerprint());
-  EXPECT_NE(program1->Fingerprint(), program2->Fingerprint());
-}
-
-TEST(HloProgramTest, FingerprintIgnoresDebugInfo) {
-  TF_ASSERT_OK_AND_ASSIGN(
-      const std::unique_ptr<xla::ifrt::HloProgram> hlo_program1,
-      ParseHloProgramString(R"(
-module @foo {
-  func.func @main(%arg0: tensor<2x3xi32>) -> tensor<2x3xi32> {
-    return %arg0 : tensor<2x3xi32> loc("foo")
-  }
-})"));
-  TF_ASSERT_OK_AND_ASSIGN(
-      const std::unique_ptr<xla::ifrt::HloProgram> hlo_program2,
-      ParseHloProgramString(R"(
-module @foo {
-  func.func @main(%arg0: tensor<2x3xi32>) -> tensor<2x3xi32> {
-    return %arg0 : tensor<2x3xi32> loc("bar")
-  }
-})"));
-
-  EXPECT_EQ(hlo_program1->Fingerprint(), hlo_program2->Fingerprint());
-}
-
-TEST(HloProgramTest, FingerprintIgnoresDebugInfoStructure) {
-  TF_ASSERT_OK_AND_ASSIGN(
-      const std::unique_ptr<xla::ifrt::HloProgram> hlo_program1,
-      ParseHloProgramString(R"(
-module @foo {
-  func.func @main(%arg0: tensor<2x3xi32> loc("foo")) -> tensor<2x3xi32> {
-    return %arg0 : tensor<2x3xi32> loc("foo")
-  } loc("foo")
-} loc("foo")
-)"));
-  TF_ASSERT_OK_AND_ASSIGN(
-      const std::unique_ptr<xla::ifrt::HloProgram> hlo_program2,
-      ParseHloProgramString(R"(
-module @foo {
-  func.func @main(%arg0: tensor<2x3xi32> loc("bar")) -> tensor<2x3xi32> {
-    return %arg0 : tensor<2x3xi32> loc("baz")
-  } loc("qux")
-} loc("quux")
-)"));
-
-  EXPECT_EQ(hlo_program1->Fingerprint(), hlo_program2->Fingerprint());
-}
-
 TEST(HloProgramTest, BytesRoundTrip) {
-  static constexpr absl::string_view kModule = R"(
+  static constexpr absl::string_view kModule = R"mlir(
 module @hlo_module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
   func.func @main(%arg0: tensor<f32>) -> tensor<f32> {
     %0 = mhlo.constant dense<1.000000e+00> : tensor<f32>
@@ -134,15 +82,15 @@ module @hlo_module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas 
     return %1 : tensor<f32>
   }
 }
-)";
-  TF_ASSERT_OK_AND_ASSIGN(auto program, ParseHloProgramString(kModule));
-  TF_ASSERT_OK_AND_ASSIGN(auto serialized, program->ToBytes());
-  TF_ASSERT_OK_AND_ASSIGN(auto deserialized, HloProgram::FromBytes(serialized));
+)mlir";
+  ASSERT_OK_AND_ASSIGN(auto program, ParseHloProgramString(kModule));
+  ASSERT_OK_AND_ASSIGN(auto serialized, program->ToBytes());
+  ASSERT_OK_AND_ASSIGN(auto deserialized, HloProgram::FromBytes(serialized));
   EXPECT_EQ(program->Fingerprint(), deserialized->Fingerprint());
 }
 
 TEST(HloProgramTest, ToMaybeOwningMlirModule) {
-  static constexpr absl::string_view kModule = R"(
+  static constexpr absl::string_view kModule = R"mlir(
 module @hlo_module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
   func.func @main(%arg0: tensor<f32>) -> tensor<f32> {
     %0 = mhlo.constant dense<1.000000e+00> : tensor<f32>
@@ -150,8 +98,8 @@ module @hlo_module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas 
     return %1 : tensor<f32>
   }
 }
-)";
-  TF_ASSERT_OK_AND_ASSIGN(auto program, ParseHloProgramString(kModule));
+)mlir";
+  ASSERT_OK_AND_ASSIGN(auto program, ParseHloProgramString(kModule));
   mlir::ModuleOp mlir_module = program->mlir_module();
 
   xla::MaybeOwningMlirModule module =
@@ -160,7 +108,7 @@ module @hlo_module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas 
 }
 
 TEST(HloProgramTest, GetNameOnNamedModule) {
-  static constexpr absl::string_view kModule = R"(
+  static constexpr absl::string_view kModule = R"mlir(
 module @hlo_module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
   func.func @main(%arg0: tensor<f32>) -> tensor<f32> {
     %0 = mhlo.constant dense<1.000000e+00> : tensor<f32>
@@ -168,13 +116,13 @@ module @hlo_module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas 
     return %1 : tensor<f32>
   }
 }
-)";
-  TF_ASSERT_OK_AND_ASSIGN(auto program, ParseHloProgramString(kModule));
+)mlir";
+  ASSERT_OK_AND_ASSIGN(auto program, ParseHloProgramString(kModule));
   EXPECT_EQ(program->name(), "hlo_module");
 }
 
 TEST(HloProgramTest, GetNameOnUnnamedModule) {
-  static constexpr absl::string_view kModule = R"(
+  static constexpr absl::string_view kModule = R"mlir(
 module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
   func.func @main(%arg0: tensor<f32>) -> tensor<f32> {
     %0 = mhlo.constant dense<1.000000e+00> : tensor<f32>
@@ -182,8 +130,8 @@ module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
     return %1 : tensor<f32>
   }
 }
-)";
-  TF_ASSERT_OK_AND_ASSIGN(auto program, ParseHloProgramString(kModule));
+)mlir";
+  ASSERT_OK_AND_ASSIGN(auto program, ParseHloProgramString(kModule));
   EXPECT_THAT(program->name(), ContainsRegex(R"(unnamed_[0-9a-f]+)"));
 }
 

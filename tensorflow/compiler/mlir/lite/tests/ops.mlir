@@ -185,6 +185,33 @@ func.func @testNeg(tensor<? x f32>) -> tensor<? x f32> {
   func.return %0 : tensor<? x f32>
 }
 
+// -----
+
+// CHECK-LABEL: testNegCompatibleShapes
+func.func @testNegCompatibleShapes(%arg0: tensor<*xf32>) -> tensor<4xf32> {
+  // CHECK: "tfl.neg"(%arg0) : (tensor<*xf32>) -> tensor<4xf32>
+  %0 = "tfl.neg"(%arg0) : (tensor<*xf32>) -> tensor<4xf32>
+  func.return %0 : tensor<4xf32>
+}
+
+// -----
+
+func.func @testNegShapeMismatch(%arg0: tensor<2xf32>) -> tensor<3xf32> {
+  // expected-error @+1 {{requires the same shape for all operands and results}}
+  %0 = "tfl.neg"(%arg0) : (tensor<2xf32>) -> tensor<3xf32>
+  func.return %0 : tensor<3xf32>
+}
+
+// -----
+
+func.func @testNegElementTypeMismatch(%arg0: tensor<2xf32>) -> tensor<2xi32> {
+  // expected-error @+1 {{requires compatible element types for all operands and results}}
+  %0 = "tfl.neg"(%arg0) : (tensor<2xf32>) -> tensor<2xi32>
+  func.return %0 : tensor<2xi32>
+}
+
+// -----
+
 // CHECK-LABEL: testRsqrt
 func.func @testRsqrt(tensor<? x f32>) -> tensor<? x f32> {
 ^bb0(%arg0: tensor<? x f32>):
@@ -322,6 +349,25 @@ func.func @testDequantize(tensor<? x !quant.uniform<i8:f32, 0.1>>) -> tensor<? x
   %0 = "tfl.dequantize"(%arg0): (tensor<? x !quant.uniform<i8:f32, 0.1>>) -> tensor<? x f32>
   func.return %0 : tensor<? x f32>
 }
+
+// CHECK-LABEL: testDequantizeF16
+func.func @testDequantizeF16(tensor<? x !quant.uniform<i8:f16, 0.1>>) -> tensor<? x f16> {
+^bb0(%arg0: tensor<? x !quant.uniform<i8:f16, 0.1>>):
+  // CHECK: "tfl.dequantize"(%arg0) : (tensor<?x!quant.uniform<i8:f16, 1.000000e-01>>) -> tensor<?xf16>
+  %0 = "tfl.dequantize"(%arg0): (tensor<? x !quant.uniform<i8:f16, 0.1>>) -> tensor<? x f16>
+  func.return %0 : tensor<? x f16>
+}
+
+// -----
+
+func.func @testDequantizeWrongResultType(tensor<? x !quant.uniform<i8:bf16, 0.1>>) -> tensor<? x bf16> {
+^bb0(%arg0: tensor<? x !quant.uniform<i8:bf16, 0.1>>):
+  // expected-error @+1 {{'tfl.dequantize' op result #0 must be tensor of 32-bit float or 16-bit float values}}
+  %0 = "tfl.dequantize"(%arg0): (tensor<? x !quant.uniform<i8:bf16, 0.1>>) -> tensor<? x bf16>
+  func.return %0 : tensor<? x bf16>
+}
+
+// -----
 
 // CHECK-LABEL: testLogicalNot
 func.func @testLogicalNot(tensor<? x i1>) -> tensor<? x i1> {
@@ -558,6 +604,13 @@ func.func @testGreaterEqualInt16(tensor<? x i16>, tensor<? x i16>) -> tensor<? x
   func.return %0#0 : tensor<? x i1>
 }
 
+// CHECK-LABEL: testGreaterF16
+func.func @testGreaterF16(%arg0: tensor<512xf16>, %arg1: tensor<f16>) -> tensor<512xi1> {
+  // CHECK: tfl.greater(%arg0, %arg1)
+  %0 = "tfl.greater"(%arg0, %arg1) : (tensor<512xf16>, tensor<f16>) -> tensor<512xi1>
+  func.return %0 : tensor<512xi1>
+}
+
 // -----
 
 // CHECK-LABEL: testFloorDivI32
@@ -652,6 +705,25 @@ func.func @testQuantize(tensor<? x f32>) -> tensor<? x !quant.uniform<u8:f32, 0.
   %0 = "tfl.quantize"(%arg0) {qtype = tensor<? x !quant.uniform<u8:f32, 0.1:128>>} : (tensor<? x f32>) -> tensor<? x !quant.uniform<u8:f32, 0.1:128>>
   func.return %0 : tensor<? x !quant.uniform<u8:f32, 0.1:128>>
 }
+
+// CHECK-LABEL: testQuantizeF16
+func.func @testQuantizeF16(tensor<? x f16>) -> tensor<? x !quant.uniform<i8:f16, 0.1>> {
+^bb0(%arg0: tensor<? x f16>):
+  // CHECK: %0 = "tfl.quantize"(%arg0) <{qtype = tensor<?x!quant.uniform<i8:f16, 1.000000e-01>>}>
+  %0 = "tfl.quantize"(%arg0) {qtype = tensor<? x !quant.uniform<i8:f16, 0.1>>} : (tensor<? x f16>) -> tensor<? x !quant.uniform<i8:f16, 0.1>>
+  func.return %0 : tensor<? x !quant.uniform<i8:f16, 0.1>>
+}
+
+// -----
+
+func.func @testQuantizeWrongOperandType(tensor<? x bf16>) -> tensor<? x !quant.uniform<i8:bf16, 0.1>> {
+^bb0(%arg0: tensor<? x bf16>):
+  // expected-error @+1 {{'tfl.quantize' op operand #0 must be tensor of 32-bit float or 16-bit float or QI4 type or QUI4 type or QI8 type or QUI8 type or QI16 type or TFLite quint8 type values}}
+  %0 = "tfl.quantize"(%arg0) {qtype = tensor<? x !quant.uniform<i8:bf16, 0.1>>} : (tensor<? x bf16>) -> tensor<? x !quant.uniform<i8:bf16, 0.1>>
+  func.return %0 : tensor<? x !quant.uniform<i8:bf16, 0.1>>
+}
+
+// -----
 
 // CHECK-LABEL: testLogicalAnd
 func.func @testLogicalAnd(tensor<? x i1>, tensor<? x i1>) -> tensor<? x i1> {
@@ -838,10 +910,19 @@ func.func @testLogistic(tensor<1x2x3x4x5xf32>) -> tensor<1x2x3x4x5xf32> {
 
 // -----
 
+// CHECK-LABEL: testLogisticF16
+func.func @testLogisticF16(%arg0: tensor<1x2x3xf16>) -> tensor<1x2x3xf16> {
+  // CHECK: "tfl.logistic"(%arg0)
+  %0 = "tfl.logistic"(%arg0): (tensor<1x2x3xf16>) -> tensor<1x2x3xf16>
+  func.return %0 : tensor<1x2x3xf16>
+}
+
+// -----
+
 // test invalid Logistic input
 func.func @testLogisticWithWrongInputType(tensor<?xi32>) -> tensor<?xi32> {
 ^bb0(%arg0: tensor<?xi32>):
-  // expected-error @+1 {{'tfl.logistic' op operand #0 must be tensor of 32-bit float or QI8 type or QUI8 type or QI16 type or TFLite quint8 type values, but got 'tensor<?xi32>'}}
+  // expected-error @+1 {{'tfl.logistic' op operand #0 must be tensor of 32-bit float or 16-bit float or QI8 type or QUI8 type or QI16 type or TFLite quint8 type values, but got 'tensor<?xi32>'}}
   %0 = "tfl.logistic"(%arg0): (tensor<?xi32>) -> tensor<?xi32>
   func.return %0#0 : tensor<?xi32>
 }
@@ -2994,6 +3075,13 @@ func.func @testBroadcastToWithI64ShapeTensor(tensor<?x?x?x?x?x?xf32>, tensor<8xi
   func.return %0 : tensor<?x?x?x?x?x?x?x?xf32>
 }
 
+// CHECK-LABEL: testBroadcastToF16
+func.func @testBroadcastToF16(%arg0: tensor<4096xf16>, %arg1: tensor<3xi64>) -> tensor<8x1x4096xf16> {
+  // CHECK: "tfl.broadcast_to"(%arg0, %arg1)
+  %0 = "tfl.broadcast_to"(%arg0, %arg1): (tensor<4096xf16>, tensor<3xi64>) -> tensor<8x1x4096xf16>
+  func.return %0 : tensor<8x1x4096xf16>
+}
+
 // -----
 
 // CHECK-LABEL: testFillWithQI8
@@ -3465,4 +3553,69 @@ func.func @testFloat8RuntimeTypes(
 
   // CHECK: "tfl.broadcast_to"
   func.return
+}
+
+// -----
+
+// CHECK-LABEL: testQConstPerAxis
+func.func @testQConstPerAxis() -> tensor<2x3x!quant.uniform<i8:f32:1, {1.0,2.0,3.0}>> {
+  // CHECK: "tfl.pseudo_qconst"
+  %0 = "tfl.pseudo_qconst"() {qtype = tensor<2x3x!quant.uniform<i8:f32:1, {1.0,2.0,3.0}>>, value = dense<1> : tensor<2x3xi8>} : () -> tensor<2x3x!quant.uniform<i8:f32:1, {1.0,2.0,3.0}>>
+  func.return %0 : tensor<2x3x!quant.uniform<i8:f32:1, {1.0,2.0,3.0}>>
+}
+
+// -----
+
+func.func @testQConstPerAxisScalesMismatch() -> tensor<8x!quant.uniform<i8:f32:0, {1.0,2.0}>> {
+  // expected-error @+1 {{expects 8 scales and zero points to match dimension 0 of value, got 2 scales and 2 zero points}}
+  %0 = "tfl.pseudo_qconst"() {qtype = tensor<8x!quant.uniform<i8:f32:0, {1.0,2.0}>>, value = dense<1> : tensor<8xi8>} : () -> tensor<8x!quant.uniform<i8:f32:0, {1.0,2.0}>>
+  func.return %0 : tensor<8x!quant.uniform<i8:f32:0, {1.0,2.0}>>
+}
+
+// -----
+
+func.func @testQConstPerAxisQuantizedDimensionOutOfRank() -> tensor<2x!quant.uniform<i8:f32:1, {1.0,2.0}>> {
+  // expected-error @+1 {{expects the quantized dimension 1 to be in the range [0, 1) of value}}
+  %0 = "tfl.pseudo_qconst"() {qtype = tensor<2x!quant.uniform<i8:f32:1, {1.0,2.0}>>, value = dense<1> : tensor<2xi8>} : () -> tensor<2x!quant.uniform<i8:f32:1, {1.0,2.0}>>
+  func.return %0 : tensor<2x!quant.uniform<i8:f32:1, {1.0,2.0}>>
+}
+
+// -----
+
+func.func @testQConstPerAxisQtypeDiffersFromResult() -> tensor<2x!quant.uniform<i8:f32:0, {1.0,2.0}>> {
+  // expected-error @+1 {{expects 8 scales and zero points to match dimension 0 of value, got 2 scales and 2 zero points}}
+  %0 = "tfl.pseudo_qconst"() {qtype = tensor<8x!quant.uniform<i8:f32:0, {1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0}>>, value = dense<1> : tensor<8xi8>} : () -> tensor<2x!quant.uniform<i8:f32:0, {1.0,2.0}>>
+  func.return %0 : tensor<2x!quant.uniform<i8:f32:0, {1.0,2.0}>>
+}
+
+// -----
+
+func.func @testQConstPerAxisQtypeShapeDiffersFromValue() -> tensor<8x!quant.uniform<i8:f32:0, {1.0,2.0}>> {
+  // expected-error @+1 {{to match value 'tensor<2xi8>' along the quantized dimension 0}}
+  %0 = "tfl.pseudo_qconst"() {qtype = tensor<8x!quant.uniform<i8:f32:0, {1.0,2.0}>>, value = dense<1> : tensor<2xi8>} : () -> tensor<8x!quant.uniform<i8:f32:0, {1.0,2.0}>>
+  func.return %0 : tensor<8x!quant.uniform<i8:f32:0, {1.0,2.0}>>
+}
+
+// -----
+
+func.func @testQConstPerAxisDynamicQtype() -> tensor<?x!quant.uniform<i8:f32:0, {1.0,2.0}>> {
+  // expected-error @+1 {{expects 8 scales and zero points to match dimension 0 of value, got 2 scales and 2 zero points}}
+  %0 = "tfl.pseudo_qconst"() {qtype = tensor<?x!quant.uniform<i8:f32:0, {1.0,2.0}>>, value = dense<1> : tensor<8xi8>} : () -> tensor<?x!quant.uniform<i8:f32:0, {1.0,2.0}>>
+  func.return %0 : tensor<?x!quant.uniform<i8:f32:0, {1.0,2.0}>>
+}
+
+// -----
+
+func.func @testQConstPerAxisScalar() -> tensor<!quant.uniform<i8:f32:0, {1.0}>> {
+  // expected-error @+1 {{expects the quantized dimension 0 to be in the range [0, 0) of value}}
+  %0 = "tfl.pseudo_qconst"() {qtype = tensor<!quant.uniform<i8:f32:0, {1.0}>>, value = dense<1> : tensor<i8>} : () -> tensor<!quant.uniform<i8:f32:0, {1.0}>>
+  func.return %0 : tensor<!quant.uniform<i8:f32:0, {1.0}>>
+}
+
+// -----
+
+func.func @testSparseQConstPerAxisScalesMismatch() -> tensor<4x!quant.uniform<i8:f32:0, {1.0,2.0}>> {
+  // expected-error @+1 {{expects 4 scales and zero points to match dimension 0 of value, got 2 scales and 2 zero points}}
+  %0 = "tfl.pseudo_sparse_qconst"() {qtype = tensor<4x!quant.uniform<i8:f32:0, {1.0,2.0}>>, compressed_data = dense<[1, 10, 127]> : tensor<3xi8>, s_param = #tfl.sparsity_parameter<traversal_order = [0], block_map = [], dim_metadata = #tfl.dimension_metadata<dense_size = 0, format = SPARSE_CSR, indices = [1, 2, 3], segments = [0, 3]>>, value = dense<0> : tensor<4xi8>} : () -> tensor<4x!quant.uniform<i8:f32:0, {1.0,2.0}>>
+  func.return %0 : tensor<4x!quant.uniform<i8:f32:0, {1.0,2.0}>>
 }

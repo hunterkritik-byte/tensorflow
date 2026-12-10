@@ -103,6 +103,12 @@ bool ShapeLayout::LayoutIsSet() const { return LayoutUtil::HasLayout(shape_); }
 bool ShapeLayout::AnyLayoutIsSet() const {
   return LayoutUtil::HasAnyLayout(shape_);
 }
+bool ShapeLayout::MinorToMajorInLayoutIsSet() const {
+  return LayoutUtil::HasMinorToMajorSetInLayout(shape_);
+}
+bool ShapeLayout::AnyMinorToMajorInLayoutIsSet() const {
+  return LayoutUtil::HasAnyMinorToMajorSetInLayout(shape_);
+}
 
 void ShapeLayout::ResetLayout(const Layout& layout) {
   DCHECK(!shape_.IsTuple());
@@ -121,10 +127,6 @@ void ShapeLayout::ResetLayout(const Layout& layout,
 
 bool ShapeLayout::operator==(const ShapeLayout& other) const {
   return Shape::Equal().IgnoreDynamicDimension()(shape_, other.shape_);
-}
-
-bool ShapeLayout::operator!=(const ShapeLayout& other) const {
-  return !Shape::Equal().IgnoreDynamicDimension()(shape_, other.shape_);
 }
 
 }  // namespace xla

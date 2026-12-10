@@ -22,7 +22,6 @@ limitations under the License.
 #include <string>
 #include <utility>
 
-#include "absl/base/attributes.h"
 #include "absl/base/const_init.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/optimization.h"
@@ -31,11 +30,11 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/backends/cpu/nanort/nanort_client.h"
 #include "xla/backends/cpu/nanort/nanort_executable.h"
 #include "xla/core/host_offloading/host_offloading_buffer.h"
@@ -52,6 +51,7 @@ limitations under the License.
 #include "xla/pjrt/utils.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/computation_placer.h"
+#include "xla/service/cpu/orc_function_library_loader.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
@@ -120,7 +120,7 @@ using ::tsl::profiler::TraceMe;
 using ::tsl::profiler::TraceMeEncode;
 
 // A mutex for a global NANORT CPU client initialization.
-ABSL_CONST_INIT absl::Mutex host_offloading_client_mutex(absl::kConstInit);
+constinit absl::Mutex host_offloading_client_mutex(absl::kConstInit);
 
 // Returns a global NANORT CPU client for host offloading computations.
 absl::StatusOr<xla::cpu::NanoRtClient*> GetHostOffloadingNanoRtClient() {
@@ -173,7 +173,8 @@ HostOffloadingNanoRtExecutable::LoadFromProto(
   if (proto.has_aot_compilation_result()) {
     ABSL_ASSIGN_OR_RETURN(executable,
                      xla::cpu::NanoRtExecutable::Create(
-                         proto.aot_compilation_result(), program_shape));
+                         proto.aot_compilation_result(),
+                         xla::cpu::LoadFunctionLibraryWithOrc, program_shape));
   } else {
     XlaComputation computation;
     computation = XlaComputation(proto.hlo_module());
@@ -207,10 +208,17 @@ HostOffloadingNanoRtExecutable::LoadFromProto(
       bool needs_layout_conversion,
       HostOffloadingLayoutAnalysis::NeedsLayoutConversion(hlo_module.get()));
 
+  // Evaluate `executable->program_shape()` before the constructor call below:
+  // `std::move(executable)` initializes the constructor's by-value unique_ptr
+  // parameter, and argument evaluation order is unspecified (right-to-left on
+  // the MSVC ABI), so reading `executable` in another argument of the same
+  // call would dereference an already moved-from (null) pointer.
+  ProgramShape executable_program_shape = executable->program_shape()
+                                              ? *executable->program_shape()
+                                              : std::move(program_shape);
+
   return absl::WrapUnique(new HostOffloadingNanoRtExecutable(
-      hlo_module_proto.name(),
-      executable->program_shape() ? *executable->program_shape()
-                                  : program_shape,
+      hlo_module_proto.name(), std::move(executable_program_shape),
       std::move(alias_config), std::move(executable), needs_layout_conversion,
       std::move(device_assignment)));
 }
@@ -269,6 +277,7 @@ HostOffloadingNanoRtExecutable::Execute(
     nanort_execute_options.set_ffi_context(
         &execute_options.context->ffi_context());
   }
+  nanort_execute_options.set_custom_options(execute_options.custom_options);
   nanort_execute_options.set_intra_op_thread_pool(&intra_op_device_);
   nanort_execute_options.set_launch_id(execute_options.launch_id);
 

@@ -302,7 +302,7 @@ class TPUEmbedding(autotrackable.AutoTrackable):
     # Thus we must fix a common order to tables and ensure they have unique
     # names.
 
-    # Set table order here to the order of the first occurence of the table in a
+    # Set table order here to the order of the first occurrence of the table in a
     # feature provided by the user. The order of this struct must be fixed
     # to provide the user with deterministic behavior over multiple
     # instantiations.
@@ -1474,7 +1474,7 @@ class TPUEmbedding(autotrackable.AutoTrackable):
   def _update_output_shapes(self, incoming_output_shapes: List[TensorShape]):
     """Update the existing output shapes based on the new output shapes.
 
-    The existing output shapes always have higher piority than the new incoming
+    The existing output shapes always have higher priority than the new incoming
     output shapes.
     Args:
       incoming_output_shapes: nested structure of TensorShape to override the
@@ -1597,7 +1597,7 @@ def _load_variables_impl(
         # don't bloat graph by attaching this large string to each op.
         # We have num tables * num hosts of these so for models with a large
         # number of tables training on a large slice, this can be an issue.
-        config = None
+        config = None  # pyrefly: ignore[bad-assignment]
 
 
 @def_function.function
@@ -1642,7 +1642,7 @@ def _retrieve_variables_impl(
         # don't bloat graph by attaching this large string to each op.
         # We have num tables * num hosts of these so for models with a large
         # number of tables training on a large slice, this can be an issue.
-        config = None
+        config = None  # pyrefly: ignore[bad-assignment]
 
 
 def _save_callback(trackables, **unused_kwargs):
@@ -1756,7 +1756,7 @@ def make_sharded_variable_creator(
           offset += p
         else:
           kwargs["initial_value"] = functools.partial(
-              unwrapped_initial_value, kwargs["shape"], dtype=dtype)
+              unwrapped_initial_value, kwargs["shape"], dtype=dtype)  # pyrefly: ignore[bad-argument-count, unexpected-keyword]
         variables.append(next_creator(*args, **kwargs))
     return TPUEmbeddingVariable(variables, name=name)
   return sharded_variable_creator

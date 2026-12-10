@@ -28,31 +28,34 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest-spi.h>
 #include "absl/base/nullability.h"
-#include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
-#include "absl/status/status_matchers.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/array2d.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
-#include "xla/service/computation_placer.h"
+#include "xla/pjrt/pjrt_executable.h"
+#include "xla/service/device_assignment.h"
 #include "xla/service/hlo_runner_interface.h"
 #include "xla/shape_util.h"
 #include "xla/tests/hlo_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_test_base.h"
 #include "xla/tests/test_utils.h"
 #include "xla/tools/hlo_dump/hlo_dump_utils.h"
+#include "xla/tools/hlo_isolation/hlo_inf_nan_intent_analyzer.h"
 #include "xla/tools/hlo_isolation/hlo_isolation.pb.h"
 #include "xla/tools/hlo_isolation/hlo_isolation_api.h"
 #include "xla/tsl/platform/env.h"
@@ -62,10 +65,6 @@ limitations under the License.
 namespace xla {
 namespace hlo_isolation {
 namespace {
-
-using ::absl_testing::StatusIs;
-using ::testing::Contains;
-using ::testing::IsEmpty;
 
 class HloIsolationTest
     : public HloIsolationTestMixin<HloInterpreterReferenceMixin<HloTestBase>> {
@@ -513,23 +512,17 @@ ENTRY %main (param_1: s8[262144,2048], param_2: s32[]) -> s8[131072,2048] {
 }
 )"));
 
-  ASSERT_OK_AND_ASSIGN(
-      std::vector<Literal> args,
-      MakeFakeArguments(module.get(),
-                        /*pseudo_random=*/true,
-                        /*use_large_range=*/false,
-                        /*treat_gte_as_data_formatting=*/false,
-                        /*max_bits_of_precision=*/std::nullopt,
-                        /*engine=*/nullptr,
-                        /*generate_aligned_ds_indices=*/false,
-                        [](const HloInstruction* use,
-                           int64_t sliced_dim) -> std::optional<uint64_t> {
-                          if (use->opcode() == HloOpcode::kDynamicSlice &&
-                              sliced_dim == 0) {
-                            return 131071;
-                          }
-                          return std::nullopt;
-                        }));
+  FakeArgumentsOptions options;
+  options.get_index_known_zeroes =
+      [](const HloInstruction* use,
+         int64_t sliced_dim) -> std::optional<uint64_t> {
+    if (use->opcode() == HloOpcode::kDynamicSlice && sliced_dim == 0) {
+      return 131071;
+    }
+    return std::nullopt;
+  };
+  ASSERT_OK_AND_ASSIGN(std::vector<Literal> args,
+                       MakeFakeArguments(module.get(), options));
   ASSERT_EQ(args.size(), 2);
 
   int32_t index = args[1].Get<int32_t>({});
@@ -551,23 +544,17 @@ ENTRY %main (param_1: s8[262144,2048], param_2: s8[131072,2048], param_3: s32[])
 }
 )"));
 
-  ASSERT_OK_AND_ASSIGN(
-      std::vector<Literal> args,
-      MakeFakeArguments(module.get(),
-                        /*pseudo_random=*/true,
-                        /*use_large_range=*/false,
-                        /*treat_gte_as_data_formatting=*/false,
-                        /*max_bits_of_precision=*/std::nullopt,
-                        /*engine=*/nullptr,
-                        /*generate_aligned_ds_indices=*/false,
-                        [](const HloInstruction* use,
-                           int64_t sliced_dim) -> std::optional<uint64_t> {
-                          if (use->opcode() == HloOpcode::kDynamicUpdateSlice &&
-                              sliced_dim == 0) {
-                            return 131071;
-                          }
-                          return std::nullopt;
-                        }));
+  FakeArgumentsOptions options_dus;
+  options_dus.get_index_known_zeroes =
+      [](const HloInstruction* use,
+         int64_t sliced_dim) -> std::optional<uint64_t> {
+    if (use->opcode() == HloOpcode::kDynamicUpdateSlice && sliced_dim == 0) {
+      return 131071;
+    }
+    return std::nullopt;
+  };
+  ASSERT_OK_AND_ASSIGN(std::vector<Literal> args,
+                       MakeFakeArguments(module.get(), options_dus));
   ASSERT_EQ(args.size(), 3);
 
   int32_t index = args[2].Get<int32_t>({});
@@ -602,10 +589,21 @@ class DelegatingRunner : public HloRunnerInterface {
   HloRunnerInterface* delegate_;
   bool last_run_hlo_passes_ = false;
   int last_hlo_output_callbacks_size_ = -1;
+  absl::flat_hash_map<std::string, std::vector<HloOpcode>> scheduled_opcodes_;
 
   absl::StatusOr<std::unique_ptr<OpaqueExecutable>> CreateExecutable(
       std::unique_ptr<HloModule> module, bool run_hlo_passes) override {
     last_run_hlo_passes_ = run_hlo_passes;
+    if (module->has_schedule()) {
+      std::vector<HloOpcode>& opcodes = scheduled_opcodes_[module->name()];
+      opcodes.clear();
+      for (const HloInstruction* inst :
+           module->schedule()
+               .sequence(module->entry_computation())
+               .instructions()) {
+        opcodes.push_back(inst->opcode());
+      }
+    }
     return delegate_->CreateExecutable(std::move(module), run_hlo_passes);
   }
 
@@ -777,10 +775,10 @@ ENTRY main.1 {
                          RunIsolationPipeline(*module, &test_runner,
                                               &reference_runner, options));
   }
-  // We expect 2 failures:
-  // 1. TPU_VS_DEFUSED_TPU mismatch.
-  // 2. TPU_VS_INTERPRETER mismatch.
-  EXPECT_EQ(failures.size(), 2);
+  // Both TPU_VS_DEFUSED_TPU and TPU_VS_INTERPRETER mismatch, but they are
+  // reported together in a single failure at the final verdict rather than one
+  // failure per check.
+  EXPECT_EQ(failures.size(), 1);
   EXPECT_GT(test_runner.last_hlo_output_callbacks_size_, 0);
 
   // Check the pipeline results contains our mismatch results.
@@ -860,6 +858,78 @@ ENTRY main {
   EXPECT_TRUE(test_runner.last_run_hlo_passes_);
 }
 
+TEST_F(
+    HloIsolationTest,
+    TestRunIsolationTestOnModule_FusionDebuggerRetryPassWithExpectedLiterals) {
+  DelegatingRunner test_runner(&this->test_runner());
+  DelegatingRunner reference_runner(&this->reference_runner());
+
+  const char* hlo_text = R"(
+HloModule TestModule
+
+ENTRY main {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  add = f32[] add(a, b)
+  ROOT mul = f32[] multiply(add, b)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+
+  bool saw_reference_with_expected_literals = false;
+  bool saw_retry_with_expected_literals = false;
+
+  ModuleIsolationOptions options;
+  options.run_module_fn =
+      [&](std::unique_ptr<HloModule> m, HloRunnerInterface* r,
+          absl::Span<const Literal> input_data,
+          const RunModuleOptions& run_opts) -> absl::StatusOr<Literal> {
+    if (run_opts.use_fusion_debugger && run_opts.expected_literals != nullptr) {
+      if (run_opts.hlo_output_callbacks.empty()) {
+        saw_reference_with_expected_literals = true;
+      } else {
+        saw_retry_with_expected_literals = true;
+      }
+    }
+
+    std::string module_name = std::string(m->name());
+    ABSL_ASSIGN_OR_RETURN(Literal output,
+                     RunModule(std::move(m), r, input_data, run_opts));
+
+    // Inject mismatch on main test runner run to trigger stage 1 and stage 2
+    // failures
+    if (r == &test_runner && run_opts.hlo_output_callbacks.empty() &&
+        !absl::StrContains(module_name, "defused")) {
+      *static_cast<float*>(output.untyped_data()) += 100.0f;
+    }
+
+    return output;
+  };
+
+  std::vector<Literal> args;
+  args.push_back(LiteralUtil::CreateR0<float>(2.0f));
+  args.push_back(LiteralUtil::CreateR0<float>(3.0f));
+
+  ::testing::TestPartResultArray failures;
+  absl::StatusOr<HloIsolationTestResult> result_or;
+  {
+    ::testing::ScopedFakeTestPartResultReporter reporter(
+        ::testing::ScopedFakeTestPartResultReporter::INTERCEPT_ALL_THREADS,
+        &failures);
+    result_or = RunIsolationTestOnModule(*module, &test_runner,
+                                         &reference_runner, options, args);
+  }
+
+  ASSERT_OK(result_or.status());
+  EXPECT_EQ(result_or->state(), State::FAILURE);
+  EXPECT_EQ(result_or->reason(), "NUMERIC_MISMATCH");
+
+  EXPECT_TRUE(saw_reference_with_expected_literals);
+  EXPECT_TRUE(saw_retry_with_expected_literals);
+}
+
 TEST_F(HloIsolationTest, TestRunModuleUseFusionDebuggerOption) {
   DelegatingRunner test_runner(&this->test_runner());
 
@@ -899,6 +969,221 @@ ENTRY main {
     auto output_or = RunModule(std::move(module), &test_runner, args, run_opts);
     ASSERT_TRUE(output_or.ok());
     EXPECT_GT(test_runner.last_hlo_output_callbacks_size_, 0);
+  }
+}
+
+TEST_F(HloIsolationTest, TestDumpHloOutputCallbacks) {
+  const char* hlo_text = R"(
+HloModule TestModule
+
+ENTRY main {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  add = f32[] add(a, b)
+  ROOT mul = f32[] multiply(add, b)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+
+  // 1. Normal execution with eval_literal_mutator
+  auto expected_literals = std::make_shared<ExpectedLiteralsMap>();
+  auto mutator = [](absl::string_view hlo_name, Literal* literal) {
+    if (hlo_name == "add") {
+      *static_cast<float*>(literal->untyped_data()) += 10.0f;
+    }
+  };
+
+  std::vector<HloOutputCallback> callbacks =
+      CreateDumpHloOutputCallbacks(module.get(), expected_literals, mutator);
+
+  for (const auto& cb : callbacks) {
+    Literal dummy = LiteralUtil::CreateR0<float>(5.0f);
+    std::vector<std::shared_ptr<const Literal>> lits = {
+        std::make_shared<Literal>(std::move(dummy))};
+    cb.callback(/*replica_id=*/0, /*partition_id=*/0, lits);
+  }
+
+  EXPECT_TRUE(expected_literals->contains("add"));
+  EXPECT_TRUE(expected_literals->contains("mul"));
+  EXPECT_FLOAT_EQ(expected_literals->at("add")->Get<float>({}), 15.0f);
+  EXPECT_FLOAT_EQ(expected_literals->at("mul")->Get<float>({}), 5.0f);
+
+  // 2. Edge cases: empty/null literals and null expected_literals map
+  expected_literals->clear();
+  std::vector<std::shared_ptr<const Literal>> empty_lits;
+  callbacks[0].callback(/*replica_id=*/0, /*partition_id=*/0, empty_lits);
+  std::vector<std::shared_ptr<const Literal>> null_lits = {nullptr};
+  callbacks[0].callback(/*replica_id=*/0, /*partition_id=*/0, null_lits);
+  EXPECT_TRUE(expected_literals->empty());
+
+  std::vector<HloOutputCallback> null_map_callbacks =
+      CreateDumpHloOutputCallbacks(module.get(), /*expected_literals=*/nullptr,
+                                   nullptr);
+  Literal valid_lit = LiteralUtil::CreateR0<float>(1.0f);
+  std::vector<std::shared_ptr<const Literal>> valid_lits = {
+      std::make_shared<Literal>(std::move(valid_lit))};
+  null_map_callbacks[0].callback(/*replica_id=*/0, /*partition_id=*/0,
+                                 valid_lits);
+}
+
+TEST_F(HloIsolationTest, TestComparisonHloOutputCallbacks) {
+  const char* hlo_text = R"(
+HloModule TestModule
+
+ENTRY main {
+  a = f32[2,2] parameter(0)
+  ROOT add = f32[2,2] add(a, a)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
+                       ParseAndReturnVerifiedModule(hlo_text));
+
+  absl::flat_hash_map<GroupKey, std::vector<std::string>> ref_groups;
+  for (const auto* computation : ref_module->computations()) {
+    for (const auto* instruction : computation->MakeInstructionPostOrder()) {
+      GroupKey key(instruction->opcode(), instruction->shape().ToString());
+      ref_groups[key].push_back(std::string(instruction->name()));
+    }
+  }
+
+  ModuleIsolationOptions options;
+  options.abs_error_bound = 1e-4;
+  options.rel_error_bound = 1e-4;
+  auto result_mutex = std::make_shared<absl::Mutex>();
+
+  // 1. Match & Eviction: matching literal removes expected literal and records
+  // no error
+  {
+    auto expected_literals = std::make_shared<ExpectedLiteralsMap>();
+    (*expected_literals)["add"] = std::make_shared<Literal>(
+        LiteralUtil::CreateR2<float>({{1.0f, 2.0f}, {3.0f, 4.0f}}));
+    HloIsolationTestResult test_result;
+
+    std::unique_ptr<HloModule> clone = module->Clone();
+    std::vector<HloOutputCallback> callbacks =
+        CreateComparisonHloOutputCallbacks(clone.get(), ref_groups,
+                                           expected_literals, *module, options,
+                                           result_mutex, &test_result);
+
+    for (const auto& cb : callbacks) {
+      Literal actual =
+          LiteralUtil::CreateR2<float>({{1.0f, 2.0f}, {3.0f, 4.0f}});
+      std::vector<std::shared_ptr<const Literal>> lits = {
+          std::make_shared<Literal>(std::move(actual))};
+      cb.callback(/*replica_id=*/0, /*partition_id=*/0, lits);
+    }
+
+    EXPECT_FALSE(expected_literals->contains("add"));
+    EXPECT_EQ(test_result.numeric_checks_size(), 0);
+    ASSERT_EQ(test_result.verified_instructions_size(), 1);
+    EXPECT_EQ(test_result.verified_instructions(0), "add");
+  }
+
+  // 2. Mismatch: differing literal records numeric check failure and evicts
+  {
+    auto expected_literals = std::make_shared<ExpectedLiteralsMap>();
+    (*expected_literals)["add"] = std::make_shared<Literal>(
+        LiteralUtil::CreateR2<float>({{1.0f, 2.0f}, {3.0f, 4.0f}}));
+    HloIsolationTestResult test_result;
+
+    std::unique_ptr<HloModule> clone = module->Clone();
+    std::vector<HloOutputCallback> callbacks =
+        CreateComparisonHloOutputCallbacks(clone.get(), ref_groups,
+                                           expected_literals, *module, options,
+                                           result_mutex, &test_result);
+
+    ::testing::TestPartResultArray failures;
+    {
+      ::testing::ScopedFakeTestPartResultReporter reporter(
+          ::testing::ScopedFakeTestPartResultReporter::INTERCEPT_ALL_THREADS,
+          &failures);
+      for (const auto& cb : callbacks) {
+        Literal mismatch =
+            LiteralUtil::CreateR2<float>({{100.0f, 2.0f}, {3.0f, 4.0f}});
+        std::vector<std::shared_ptr<const Literal>> lits = {
+            std::make_shared<Literal>(std::move(mismatch))};
+        cb.callback(/*replica_id=*/0, /*partition_id=*/0, lits);
+      }
+    }
+
+    EXPECT_FALSE(expected_literals->contains("add"));
+    EXPECT_GT(failures.size(), 0);
+    ASSERT_EQ(test_result.numeric_checks_size(), 1);
+    EXPECT_EQ(test_result.numeric_checks(0).name(), "FusionDebugger:add");
+    EXPECT_TRUE(test_result.numeric_checks(0).has_top_mismatch());
+    EXPECT_EQ(test_result.verified_instructions_size(), 0);
+  }
+
+  // 3. Incompatible Shape: logs warning and returns early without recording
+  // mismatch
+  {
+    auto expected_literals = std::make_shared<ExpectedLiteralsMap>();
+    (*expected_literals)["add"] = std::make_shared<Literal>(
+        LiteralUtil::CreateR1<float>({1.0f, 2.0f, 3.0f, 4.0f}));
+    HloIsolationTestResult test_result;
+
+    std::unique_ptr<HloModule> clone = module->Clone();
+    std::vector<HloOutputCallback> callbacks =
+        CreateComparisonHloOutputCallbacks(clone.get(), ref_groups,
+                                           expected_literals, *module, options,
+                                           result_mutex, &test_result);
+
+    for (const auto& cb : callbacks) {
+      Literal actual =
+          LiteralUtil::CreateR2<float>({{1.0f, 2.0f}, {3.0f, 4.0f}});
+      std::vector<std::shared_ptr<const Literal>> lits = {
+          std::make_shared<Literal>(std::move(actual))};
+      cb.callback(/*replica_id=*/0, /*partition_id=*/0, lits);
+    }
+
+    EXPECT_EQ(test_result.numeric_checks_size(), 0);
+    EXPECT_EQ(test_result.verified_instructions_size(), 0);
+  }
+
+  // 4. Edge cases: missing key, null map, empty/null literals
+  {
+    HloIsolationTestResult test_result;
+    auto empty_expected_literals = std::make_shared<ExpectedLiteralsMap>();
+    std::unique_ptr<HloModule> clone = module->Clone();
+    std::vector<HloOutputCallback> callbacks =
+        CreateComparisonHloOutputCallbacks(clone.get(), ref_groups,
+                                           empty_expected_literals, *module,
+                                           options, result_mutex, &test_result);
+
+    for (const auto& cb : callbacks) {
+      Literal actual =
+          LiteralUtil::CreateR2<float>({{1.0f, 2.0f}, {3.0f, 4.0f}});
+      std::vector<std::shared_ptr<const Literal>> lits = {
+          std::make_shared<Literal>(std::move(actual))};
+      cb.callback(/*replica_id=*/0, /*partition_id=*/0, lits);
+    }
+    EXPECT_EQ(test_result.numeric_checks_size(), 0);
+
+    // Null expected_literals map
+    std::unique_ptr<HloModule> clone_null = module->Clone();
+    std::vector<HloOutputCallback> callbacks_null =
+        CreateComparisonHloOutputCallbacks(clone_null.get(), ref_groups,
+                                           /*expected_literals=*/nullptr,
+                                           *module, options, result_mutex,
+                                           &test_result);
+    for (const auto& cb : callbacks_null) {
+      Literal actual =
+          LiteralUtil::CreateR2<float>({{1.0f, 2.0f}, {3.0f, 4.0f}});
+      std::vector<std::shared_ptr<const Literal>> lits = {
+          std::make_shared<Literal>(std::move(actual))};
+      cb.callback(/*replica_id=*/0, /*partition_id=*/0, lits);
+    }
+
+    // Null / empty literals in callback
+    std::vector<std::shared_ptr<const Literal>> empty_lits;
+    callbacks_null[0].callback(/*replica_id=*/0, /*partition_id=*/0,
+                               empty_lits);
+    std::vector<std::shared_ptr<const Literal>> null_lits = {nullptr};
+    callbacks_null[0].callback(/*replica_id=*/0, /*partition_id=*/0, null_lits);
+    EXPECT_EQ(test_result.numeric_checks_size(), 0);
   }
 }
 
@@ -942,97 +1227,6 @@ TEST_F(HloIsolationTest, TestPopulateNumericCheckMismatches) {
   EXPECT_DOUBLE_EQ(numeric_check.top_mismatch().rel_error(), 2.5);
 }
 
-TEST(FusionDebuggerTest, DirUsesUndeclaredOutputsDir) {
-  // Save environment variable
-  const char* original_env = std::getenv("TEST_UNDECLARED_OUTPUTS_DIR");
-  std::string original_val = original_env ? original_env : "";
-
-  // Set custom undeclared outputs dir
-  std::string custom_dir = "/some/custom/undeclared/outputs/dir";
-  tsl::setenv("TEST_UNDECLARED_OUTPUTS_DIR", custom_dir.c_str(),
-              /*overwrite=*/1);
-
-  EXPECT_EQ(GetFusionDebuggerDir(), custom_dir);
-
-  // Restore environment variable
-  if (!original_val.empty()) {
-    tsl::setenv("TEST_UNDECLARED_OUTPUTS_DIR", original_val.c_str(),
-                /*overwrite=*/1);
-  } else {
-    tsl::unsetenv("TEST_UNDECLARED_OUTPUTS_DIR");
-  }
-}
-
-TEST(FusionDebuggerTest, FilePathUsesUndeclaredOutputsDir) {
-  // Save environment variable
-  const char* original_env = std::getenv("TEST_UNDECLARED_OUTPUTS_DIR");
-  std::string original_val = original_env ? original_env : "";
-
-  // Set custom undeclared outputs dir
-  std::string custom_dir = "/some/custom/undeclared/outputs/dir";
-  tsl::setenv("TEST_UNDECLARED_OUTPUTS_DIR", custom_dir.c_str(),
-              /*overwrite=*/1);
-
-  EXPECT_EQ(
-      GetFusionDebuggerFilePath("my_op"),
-      tsl::io::JoinPath(custom_dir, "fusion-debugger-reference-my_op.bin"));
-
-  // Restore environment variable
-  if (!original_val.empty()) {
-    tsl::setenv("TEST_UNDECLARED_OUTPUTS_DIR", original_val.c_str(),
-                /*overwrite=*/1);
-  } else {
-    tsl::unsetenv("TEST_UNDECLARED_OUTPUTS_DIR");
-  }
-}
-
-TEST(FusionDebuggerTest, CleanUpAndGetLeftoverFiles) {
-  // We can write to the directory from GetFusionDebuggerDir().
-  std::string debugger_dir = GetFusionDebuggerDir();
-
-  // Make sure it is cleaned up before starting
-  CleanUpAllFusionDebuggerFiles();
-  EXPECT_THAT(GetLeftoverFusionDebuggerFiles(), IsEmpty());
-
-  // Create a debug file
-  std::string file_path = GetFusionDebuggerFilePath("test_cleanup_op");
-
-  // Write a dummy string to file
-  tsl::Env* env = tsl::Env::Default();
-  ASSERT_OK(tsl::WriteStringToFile(env, file_path, "dummy data"));
-
-  // Verify it exists in leftover files and via filesystem
-  EXPECT_THAT(GetLeftoverFusionDebuggerFiles(), Contains(file_path));
-
-  // Clean up
-  CleanUpAllFusionDebuggerFiles();
-
-  // Verify it no longer exists
-  EXPECT_THAT(GetLeftoverFusionDebuggerFiles(), IsEmpty());
-  EXPECT_THAT(env->FileExists(file_path),
-              StatusIs(absl::StatusCode::kNotFound));
-}
-
-TEST(FusionDebuggerTest, DestructorCleansUpAllFiles) {
-  // Clear any existing leftover files first
-  CleanUpAllFusionDebuggerFiles();
-  EXPECT_THAT(GetLeftoverFusionDebuggerFiles(), IsEmpty());
-
-  std::string file_path = GetFusionDebuggerFilePath("cleanup_destructor_test");
-  tsl::Env* env = tsl::Env::Default();
-
-  {
-    absl::Cleanup cleanup = [] { CleanUpAllFusionDebuggerFiles(); };
-    ASSERT_OK(tsl::WriteStringToFile(env, file_path, "test data"));
-    EXPECT_OK(env->FileExists(file_path));
-  }
-
-  // Destruction of cleanup should delete the file
-  EXPECT_THAT(env->FileExists(file_path),
-              StatusIs(absl::StatusCode::kNotFound));
-  EXPECT_THAT(GetLeftoverFusionDebuggerFiles(), IsEmpty());
-}
-
 TEST_F(HloIsolationTest, PopulateMismatchAnnotations_Basic) {
   const absl::string_view hlo_string = R"hlo(
 HloModule test_module
@@ -1044,17 +1238,17 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(hlo_string));
 
-  absl::Status compare_status = absl::InternalError(
-      R"(Value mismatch in check TPU_VS_INTERPRETER for module test_module
-
-Mismatch count 5 (50.0%)
-actual 1.0, expected 2.0, index {0}, rel error 0.5, abs error 1.0
-Elements exceeding abs error bound: 5 (50.0%)
-Elements exceeding rel error bound: 5 (50.0%)
-)");
+  HloIsolationTestResult result;
+  NumericCheck* check = result.add_numeric_checks();
+  check->set_name("TPU_VS_INTERPRETER");
+  NumericMismatch m;
+  m.set_actual(1.0);
+  m.set_expected(2.0);
+  m.set_rel_error(0.5);
+  *check->add_top_mismatches() = m;
 
   auto annotations = numerics::debug_info::PopulateMismatchAnnotations(
-      *module, ExtractMismatchDetails(*module, compare_status));
+      *module, ExtractMismatchDetails(*module, result));
   EXPECT_FALSE(annotations.empty());
   auto root_key = numerics::debug_info::TensorKey::Create("add", ShapeIndex{});
   EXPECT_TRUE(annotations.contains(root_key));
@@ -1081,16 +1275,20 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(hlo_string));
 
-  absl::Status compare_status = absl::InternalError(
-      R"(Value mismatch in check TPU_VS_INTERPRETER for module fusion_module
+  HloIsolationTestResult result;
+  NumericCheck* check = result.add_numeric_checks();
+  check->set_name("TPU_VS_INTERPRETER");
+  NumericMismatch m;
+  m.set_actual(1.0);
+  m.set_expected(2.0);
+  m.set_rel_error(0.25);
+  *check->add_top_mismatches() = m;
 
-Mismatch count 5 (50.0%)
-actual 1.0, expected 2.0, index {0}, rel error 0.25, abs error 1.0
-Elements exceeding abs error bound: 5 (50.0%)
-Elements exceeding rel error bound: 5 (50.0%)
-)");
+  NumericCheck* fusion_check = result.add_numeric_checks();
+  fusion_check->set_name("FusionDebugger:add.1");
+  *fusion_check->add_top_mismatches() = m;
 
-  auto details = ExtractMismatchDetails(*module, compare_status);
+  auto details = ExtractMismatchDetails(*module, result);
   auto annotations =
       numerics::debug_info::PopulateMismatchAnnotations(*module, details);
   auto graph_data =
@@ -1133,17 +1331,17 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(hlo_string));
 
-  absl::Status compare_status = absl::InternalError(
-      R"(Value mismatch in check TPU_VS_INTERPRETER for module test_module
-
-Mismatch count 5 (50.0%)
-actual 1.0, expected 1.0, index {0}, rel error 0.0, abs error 0.0
-Elements exceeding abs error bound: 0 (0.0%)
-Elements exceeding rel error bound: 0 (0.0%)
-)");
+  HloIsolationTestResult result;
+  NumericCheck* check = result.add_numeric_checks();
+  check->set_name("TPU_VS_INTERPRETER");
+  NumericMismatch m;
+  m.set_actual(1.0);
+  m.set_expected(1.0);
+  m.set_rel_error(0.0);
+  *check->add_top_mismatches() = m;
 
   auto graph_data = numerics::debug_info::PopulateMismatchGraphData(
-      *module, ExtractMismatchDetails(*module, compare_status));
+      *module, ExtractMismatchDetails(*module, result));
   bool found_add = false;
   for (const auto& node : graph_data.nodes) {
     if (node.key == "add") {
@@ -1152,6 +1350,279 @@ Elements exceeding rel error bound: 0 (0.0%)
     }
   }
   EXPECT_TRUE(found_add);
+}
+
+TEST_F(HloIsolationTest,
+       ExtractMismatchDetails_CombinedParentAndFusionDebugger) {
+  const absl::string_view hlo_string = R"hlo(
+HloModule fusion_module
+fused_computation {
+  p0.1 = f32[10] parameter(0)
+  sin.0 = f32[10] sine(p0.1)
+  ROOT add.1 = f32[10] add(sin.0, sin.0)
+}
+ENTRY main {
+  p0 = f32[10] parameter(0)
+  ROOT fusion = f32[10] fusion(p0), kind=kLoop, calls=fused_computation
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+
+  HloIsolationTestResult result;
+  result.set_module_name("fusion_module");
+  result.set_state(State::FAILURE);
+  result.set_reason("NUMERIC_MISMATCH");
+
+  // Add parent check
+  NumericCheck* parent_check = result.add_numeric_checks();
+  parent_check->set_name("TPU_VS_INTERPRETER");
+  NumericMismatch parent_mismatch;
+  parent_mismatch.set_actual(1.0);
+  parent_mismatch.set_expected(2.0);
+  parent_mismatch.set_rel_error(0.5);
+  *parent_check->add_top_mismatches() = parent_mismatch;
+
+  // Add fusion debugger check for intermediate op sin.0
+  NumericCheck* fusion_check = result.add_numeric_checks();
+  fusion_check->set_name("FusionDebugger:sin.0");
+  NumericMismatch fusion_mismatch;
+  fusion_mismatch.set_output_shape_index(0);
+  fusion_mismatch.set_actual(3.0);
+  fusion_mismatch.set_expected(4.0);
+  fusion_mismatch.set_rel_error(0.25);
+  *fusion_check->add_top_mismatches() = fusion_mismatch;
+
+  std::vector<numerics::debug_info::MismatchDetails> all_details =
+      ExtractMismatchDetails(*module, result);
+
+  // Expect details for fusion (parent check) and sin.0 (fusion debugger check)
+  EXPECT_EQ(all_details.size(), 2);
+
+  auto annotations =
+      numerics::debug_info::PopulateMismatchAnnotations(*module, all_details);
+  auto outer_key =
+      numerics::debug_info::TensorKey::Create("fusion", ShapeIndex{});
+  auto sin_key = numerics::debug_info::TensorKey::Create("sin.0", ShapeIndex{});
+
+  ASSERT_TRUE(annotations.contains(outer_key));
+  ASSERT_TRUE(annotations.contains(sin_key));
+
+  EXPECT_EQ(annotations[outer_key].background_color, "pink");
+  EXPECT_EQ(annotations[sin_key].background_color, "pink");
+  EXPECT_TRUE(annotations[sin_key].tooltip_data.has_value());
+
+  auto graph_data =
+      numerics::debug_info::PopulateMismatchGraphData(*module, all_details);
+  bool found_fusion = false;
+  bool found_add1 = false;
+  bool found_sin = false;
+  for (const auto& node : graph_data.nodes) {
+    if (node.key == "fusion") {
+      found_fusion = true;
+      EXPECT_EQ(node.diff_score, 50.0);
+    } else if (node.key == "fusion/add.1") {
+      found_add1 = true;
+      EXPECT_EQ(node.diff_score, 0.0);
+    } else if (node.key == "fusion/sin.0") {
+      found_sin = true;
+      EXPECT_EQ(node.diff_score, 25.0);
+    }
+  }
+  EXPECT_TRUE(found_fusion);
+  EXPECT_TRUE(found_add1);
+  EXPECT_TRUE(found_sin);
+}
+
+TEST_F(HloIsolationTest, ResNet50SoftmaxCrossEntropyFusionNoInfOrNan) {
+  constexpr absl::string_view kHloString = R"hlo(
+HloModule ResNet50SoftmaxCrossEntropyFusion
+
+%add_bf16 (x: bf16[], y: bf16[]) -> bf16[] {
+  %x = bf16[] parameter(0)
+  %y = bf16[] parameter(1)
+  ROOT %add = bf16[] add(%x, %y)
+}
+
+ENTRY %fusion.660 (parameter.0: bf16[2], parameter.1: bf16[2], parameter.2: bf16[2],
+                   parameter.3: bf16[2,4], parameter.4: bf16[4], parameter.5: f32[2,4],
+                   parameter.6: bf16[], parameter.7: bf16[2]) -> (bf16[2,4], bf16[4], bf16[2]) {
+  %parameter.1 = bf16[2]{0} parameter(1)
+  %broadcast.1 = bf16[2,4]{1,0} broadcast(%parameter.1), dimensions={0}
+  %parameter.3 = bf16[2,4]{1,0} parameter(3)
+  %parameter.4 = bf16[4]{0} parameter(4)
+  %broadcast.4 = bf16[2,4]{1,0} broadcast(%parameter.4), dimensions={1}
+  %add.logits = bf16[2,4]{1,0} add(%parameter.3, %broadcast.4)
+  %parameter.2 = bf16[2]{0} parameter(2)
+  %broadcast.2 = bf16[2,4]{1,0} broadcast(%parameter.2), dimensions={0}
+  %subtract.max = bf16[2,4]{1,0} subtract(%add.logits, %broadcast.2)
+  %exponential = bf16[2,4]{1,0} exponential(%subtract.max)
+  %parameter.0 = bf16[2]{0} parameter(0)
+  %broadcast.0 = bf16[2,4]{1,0} broadcast(%parameter.0), dimensions={0}
+  %divide.norm = bf16[2,4]{1,0} divide(%exponential, %broadcast.0)
+  %parameter.5 = f32[2,4]{1,0} parameter(5)
+  %convert.labels = bf16[2,4]{1,0} convert(%parameter.5)
+  %subtract.probs = bf16[2,4]{1,0} subtract(%divide.norm, %convert.labels)
+  %multiply.grad = bf16[2,4]{1,0} multiply(%broadcast.1, %subtract.probs)
+  %parameter.6 = bf16[] parameter(6)
+  %reduce.bias = bf16[4]{0} reduce(%multiply.grad, %parameter.6), dimensions={0}, to_apply=%add_bf16
+  %negate = bf16[2,4]{1,0} negate(%convert.labels)
+  %parameter.7 = bf16[2]{0} parameter(7)
+  %broadcast.7 = bf16[2,4]{1,0} broadcast(%parameter.7), dimensions={0}
+  %subtract.logprobs = bf16[2,4]{1,0} subtract(%subtract.max, %broadcast.7)
+  %multiply.loss = bf16[2,4]{1,0} multiply(%negate, %subtract.logprobs)
+  %reduce.loss = bf16[2]{0} reduce(%multiply.loss, %parameter.6), dimensions={1}, to_apply=%add_bf16
+  ROOT %tuple = (bf16[2,4]{1,0}, bf16[4]{0}, bf16[2]{0}) tuple(%multiply.grad, %reduce.bias, %reduce.loss)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+  ASSERT_OK_AND_ASSIGN(std::vector<Literal> args,
+                       MakeFakeArguments(module.get()));
+  std::vector<const Literal*> arg_ptrs;
+  arg_ptrs.reserve(args.size());
+  for (const auto& arg : args) {
+    arg_ptrs.push_back(&arg);
+  }
+  ASSERT_OK_AND_ASSIGN(Literal output, Execute(std::move(module), arg_ptrs));
+  EXPECT_FALSE(LiteralContainsInfOrNan(output));
+}
+
+TEST_F(HloIsolationTest, RunAndVerifySparseCoreGatherAndInPlaceScatter) {
+  constexpr absl::string_view kHloString = R"hlo(
+HloModule SparseCoreEndToEndModule
+
+gather_program {
+  table = f32[8,4]{1,0} parameter(0)
+  indices = s32[2,1]{1,0} parameter(1)
+  ROOT gathered = f32[2,4]{1,0} gather(table, indices), offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=1, slice_sizes={1,4}
+}, execution_thread="sparsecore"
+
+gather_wrapped {
+  table = f32[8,4]{1,0} parameter(0)
+  indices = s32[2,1]{1,0} parameter(1)
+  ROOT caller = f32[2,4]{1,0} custom-call(table, indices), custom_call_target="TODO(embedded_program)", called_computations={gather_program}
+}, execution_thread="sparsecore"
+
+dus_wrapped {
+  dst = f32[2,4]{1,0} parameter(0)
+  upd = f32[1,4]{1,0} parameter(1)
+  c0 = s32[] constant(0)
+  ROOT updated = f32[2,4]{1,0} dynamic-update-slice(dst, upd, c0, c0)
+}, execution_thread="sparsecore"
+
+ENTRY main {
+  table = f32[8,4]{1,0} parameter(0)
+  indices = s32[2,1]{1,0} parameter(1)
+  upd = f32[1,4]{1,0} parameter(2)
+  scaled = f32[8,4]{1,0} multiply(table, table)
+  gather_start = ((f32[8,4]{1,0}, s32[2,1]{1,0}), f32[2,4]{1,0}) async-start(scaled, indices), async_execution_thread="sparsecore", calls=gather_wrapped
+  gather_done = f32[2,4]{1,0} async-done(gather_start)
+  dus_start = ((), (), (f32[2,4]{1,0})) async-start(), async_execution_thread="sparsecore", calls=dus_wrapped
+  dus_update = ((f32[2,4]{1,0}, f32[1,4]{1,0}), f32[2,4]{1,0}, (f32[2,4]{1,0})) async-update(dus_start, gather_done, upd)
+  ROOT dus_done = f32[2,4]{1,0} async-done(dus_update)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(kHloString));
+  RunAndVerifyIsolationTest(*module);
+
+  DelegatingRunner test_runner(&this->test_runner());
+  ASSERT_OK_AND_ASSIGN(std::vector<HloIsolationTestResult> results,
+                       RunIsolationPipeline(*module, &test_runner,
+                                            &this->reference_runner(), {}));
+  ASSERT_EQ(results.size(), 3);
+  EXPECT_EQ(
+      test_runner.scheduled_opcodes_["dus_done"],
+      (std::vector<HloOpcode>{HloOpcode::kParameter, HloOpcode::kParameter,
+                              HloOpcode::kAsyncStart, HloOpcode::kAsyncUpdate,
+                              HloOpcode::kAsyncDone}));
+  absl::flat_hash_map<std::string, HloIsolationTestResult> by_name;
+  for (const HloIsolationTestResult& r : results) {
+    by_name[r.module_name()] = r;
+  }
+  ASSERT_TRUE(by_name.contains("scaled"));
+  EXPECT_EQ(by_name["scaled"].state(), State::SUCCESS);
+  ASSERT_TRUE(by_name.contains("gather_done"));
+  EXPECT_EQ(by_name["gather_done"].state(), State::SUCCESS);
+  EXPECT_EQ(by_name["gather_done"].reason(), "STAGE_2_INTERPRETER_SUCCESS");
+  ASSERT_TRUE(by_name.contains("dus_done"));
+  EXPECT_EQ(by_name["dus_done"].state(), State::SUCCESS);
+  EXPECT_EQ(by_name["dus_done"].reason(), "STAGE_2_INTERPRETER_SUCCESS");
+}
+
+TEST_F(HloIsolationTest, SparseCoreSkipReasonsInPipeline) {
+  constexpr absl::string_view kHloString = R"hlo(
+HloModule SparseCoreSkipModule
+
+routing_wrapped {
+  x = f32[4]{0} parameter(0)
+  ROOT b = f32[4]{0} bitcast(x)
+}, execution_thread="sparsecore"
+
+rng_wrapped {
+  x = f32[4]{0} parameter(0)
+  c0 = f32[] constant(0)
+  c1 = f32[] constant(1)
+  r = f32[4]{0} rng(c0, c1), distribution=rng_uniform
+  ROOT sum = f32[4]{0} add(x, r)
+}, execution_thread="sparsecore"
+
+mosaic_wrapped {
+  x = f32[4]{0} parameter(0)
+  ROOT k = f32[4]{0} custom-call(x), custom_call_target="tpu_custom_call"
+}, execution_thread="sparsecore"
+
+custom_wrapped {
+  x = f32[4]{0} parameter(0)
+  ROOT k = f32[4]{0} custom-call(x), custom_call_target="UnknownOp"
+}, execution_thread="sparsecore"
+
+ENTRY main {
+  x = f32[4]{0} parameter(0)
+  start_routing = ((f32[4]{0}), f32[4]{0}) async-start(x), async_execution_thread="sparsecore", calls=routing_wrapped
+  routing_done = f32[4]{0} async-done(start_routing)
+  start_rng = ((f32[4]{0}), f32[4]{0}) async-start(x), async_execution_thread="sparsecore", calls=rng_wrapped
+  rng_done = f32[4]{0} async-done(start_rng)
+  start_mosaic = ((f32[4]{0}), f32[4]{0}) async-start(x), async_execution_thread="sparsecore", calls=mosaic_wrapped
+  mosaic_done = f32[4]{0} async-done(start_mosaic)
+  start_custom = ((f32[4]{0}), f32[4]{0}) async-start(x), async_execution_thread="sparsecore", calls=custom_wrapped
+  custom_done = f32[4]{0} async-done(start_custom)
+  ROOT root = (f32[4]{0}, f32[4]{0}, f32[4]{0}, f32[4]{0}) tuple(routing_done, rng_done, mosaic_done, custom_done)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+
+  DelegatingRunner test_runner(&this->test_runner());
+  PipelineIsolationOptions options;
+  options.module_options.run_module_fn =
+      [&test_runner](
+          std::unique_ptr<HloModule> m, HloRunnerInterface* runner,
+          absl::Span<const Literal> input_data,
+          const RunModuleOptions& run_opts) -> absl::StatusOr<Literal> {
+    if (runner == &test_runner && m->name() == "custom_done") {
+      return LiteralUtil::CreateR1<float>({0.0f, 0.0f, 0.0f, 0.0f});
+    }
+    return RunModule(std::move(m), runner, input_data, run_opts);
+  };
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<HloIsolationTestResult> results,
+      RunIsolationPipeline(*module, &test_runner, &this->reference_runner(),
+                           options));
+  absl::flat_hash_map<std::string, HloIsolationTestResult> by_name;
+  for (const HloIsolationTestResult& r : results) {
+    by_name[r.module_name()] = r;
+  }
+  ASSERT_EQ(by_name.size(), 4);
+  EXPECT_EQ(by_name["routing_done"].state(), State::SKIPPED);
+  EXPECT_EQ(by_name["routing_done"].reason(), "NO_WORK_IN_SPARSECORE_OFFLOAD");
+  EXPECT_EQ(by_name["rng_done"].state(), State::SKIPPED);
+  EXPECT_EQ(by_name["rng_done"].reason(), "CONTAINS_RNG");
+  EXPECT_EQ(by_name["mosaic_done"].state(), State::SKIPPED);
+  EXPECT_EQ(by_name["mosaic_done"].reason(), "CONTAINS_MOSAIC_KERNEL");
+  EXPECT_EQ(by_name["custom_done"].state(), State::SKIPPED);
+  EXPECT_EQ(by_name["custom_done"].reason(), "REFERENCE_UNIMPLEMENTED");
 }
 
 }  // namespace

@@ -13,7 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.bzl", "if_google", "py_test")
 load(
     "//tensorflow/dtensor:build_defs.bzl",
@@ -32,7 +32,7 @@ exports_files([
     "collective_test.py",
 ])
 
-pytype_strict_library(
+py_library(
     name = "test_util",
     testonly = if_google(
         True,
@@ -44,6 +44,7 @@ pytype_strict_library(
         "test_util.py",
         "test_util_ops.py",
     ],
+    type_checking = True,
     visibility = [
         "//tensorflow/dtensor:dtensor-internal",
         "//tensorflow/dtensor:dtensor-users",
@@ -106,6 +107,18 @@ py_test(
         "//tensorflow/python/platform:client_testlib",
         "//third_party/py/numpy",
         "@absl_py//absl/testing:parameterized",
+    ],
+)
+
+py_test(
+    name = "heartbeat_test",
+    srcs = [
+        "heartbeat_test.py",
+    ],
+    strict_deps = True,
+    deps = [
+        "//tensorflow/dtensor/python:heartbeat",
+        "//tensorflow/python/platform:client_testlib",
     ],
 )
 
@@ -324,7 +337,7 @@ py_test(
     name = "input_util_test",
     size = "medium",
     srcs = ["input_util_test.py"],
-    shard_count = 8,
+    shard_count = 16,
     strict_deps = True,
     deps = [
         ":test_util",
@@ -488,13 +501,14 @@ dtensor_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "multi_client_test_util",
     testonly = if_google(
         True,
         oss_value = False,  # build_pip_package depends on this target.
     ),
     srcs = ["multi_client_test_util.py"],
+    type_checking = True,
     visibility = [
         "//tensorflow/dtensor:dtensor-internal",
         "//tensorflow/tools/pip_package:__subpackages__",
@@ -690,8 +704,15 @@ dtensor_test(
     main = "numpy_util_test.py",
     deps = [
         ":test_util",
+        "//tensorflow/dtensor/python:api",
         "//tensorflow/dtensor/python:layout",
         "//tensorflow/dtensor/python:numpy_util",
+        "//tensorflow/python/eager/polymorphic_function",
+        "//tensorflow/python/framework:config",
+        "//tensorflow/python/framework:constant_op",
+        "//tensorflow/python/framework:dtypes",
+        "//tensorflow/python/ops:array_ops",
+        "//tensorflow/python/ops:array_ops_stack",
         "//tensorflow/python/platform:client_testlib",
         "//third_party/py/numpy",
     ],
@@ -763,7 +784,7 @@ dtensor_test(
     },
     main = "spmd_test.py",
     shard_count = {
-        "cpu": 25,
+        "cpu": 50,
         "gpu": 10,
         "tpu": 10,
         TPU_V3_DONUT_BACKEND: 32,
@@ -814,7 +835,7 @@ dtensor_test(
     additional_backends = [TPU_V3_DONUT_BACKEND],
     main = "spmd_test.py",
     shard_count = {
-        "cpu": 25,
+        "cpu": if_google(50, 25),
         "gpu": 10,
         "tpu": 10,
         TPU_V3_DONUT_BACKEND: 32,
@@ -932,6 +953,7 @@ dtensor_test(
         "//tensorflow/python/ops:math_ops",
         "//tensorflow/python/ops:stateless_random_ops",
         "//tensorflow/python/platform:client_testlib",
+        "//tensorflow/python/trackable:base",
         "//third_party/py/numpy",
         "@absl_py//absl/testing:parameterized",
     ],

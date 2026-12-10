@@ -15,7 +15,10 @@ limitations under the License.
 
 #include "xla/hlo/parser/hlo_parser.h"
 
+#include <cmath>
+#include <complex>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
@@ -26,17 +29,21 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
 #include "xla/array.h"
+#include "xla/comparison_util.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instruction_utils.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -48,14 +55,17 @@ limitations under the License.
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
+#include "xla/literal.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/lib/core/status_test_util.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/test.h"
+#include "xla/tsl/platform/threadpool.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
 #include "xla/window_util.h"
 #include "xla/xla_data.pb.h"
@@ -66,6 +76,7 @@ namespace {
 namespace m = ::xla::match;
 
 using ::absl::string_view;
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::tsl::proto_testing::EqualsProto;
@@ -309,7 +320,7 @@ R"(HloModule SelectR1F32WithCmpR1F32sFromParamsSmall_module, entry_computation_l
 ENTRY %SelectR1F32WithCmpR1F32sFromParamsSmall.v4 (v1: f32[4], v2: f32[4]) -> f32[4] {
   %v1 = f32[4]{0} parameter(0), sharding={maximal device=1}
   %v2 = f32[4]{0} parameter(1), sharding={maximal device=1}
-  %greater-than = pred[4]{0} compare(f32[4]{0} %v1, f32[4]{0} %v2), direction=GT, type=TOTALORDER, sharding={replicated}
+  %greater-than = pred[4]{0} compare(f32[4]{0} %v1, f32[4]{0} %v2), direction=GT, order=TOTAL, sharding={replicated}
   ROOT %select = f32[4]{0} select(pred[4]{0} %greater-than, f32[4]{0} %v1, f32[4]{0} %v2), sharding={replicated}
 }
 
@@ -361,17 +372,6 @@ ENTRY %ShardedTupleCreate.v4 (v1: f32[], v2: f32[3], v3: f32[2,3]) -> (f32[], f3
   %v2 = f32[3]{0} parameter(1)
   %v3 = f32[2,3]{1,0} parameter(2)
   ROOT %tuple = (f32[], f32[3]{0}, f32[2,3]{1,0}) tuple(f32[] %v1, f32[3]{0} %v2, f32[2,3]{1,0} %v3), sharding={{manual}, {maximal device=0}, {replicated}}
-}
-
-)"
-},
-{
-"DomainParsing",
-R"(HloModule DomainParsing_module, entry_computation_layout={(f32[])->f32[]}
-
-ENTRY %DomainParsing (v1: f32[]) -> f32[] {
-  %v1 = f32[] parameter(0)
-  ROOT %dom = f32[] domain(f32[] %v1), domain={kind="sharding", entry={maximal device=0}, exit={maximal device=1}}
 }
 
 )"
@@ -775,6 +775,18 @@ ENTRY %Reverse4DFloatArrayOnDim01.v2 () -> f32[4,3,2,1] {
 
 )"
 },
+// shuffle(constant, mode=rotate)
+{
+"ShuffleRotate2D",
+R"(HloModule ShuffleRotate2DFloatArrayOnDim01_module, entry_computation_layout={()->f32[4,3]{1,0}}
+
+ENTRY %ShuffleRotate2DFloatArrayOnDim01.v2 () -> f32[4,3] {
+  %constant = f32[4,3]{1,0} constant({ { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 }, { 10, 11, 12 } })
+  ROOT %shuffle = f32[4,3]{1,0} shuffle(f32[4,3]{1,0} %constant), dimensions={0,1}, mode=rotate, shifts={1,2}
+}
+
+)"
+},
 // concat
 {
 "Concat",
@@ -796,7 +808,7 @@ R"(HloModule R4F32OverlapSmall_module, entry_computation_layout={()->f32[4,5,1,1
 %ge_F32.v3 (lhs: f32[], rhs: f32[]) -> pred[] {
   %lhs = f32[] parameter(0)
   %rhs = f32[] parameter(1)
-  ROOT %greater-than-or-equal-to = pred[] compare(f32[] %lhs, f32[] %rhs), direction=GE, type=TOTALORDER
+  ROOT %greater-than-or-equal-to = pred[] compare(f32[] %lhs, f32[] %rhs), direction=GE, order=TOTAL
 }
 
 %add_F32.v3 (lhs.1: f32[], rhs.1: f32[]) -> f32[] {
@@ -1551,7 +1563,19 @@ R"(HloModule test, entry_computation_layout={(f32[100]{0})->u32[100]{0}}
 
 ENTRY %test (p: f32[100]) -> u32[100] {
   %p = f32[100]{0} parameter(0)
-  ROOT %root = u32[100]{0} bitcast-convert(f32[100]{0} %p), metadata={op_type="a" op_name="b" source_file="c" source_line=1 profile_type={1} deduplicated_name="d" scheduling_name="foo"}
+  ROOT %root = u32[100]{0} bitcast-convert(f32[100]{0} %p), metadata={op_type="a" op_name="b" source_file="c" source_line=1 profile_type={1} deduplicated_name="d" scheduling_name="foo" scheduler_cost_us=12.5 scheduler_cost_source="PGLE"}
+}
+
+)"
+},
+
+{
+"MetadataInfiniteSchedulerCost",
+R"(HloModule test, entry_computation_layout={(f32[100]{0})->u32[100]{0}}
+
+ENTRY %test (p: f32[100]) -> u32[100] {
+  %p = f32[100]{0} parameter(0)
+  ROOT %root = u32[100]{0} bitcast-convert(f32[100]{0} %p), metadata={scheduler_cost_us=inf scheduler_cost_source="SOL"}
 }
 
 )"
@@ -1577,8 +1601,21 @@ ENTRY %test (v1: f32[], v2: f32[3], v3: f32[2,3]) -> ((f32[], f32[3]), f32[2,3])
 R"(HloModule test, entry_computation_layout={(f32[])->f32[]}
 
 ENTRY %test (v1: f32[]) -> f32[] {
-  %v1 = f32[] parameter(0), origin={[synthetic_call]}
-  ROOT %add = f32[] add(f32[] %v1, f32[] %v1), origin={[synthetic_call]}
+  %v1 = f32[] parameter(0), origin={(),[""]}
+  ROOT %add = f32[] add(f32[] %v1, f32[] %v1), origin={(),[""]}
+}
+
+)"
+},
+
+{
+"OriginalValueWithCallHierarchy",
+R"(HloModule test, entry_computation_layout={(f32[], f32[3]{0})->(f32[], f32[3]{0})}
+
+ENTRY %test (v1: f32[], v2: f32[3]) -> (f32[], f32[3]) {
+  %v1 = f32[] parameter(0), origin={{"v1"},["call_result#$"]}
+  %v2 = f32[3]{0} parameter(1), origin={{"v2"},["w1#0/w2#1"]}
+  ROOT %tuple = (f32[], f32[3]{0}) tuple(f32[] %v1, f32[3]{0} %v2), origin={({"v1"}, {"v2"}),["w1#$"]}
 }
 
 )"
@@ -2496,6 +2533,64 @@ ENTRY CollectiveBroadcast {
   input = f32[128,32]{0,1} parameter(0)
   root = f32[1]{0} parameter(1)
   ROOT cb = f32[128,32]{0,1} collective-broadcast(input, root), replica_groups={{1,0},{2,3}}, has_dynamic_root=true
+}
+
+)",
+/*replica_count=*/4,
+},
+// collective-reduce
+{
+"CollectiveReduce",
+R"(HloModule CR, entry_computation_layout={(f32[8]{0})->f32[8]{0}}, replica_count=4
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY CR {
+  input = f32[8]{0} parameter(0)
+  ROOT cr = f32[8]{0} collective-reduce(input), replica_groups={{0,1},{2,3}}, has_dynamic_root=false, to_apply=add
+}
+
+)",
+/*replica_count=*/4,
+},
+// collective-reduce with channel_id and use_global_device_ids
+{
+"CollectiveReduceWithChannelId",
+R"(HloModule CR, entry_computation_layout={(f32[8]{0})->f32[8]{0}}, replica_count=2
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY CR {
+  input = f32[8]{0} parameter(0)
+  ROOT cr = f32[8]{0} collective-reduce(input), channel_id=1, replica_groups={{0,1}}, use_global_device_ids=true, has_dynamic_root=false, to_apply=add
+}
+
+)",
+/*replica_count=*/2,
+},
+// collective-reduce with has_dynamic_root (single data operand)
+{
+"CollectiveReduceDynamicRoot",
+R"(HloModule CR, entry_computation_layout={(f32[8]{0}, s32[1]{0})->f32[8]{0}}, replica_count=4
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY CR {
+  input = f32[8]{0} parameter(0)
+  root = s32[1]{0} parameter(1)
+  ROOT cr = f32[8]{0} collective-reduce(input, root), replica_groups={{0,1},{2,3}}, has_dynamic_root=true, to_apply=add
 }
 
 )",
@@ -3471,6 +3566,25 @@ ENTRY main {
   EXPECT_FALSE(result.ok());
 }
 
+TEST_F(HloParserTest, ScanOutputElementRankOutOfRange) {
+  const std::string original = R"(HloModule m
+body {
+  x = f32[2] parameter(0)
+  c = f32[] parameter(1)
+  ROOT t = (f32[], f32[]) tuple(c, c)
+}
+ENTRY main {
+  input = f32[2,4] parameter(0)
+  init = f32[] parameter(1)
+  ROOT scan = scan(input, init), dimensions={1}, num_carries=1, to_apply=body
+})";
+  EXPECT_THAT(
+      ParseAndReturnUnverifiedModule(original),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("scan dimension 1 is out of range for output element "
+                         "of rank 0")));
+}
+
 TEST_F(HloParserTest, RecvNonTupleShape) {
   const std::string original = R"(HloModule m
 ENTRY e {
@@ -3512,7 +3626,6 @@ ENTRY e {
   auto result = ParseAndReturnUnverifiedModule(original);
   EXPECT_FALSE(result.ok());
 }
-
 TEST_F(HloParserTest, ShardingDeviceCountExceedsTileAssignment) {
   const std::string original = R"(HloModule m
 ENTRY e {
@@ -3523,6 +3636,44 @@ ENTRY e {
   EXPECT_FALSE(result.ok());
   EXPECT_THAT(result.status().message(),
               HasSubstr("does not match the tile assignment size"));
+}
+
+TEST_F(HloParserTest, ShardingIotaSizeMismatchesTileAssignment) {
+  const std::string original = R"(HloModule m
+ENTRY e {
+  p = f32[4,4] parameter(0)
+  ROOT c = f32[4,4] copy(p), sharding={devices=[2,2]<=[16]}
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_FALSE(result.ok());
+  EXPECT_THAT(result.status().message(),
+              HasSubstr("does not match the tile assignment dimensions "
+                        "product"));
+}
+
+TEST_F(HloParserTest, ShardingLastTileDimsExceedsTileAssignmentRank) {
+  for (const char* sharding :
+       {"{devices=[2]0,1 last_tile_dims={manual, replicated}}",
+        "{devices=[2]<=[2] last_tile_dims={manual, replicated}}"}) {
+    auto result = ParseSharding(sharding);
+    EXPECT_FALSE(result.ok()) << sharding;
+    EXPECT_THAT(result.status().message(),
+                HasSubstr("but the tile assignment only has 1 dimensions"));
+  }
+}
+
+TEST_F(HloParserTest, CollectiveDeviceListIotaSizeMismatch) {
+  const std::string original = R"(HloModule m
+ENTRY e {
+  p = f32[8] parameter(0)
+  ROOT ag = f32[16] all-gather(p), dimensions={0},
+      replica_groups=[2,2]<=[16]
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_FALSE(result.ok());
+  EXPECT_THAT(result.status().message(),
+              HasSubstr("does not match the tile assignment dimensions "
+                        "product"));
 }
 
 TEST_F(HloParserTest, WindowRhsReversalWrongSize) {
@@ -3641,6 +3792,67 @@ ENTRY %configuration_test() -> s32[] {
                            ->entry_computation()
                            ->root_instruction()
                            ->raw_backend_config_string());
+}
+
+TEST_F(HloParserTest, CompareWithOrder) {
+  const std::string original = R"(HloModule CompareWithOrder
+ENTRY %entry(p0: f32[], p1: f32[]) -> pred[] {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %cmp = pred[] compare(f32[] %p0, f32[] %p1), direction=GT, order=TOTAL
+})";
+  auto result = ParseAndReturnVerifiedModule(original);
+  ASSERT_OK(result.status());
+  const HloInstruction* root =
+      result.value()->entry_computation()->root_instruction();
+  EXPECT_EQ(root->opcode(), HloOpcode::kCompare);
+  const auto* compare = static_cast<const HloCompareInstruction*>(root);
+  EXPECT_EQ(compare->direction(), ComparisonDirection::kGt);
+  EXPECT_EQ(compare->order(), ComparisonOrder::kTotal);
+}
+
+TEST_F(HloParserTest, CompareWithWeakOrder) {
+  const std::string original = R"(HloModule CompareWithWeakOrder
+ENTRY %entry(p0: f32[], p1: f32[]) -> pred[] {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %cmp = pred[] compare(f32[] %p0, f32[] %p1), direction=LT, order=WEAK
+})";
+  auto result = ParseAndReturnVerifiedModule(original);
+  ASSERT_OK(result.status());
+  const HloInstruction* root =
+      result.value()->entry_computation()->root_instruction();
+  EXPECT_EQ(root->opcode(), HloOpcode::kCompare);
+  const auto* compare = static_cast<const HloCompareInstruction*>(root);
+  EXPECT_EQ(compare->direction(), ComparisonDirection::kLt);
+  EXPECT_EQ(compare->order(), ComparisonOrder::kWeak);
+}
+
+TEST_F(HloParserTest, CompareBothTypeAndOrderFails) {
+  const std::string original = R"(HloModule CompareBothTypeAndOrderFails
+ENTRY %entry(p0: f32[], p1: f32[]) -> pred[] {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %cmp = pred[] compare(f32[] %p0, f32[] %p1), direction=GT, type=FLOAT, order=TOTAL
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(
+      result.status().message(),
+      "Cannot specify both 'type' and 'order' attributes on compare");
+}
+
+TEST_F(HloParserTest, CompareTotalOrderRejected) {
+  const std::string original = R"(HloModule CompareTotalOrderRejected
+ENTRY %entry(p0: f32[], p1: f32[]) -> pred[] {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  ROOT %cmp = pred[] compare(f32[] %p0, f32[] %p1), direction=GT, order=TOTALORDER
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(result.status().message(),
+                  "expects comparison order but sees: TOTALORDER");
 }
 
 TEST_F(HloParserTest, LiteralDimensionsError) {
@@ -3883,6 +4095,109 @@ ENTRY %ShortConstant.v4 () -> f32[67,89] {
   EXPECT_EQ(result.value()->ToString(HloPrintOptions()), original);
 }
 
+// Returns the literals of the entry computation's constants, in parse order.
+std::vector<Literal> EntryConstantLiterals(const HloModule& module) {
+  std::vector<Literal> literals;
+  for (const HloInstruction* instruction :
+       module.entry_computation()->instructions()) {
+    if (instruction->opcode() == HloOpcode::kConstant) {
+      literals.push_back(instruction->literal().Clone());
+    }
+  }
+  return literals;
+}
+
+std::vector<uint8_t> RawBytes(const Literal& literal) {
+  const auto* data = static_cast<const uint8_t*>(literal.untyped_data());
+  return std::vector<uint8_t>(data, data + literal.size_bytes());
+}
+
+constexpr absl::string_view kElidedConstantsModule = R"(
+HloModule elided_constants
+
+ENTRY main {
+  a = s32[4] constant({...})
+  b = s32[4] constant({...})
+  c = s8[3] constant({...})
+  d = s8[3] constant({...})
+  ROOT t = (s32[4], s32[4], s8[3], s8[3]) tuple(a, b, c, d)
+}
+)";
+
+TEST_F(HloParserTest, ElidedConstantsAreTheSameInEveryParse) {
+  ASSERT_OK_AND_ASSIGN(auto first,
+                       ParseAndReturnUnverifiedModule(kElidedConstantsModule));
+  ASSERT_OK_AND_ASSIGN(auto second,
+                       ParseAndReturnUnverifiedModule(kElidedConstantsModule));
+  const std::vector<Literal> literals = EntryConstantLiterals(*first);
+  ASSERT_EQ(literals.size(), 4);
+  // Elided constants of one module still differ, so CSE cannot merge them.
+  EXPECT_NE(literals[0], literals[1]);
+  EXPECT_NE(literals[2], literals[3]);
+  EXPECT_EQ(EntryConstantLiterals(*second), literals);
+}
+
+TEST_F(HloParserTest, ElidedConstantFillsTheBytesAfterItsLastWord) {
+  constexpr absl::string_view kHlo = R"(
+HloModule elided_constant_tails
+
+ENTRY main {
+  a = s32[2] constant({...})
+  b = s8[7] constant({...})
+  c = bf16[3] constant({...})
+  d = pred[5] constant({...})
+  ROOT t = (s32[2], s8[7], bf16[3], pred[5]) tuple(a, b, c, d)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(kHlo));
+  const std::vector<Literal> literals = EntryConstantLiterals(*module);
+  ASSERT_EQ(literals.size(), 4);
+  // Whole 32 bit words count 0, 1, 2, ... in host byte order. The bytes after
+  // the last whole word count 0, 1, 2, ... separately.
+  auto words_then_bytes = [](std::vector<uint32_t> words,
+                             std::vector<uint8_t> tail) {
+    std::vector<uint8_t> bytes(words.size() * sizeof(uint32_t));
+    std::memcpy(bytes.data(), words.data(), bytes.size());
+    bytes.insert(bytes.end(), tail.begin(), tail.end());
+    return bytes;
+  };
+  EXPECT_EQ(RawBytes(literals[0]), words_then_bytes({0, 1}, {}));
+  EXPECT_EQ(RawBytes(literals[1]), words_then_bytes({2}, {0, 1, 2}));
+  EXPECT_EQ(RawBytes(literals[2]), words_then_bytes({3}, {3, 4}));
+  // PRED keeps only the lowest bit of each byte: word 4 and byte 5 become 0
+  // and 1.
+  EXPECT_EQ(RawBytes(literals[3]), words_then_bytes({0}, {1}));
+}
+
+TEST_F(HloParserTest, ConcurrentParsesFillElidedConstantsAlike) {
+  ASSERT_OK_AND_ASSIGN(auto reference,
+                       ParseAndReturnUnverifiedModule(kElidedConstantsModule));
+  const std::vector<Literal> expected = EntryConstantLiterals(*reference);
+
+  constexpr int kNumThreads = 8;
+  constexpr int kParsesPerThread = 4;
+  std::vector<absl::StatusOr<std::unique_ptr<HloModule>>> modules(
+      kNumThreads * kParsesPerThread);
+  {
+    absl::Notification start;
+    tsl::thread::ThreadPool pool(tsl::Env::Default(), "parse", kNumThreads);
+    for (int t = 0; t < kNumThreads; ++t) {
+      pool.Schedule([&, t] {
+        start.WaitForNotification();
+        for (int i = 0; i < kParsesPerThread; ++i) {
+          modules[t * kParsesPerThread + i] =
+              ParseAndReturnUnverifiedModule(kElidedConstantsModule);
+        }
+      });
+    }
+    start.Notify();
+  }  // The pool's destructor waits for every parse.
+  for (const absl::StatusOr<std::unique_ptr<HloModule>>& module : modules) {
+    ASSERT_OK(module);
+    EXPECT_EQ(EntryConstantLiterals(**module), expected);
+  }
+}
+
 TEST_F(HloParserTest, NegativeNan) {
   const std::string original =
       R"(HloModule NegativeNan_module, entry_computation_layout={()->bf16[2]{0}}
@@ -3948,6 +4263,55 @@ ENTRY %NanPayload () -> f8e4m3b11fnuz[1] {
 )";
   ExpectHasSubstr(ParseAndReturnUnverifiedModule(original).status().message(),
                   "tries to set NaN payload 0x1");
+}
+
+TEST_F(HloParserTest, ComplexNanAndPayload) {
+  const std::string original =
+      R"(HloModule ComplexNan_module, entry_computation_layout={()->c64[3]{0}}
+
+ENTRY %ComplexNan () -> c64[3] {
+  ROOT %constant = c64[3]{0} constant({(nan, 2), (2, -nan), (-nan(0x123), nan(0x45))})
+}
+
+)";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_EQ(absl::OkStatus(), result.status());
+  EXPECT_EQ(result.value()->ToString(HloPrintOptions()), original);
+
+  const Literal& lit =
+      result.value()->entry_computation()->root_instruction()->literal();
+  auto elem0 = lit.Get<std::complex<float>>({0});
+  EXPECT_TRUE(std::isnan(elem0.real()));
+  EXPECT_EQ(elem0.imag(), 2.0f);
+  auto elem1 = lit.Get<std::complex<float>>({1});
+  EXPECT_EQ(elem1.real(), 2.0f);
+  EXPECT_TRUE(std::isnan(elem1.imag()));
+  EXPECT_TRUE(std::signbit(elem1.imag()));
+
+  const std::string original_c128 =
+      R"(HloModule Complex128Nan_module, entry_computation_layout={()->c128[2]{0}}
+
+ENTRY %Complex128Nan () -> c128[2] {
+  ROOT %constant = c128[2]{0} constant({(nan, 2), (2, -nan(0x123))})
+}
+
+)";
+  auto c128_result = ParseAndReturnUnverifiedModule(original_c128);
+  EXPECT_EQ(absl::OkStatus(), c128_result.status());
+  EXPECT_EQ(c128_result.value()->ToString(HloPrintOptions()), original_c128);
+}
+
+TEST_F(HloParserTest, InvalidComplexImagNanPayload) {
+  const std::string original =
+      R"(HloModule InvalidComplexImagNanPayload_module, entry_computation_layout={()->c64[1]{0}}
+
+ENTRY %NanPayload () -> c64[1] {
+  ROOT %constant = c64[1]{0} constant({(2, nan(0x800000))})
+}
+
+)";
+  ExpectHasSubstr(ParseAndReturnUnverifiedModule(original).status().message(),
+                  "tries to set NaN payload 0x800000");
 }
 
 TEST_F(HloParserTest, AttributesAnyOrder) {
@@ -4729,6 +5093,23 @@ TEST_F(HloParserTest, ParseNamedShardingSubAxesOpenDims) {
   EXPECT_EQ(sharding.ToString(/*include_metadata=*/true), original);
 }
 
+TEST_F(HloParserTest, ParseNamedShardingInvalidSubAxis) {
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=8], [{'a':(4611686018427387904)4}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("sub-axis pre_size * size overflows int64_t")));
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=4], [{'a':(6148914691236517206)3}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("sub-axis pre_size * size overflows int64_t")));
+  EXPECT_THAT(ParseSharding("{mesh['a'=4], [{'a':(0)2}]}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("sub-axis pre-size must be >= 1")));
+  EXPECT_THAT(ParseSharding("{mesh['a'=4], [{'a':(1)1}]}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("sub-axis size must be > 1")));
+}
+
 TEST_F(HloParserTest, ParseNamedShardingNonIotaMesh) {
   const std::string original =
       "{mesh['a'=2,'b'=4,'c'=4,'d'=2], device_ids=([4,16]T(1,0)), "
@@ -4742,6 +5123,54 @@ TEST_F(HloParserTest, ParseNamedShardingNonIotaMeshDeviceList) {
       "{mesh['x'=2,'y'=2], device_ids=(0,2,1,3), [{'x'}]}";
   ASSERT_OK_AND_ASSIGN(HloSharding sharding, ParseSharding(original));
   EXPECT_EQ(sharding.ToString(/*include_metadata=*/true), original);
+}
+
+TEST_F(HloParserTest, ParseNamedShardingInvalidMesh) {
+  // Iota device_ids with duplicate axis names.
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=2,'a'=2], device_ids=([2,2]T(1,0)), [{'a'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Mesh has duplicate axis names")));
+  // Iota device_ids with invalid permutation.
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=2,'b'=2], device_ids=([2,2]T(0,0)), [{'a'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("not unique")));
+  // Iota device_ids with mismatched reshape size.
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=2,'b'=2], device_ids=([2,3]T(1,0)), [{'a'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("must match expected")));
+  // Iota device_ids with negative axis sizes.
+  EXPECT_THAT(
+      ParseSharding("{mesh['a'=-2,'b'=-2], device_ids=([2,2]T(1,0)), [{'a'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("nonnegative")));
+  // Non-iota device_ids with invalid permutation, identity list, duplicate axis
+  // names, or zero-sized axis with overflowing trailing dims.
+  EXPECT_THAT(
+      ParseSharding("{mesh['x'=2,'y'=2], device_ids=(0,1,2,4), [{'x'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Device ids must be a permutation of")));
+  EXPECT_THAT(
+      ParseSharding("{mesh['x'=2,'y'=2], device_ids=(0,1,2,3), [{'x'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-iota device assignment has iota device id "
+                         "list")));
+  EXPECT_THAT(
+      ParseSharding("{mesh['x'=2,'x'=2], device_ids=(0,2,1,3), [{'x'}]}"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Mesh has duplicate axis names")));
+  EXPECT_THAT(ParseSharding(
+                  "{mesh['a'=0,'b'=4000000000,'c'=4000000000], device_ids=(), "
+                  "[{'a'}]}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Mesh axis size must be positive")));
+  // Simple iota mesh with duplicate axis names or non-positive axis size.
+  EXPECT_THAT(ParseSharding("{mesh['a'=2,'a'=2], [{'a'}]}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Mesh has duplicate axis names")));
+  EXPECT_THAT(ParseSharding("{mesh['a'=0,'b'=2], [{'a'}]}"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Mesh axis size must be positive")));
 }
 
 TEST_F(HloParserTest, ParseNamedShardingEmptyMeshReplicated) {
@@ -4762,10 +5191,16 @@ TEST_F(HloParserTest, ParseNamedShardingReplicatedAxes) {
   EXPECT_EQ(sharding.ToString(/*include_metadata=*/true), original);
 }
 
-TEST_F(HloParserTest, ParseNamedShardingMaximal) {
-  const std::string original = "{maximal_mesh[device_id=5]}";
+TEST_F(HloParserTest, ParseNamedShardingSingleDevice) {
+  const std::string original = "{single_device[device_id=5]}";
   ASSERT_OK_AND_ASSIGN(HloSharding sharding, ParseSharding(original));
   EXPECT_EQ(sharding.ToString(/*include_metadata=*/true), original);
+
+  // Backward compatibility: parsing maximal_mesh
+  ASSERT_OK_AND_ASSIGN(HloSharding sharding_maximal,
+                       ParseSharding("{maximal_mesh[device_id=5]}"));
+  EXPECT_EQ(sharding_maximal.ToString(/*include_metadata=*/true),
+            "{single_device[device_id=5]}");
 }
 
 TEST_F(HloParserTest, ParseNamedShardingWithSpecialCharacters) {
@@ -4834,7 +5269,7 @@ TEST_F(HloParserTest, ParseNamedShardingTuple) {
 TEST_F(HloParserTest, ParseMixedShardingTuple1) {
   const std::string original =
       "{{replicated}, {mesh['a'=2,'b'=4], replicated}, {maximal device=5}, "
-      "{maximal_mesh[device_id=5]}}";
+      "{single_device[device_id=5]}}";
   ASSERT_OK_AND_ASSIGN(HloSharding sharding, ParseSharding(original));
 
   EXPECT_EQ(sharding.ToString(/*include_metadata=*/true), original);
@@ -4983,12 +5418,16 @@ TEST_F(HloParserTest, ParseReplicaGroupsV3) {
   EXPECT_EQ("{{0,1},{2,3}}", ReplicaGroupsToString(replica_groups));
 }
 
-TEST_F(HloParserTest, ParseReplicaGroupsMaximalMesh) {
-  const std::string original = "maximal_mesh[device_id=1] {}";
-  auto status = ParseReplicaGroupsOnly(original).status();
+TEST_F(HloParserTest, ParseReplicaGroupsSingleDevice) {
+  const std::string original = "single_device[device_id=1] {}";
   ASSERT_OK_AND_ASSIGN(std::vector<ReplicaGroup> replica_groups,
                        ParseReplicaGroupsOnly(original));
   EXPECT_EQ("{{1}}", ReplicaGroupsToString(replica_groups));
+
+  // Backward compatibility: parsing maximal_mesh
+  ASSERT_OK_AND_ASSIGN(std::vector<ReplicaGroup> replica_groups_maximal,
+                       ParseReplicaGroupsOnly("maximal_mesh[device_id=1] {}"));
+  EXPECT_EQ("{{1}}", ReplicaGroupsToString(replica_groups_maximal));
 }
 
 TEST_F(HloParserTest, ParseDynamicReshapeMissingOperands) {
@@ -5002,6 +5441,68 @@ ENTRY %test_entry () -> f32[10,20] {
   EXPECT_FALSE(status.ok());
   EXPECT_THAT(status.message(),
               HasSubstr("DynamicReshape requires at least one operand."));
+}
+
+TEST_F(HloParserTest, ParseReshapeElementCountMismatch) {
+  // Regression test for https://github.com/openxla/xla/issues/46955: this
+  // used to crash on a fatal CHECK instead of returning a parse error.
+  const std::string original = R"(
+HloModule test_module
+ENTRY %test_entry {
+  %a = f32[4,8] parameter(0)
+  ROOT %result = f32[31] reshape(%a)
+}
+)";
+  auto status = ParseAndReturnUnverifiedModule(original).status();
+  EXPECT_FALSE(status.ok());
+  EXPECT_THAT(status.message(),
+              HasSubstr("expects the same number of elements in result shape "
+                        "f32[31] and operand shape f32[4,8]"));
+}
+
+TEST_F(HloParserTest, ParseDynamicReshapeElementCountMismatch) {
+  const std::string original = R"(
+HloModule test_module
+ENTRY %test_entry {
+  %a = f32[4,<=8] parameter(0)
+  %size = s32[] parameter(1)
+  ROOT %result = f32[4,<=7] dynamic-reshape(%a, %size, %size)
+}
+)";
+  auto status = ParseAndReturnUnverifiedModule(original).status();
+  EXPECT_FALSE(status.ok());
+  EXPECT_THAT(status.message(),
+              HasSubstr("expects the same number of elements in result shape "
+                        "f32[4,<=7] and operand shape f32[4,<=8]"));
+}
+
+TEST_F(HloParserTest, ParseDynamicReshapeDimSizeOperandCountMismatch) {
+  const std::string original = R"(
+HloModule test_module
+ENTRY %test_entry {
+  %a = f32[4,<=8] parameter(0)
+  %size = s32[] parameter(1)
+  ROOT %result = f32[4,<=8] dynamic-reshape(%a, %size)
+}
+)";
+  auto status = ParseAndReturnUnverifiedModule(original).status();
+  EXPECT_FALSE(status.ok());
+  EXPECT_THAT(status.message(),
+              HasSubstr("expects one dim size operand per result dimension; "
+                        "got 1 for 2 result dimensions"));
+}
+
+TEST_F(HloParserTest, ParseReshapeUnboundedDynamicOperandStillParses) {
+  // An unbounded dynamic operand exempts the element-count check, matching
+  // HloInstruction::CreateReshape and CreateFromProto.
+  const std::string original = R"(
+HloModule test_module
+ENTRY %test_entry {
+  %a = f32[?] parameter(0)
+  ROOT %result = f32[3] reshape(%a)
+}
+)";
+  EXPECT_OK(ParseAndReturnUnverifiedModule(original).status());
 }
 
 TEST_F(HloParserTest, ParseCollectiveDeviceListV1) {
@@ -5097,6 +5598,21 @@ TEST(HloParserSingleOpTest, SingleOpNoNames) {
   ASSERT_NE(computation, nullptr);
   EXPECT_THAT(computation->root_instruction(),
               GmockMatch(m::Multiply(m::Parameter(0), m::Parameter(1))));
+}
+
+TEST(HloParserSingleOpTest, SingleOpWithControlPredecessors) {
+  const std::string text =
+      "%multiply = f32[2,4]{1,0} multiply(f32[2,4]{1,0} %broadcast, "
+      "f32[2,4]{1,0} %x), control-predecessors={%control_pred, %x}";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(text));
+  const HloComputation* computation = module->entry_computation();
+  ASSERT_NE(computation, nullptr);
+  const HloInstruction* root = computation->root_instruction();
+  EXPECT_THAT(root, GmockMatch(m::Multiply(m::Parameter(0), m::Parameter(1))));
+  ASSERT_EQ(root->control_predecessors().size(), 2);
+  EXPECT_EQ(root->control_predecessors()[0]->name(), "control_pred");
+  EXPECT_EQ(root->control_predecessors()[1]->name(), "x");
 }
 
 TEST(HloParserSingleOpTest, SkipStackFrameIndex) {
@@ -5602,6 +6118,16 @@ TEST_F(HloParserTest, ParseShapeStringWithTilingLayout) {
   expected = ShapeUtil::MakeShapeWithDenseLayout(
       BF16, {123, 456, 789}, {2, 1, 0},
       {Tile({2, Tile::kCombineDimension, 128}), Tile({2, 1})});
+  EXPECT_EQ(expected, actual)
+      << "expected: " << ShapeUtil::HumanStringWithLayout(expected)
+      << "actual:   " << ShapeUtil::HumanStringWithLayout(actual);
+
+  // Tile with matching dimension ('d').
+  shape_string = "bf16[123,456]{1,0:T(d,128)(2,1)}";
+  ASSERT_OK_AND_ASSIGN(actual, ParseShape(shape_string));
+  expected = ShapeUtil::MakeShapeWithDenseLayout(
+      BF16, {123, 456}, {1, 0},
+      {Tile({Tile::kMatchDimension, 128}), Tile({2, 1})});
   EXPECT_EQ(expected, actual)
       << "expected: " << ShapeUtil::HumanStringWithLayout(expected)
       << "actual:   " << ShapeUtil::HumanStringWithLayout(actual);
@@ -6287,6 +6813,42 @@ ENTRY %main {
             module->ToString(fp_options));
 }
 
+// In the full form that HLO dumps print, the wrapped instruction of an async op
+// is parsed with its own attributes, and the async ops' attributes do not leak
+// onto it. That includes an async start's tuple shaped origin, which does not
+// fit the wrapped instruction's shape.
+TEST_F(HloParserTest, FullFormAsyncOpsKeepWrappedInstructionAttributes) {
+  constexpr absl::string_view kHlo = R"(
+HloModule module
+
+%async_wrapped () -> token[] {
+  ROOT %bar = token[] custom-call(), custom_call_target="Barrier", metadata={op_name="bar"}, backend_config={"wrapped":1}, frontend_attributes={inner="1"}
+}
+
+ENTRY %main () -> token[] {
+  %start = ((), token[], s32[]) async-start(), calls=%async_wrapped, metadata={op_name="start"}, backend_config={"start":1}, frontend_attributes={outer="1"}, origin={((), {}, {"start" {2}})}
+  ROOT %done = token[] async-done(((), token[], s32[]) %start), backend_config={"done":1}, frontend_attributes={outer="2"}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* wrapped = module->entry_computation()
+                                      ->root_instruction()
+                                      ->async_wrapped_instruction();
+  EXPECT_EQ(wrapped->raw_backend_config_string(), R"({"wrapped":1})");
+  EXPECT_EQ(wrapped->metadata().op_name(), "bar");
+  EXPECT_THAT(wrapped->frontend_attributes().map(),
+              ::testing::UnorderedElementsAre(::testing::Pair("inner", "1")));
+  EXPECT_EQ(wrapped->original_value(), nullptr);
+
+  const HloPrintOptions options =
+      HloPrintOptions().set_syntax_sugar_async_ops(false);
+  const std::string printed = module->ToString(options);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> reparsed,
+                       ParseAndReturnVerifiedModule(printed));
+  EXPECT_EQ(reparsed->ToString(options), printed);
+}
+
 TEST_F(HloParserTest, LexesAsJsonDict) {
   EXPECT_TRUE(LexesAsJsonDict("{}"));
   EXPECT_TRUE(LexesAsJsonDict("{abc: 123}"));
@@ -6433,12 +6995,7 @@ ENTRY AsyncStartAndAsyncDone {
   ROOT async-done = f32[2,3] custom-call-done(tuple)
 }
   )";
-  EXPECT_THAT(
-      ParseAndReturnUnverifiedModule(hlo_string).status(),
-      absl_testing::StatusIs(tsl::error::INVALID_ARGUMENT,
-                             HasSubstr("AsyncUpdate and AsyncDone expect an "
-                                       "asynchronous operation as their first "
-                                       "operand.")));
+  EXPECT_OK(ParseAndReturnUnverifiedModule(hlo_string).status());
 }
 
 TEST_F(HloParserTest, AsyncUpdateAndAsyncDoneNoAsyncStart) {
@@ -6453,11 +7010,7 @@ ENTRY AsyncStartAndAsyncDone {
   ROOT async-done = f32[2,3] custom-call-done(tuple)
 }
   )";
-  EXPECT_THAT(ParseAndReturnUnverifiedModule(hlo_string).status(),
-              absl_testing::StatusIs(
-                  tsl::error::INVALID_ARGUMENT,
-                  HasSubstr("AsyncUpdate and AsyncDone expect an asynchronous "
-                            "operation as their first operand.")));
+  EXPECT_OK(ParseAndReturnUnverifiedModule(hlo_string).status());
 }
 
 TEST_F(HloParserTest, AsyncUpdateZeroOperandsRejected) {
@@ -6502,6 +7055,84 @@ ENTRY AsyncDoneZeroOperandsRejected {
       absl_testing::StatusIs(tsl::error::INVALID_ARGUMENT,
                              HasSubstr("No operand found for AsyncUpdate and "
                                        "AsyncDone")));
+}
+
+TEST_F(HloParserTest, AsyncDoneAsOperandToAsyncUpdateRejected) {
+  const char* const hlo_string = R"(
+HloModule Module
+
+async_computation {
+  p0 = f32[2,3] parameter(0)
+  ROOT custom-call = f32[3,2] custom-call(p0), custom_call_target="foo"
+}
+
+ENTRY AsyncDoneAsOperandToAsyncUpdateRejected {
+  p0 = f32[2,3] parameter(0)
+  async-start = ((f32[2,3]), f32[3,2], s32[]) async-start(p0), calls=async_computation
+  async-done = f32[3,2] async-done(async-start)
+  ROOT async-update = ((f32[2,3]), f32[3,2], s32[]) async-update(async-done)
+}
+  )";
+  EXPECT_THAT(
+      ParseAndReturnUnverifiedModule(hlo_string).status(),
+      absl_testing::StatusIs(
+          tsl::error::INVALID_ARGUMENT,
+          HasSubstr(
+              "AsyncUpdate and AsyncDone cannot have AsyncDone as operand.")));
+}
+
+TEST_F(HloParserTest, AsyncDoneAsOperandToAsyncDoneRejected) {
+  const char* const hlo_string = R"(
+HloModule Module
+
+async_computation {
+  p0 = f32[2,3] parameter(0)
+  ROOT custom-call = f32[3,2] custom-call(p0), custom_call_target="foo"
+}
+
+ENTRY AsyncDoneAsOperandToAsyncDoneRejected {
+  p0 = f32[2,3] parameter(0)
+  async-start = ((f32[2,3]), f32[3,2], s32[]) async-start(p0), calls=async_computation
+  async-done.0 = f32[3,2] async-done(async-start)
+  ROOT async-done.1 = f32[3,2] async-done(async-done.0)
+}
+  )";
+  EXPECT_THAT(
+      ParseAndReturnUnverifiedModule(hlo_string).status(),
+      absl_testing::StatusIs(
+          tsl::error::INVALID_ARGUMENT,
+          HasSubstr(
+              "AsyncUpdate and AsyncDone cannot have AsyncDone as operand.")));
+}
+
+TEST_F(HloParserTest, AsyncDoneWithTransparentIntermediaries) {
+  const char* const hlo_string = R"(
+HloModule Module
+
+async_computation {
+  p0 = f32[2,3] parameter(0)
+  ROOT custom-call = f32[3,2] custom-call(p0), custom_call_target="foo"
+}
+
+ENTRY AsyncDoneWithTransparentIntermediaries {
+  p0 = f32[2,3] parameter(0)
+  async-start = ((f32[2,3]), f32[3,2], s32[]) async-start(p0), calls=async_computation
+  barrier = ((f32[2,3]), f32[3,2], s32[]) opt-barrier(async-start)
+  tup = (((f32[2,3]), f32[3,2], s32[])) tuple(barrier)
+  gte = ((f32[2,3]), f32[3,2], s32[]) get-tuple-element(tup), index=0
+  copy = ((f32[2,3]), f32[3,2], s32[]) copy(gte)
+  ROOT async-done = f32[3,2] async-done(copy)
+}
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(hlo_string));
+  HloInstruction* done = module->entry_computation()->root_instruction();
+  EXPECT_EQ(done->opcode(), HloOpcode::kAsyncDone);
+  const HloInstruction* producer =
+      hlo_instruction_utils::async::FindAsyncProducer(done->operand(0));
+  ASSERT_NE(producer, nullptr);
+  EXPECT_EQ(producer->opcode(), HloOpcode::kAsyncStart);
+  EXPECT_EQ(hlo_instruction_utils::async::FindAsyncStart(done), producer);
 }
 
 TEST_F(HloParserTest, AsyncUpdateWithSyntaxSugarWrongOp) {
@@ -6557,11 +7188,7 @@ ENTRY %Entry (p0: f32[10]) -> f32[20] {
   ROOT %async-done.1 = f32[20]{0} async-done(((f32[10]{0}), f32[20]{0}, s32[]) %async-start.1)
 }
   )";
-  EXPECT_THAT(
-      ParseAndReturnUnverifiedModule(hlo_string).status(),
-      absl_testing::StatusIs(tsl::error::INVALID_ARGUMENT,
-                             HasSubstr("Computation async_wrapped is called by "
-                                       "more than one async op")));
+  EXPECT_OK(ParseAndReturnVerifiedModule(hlo_string).status());
 }
 
 TEST_F(HloParserTest, AsyncUpdateWrongComputation) {
@@ -6791,6 +7418,33 @@ ENTRY %test {
 
   ExpectHasSubstr(module->ToString(HloPrintOptions::ShortParsable()),
                   "origin={(({}, {\"v2\"}), {\"v3\"})}");
+}
+
+TEST_F(HloParserTest, OriginalValueWithCallHierarchy) {
+  const std::string hlo_string = R"(HloModule test
+
+ENTRY %test {
+  %a = f32[2,10]{1,0} parameter(0), origin={{"a"},["call_result#$"]}
+  ROOT %v = abs(%a), origin={{"v"},["w1#*/w2#$"]}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo_string));
+
+  ExpectHasSubstr(module->ToString(HloPrintOptions::ShortParsable()),
+                  "origin={{\"a\"},[\"call_result#$\"]}");
+  ExpectHasSubstr(module->ToString(HloPrintOptions::ShortParsable()),
+                  "origin={{\"v\"},[\"w1#*/w2#$\"]}");
+
+  const HloInstruction* a =
+      module->entry_computation()->parameter_instruction(0);
+  ASSERT_NE(a->original_value(), nullptr);
+  ASSERT_TRUE(a->original_value()->call_hierarchy().has_value());
+  EXPECT_EQ(*a->original_value()->call_hierarchy(), "call_result#$");
+
+  const HloInstruction* v = module->entry_computation()->root_instruction();
+  ASSERT_NE(v->original_value(), nullptr);
+  ASSERT_TRUE(v->original_value()->call_hierarchy().has_value());
+  EXPECT_EQ(*v->original_value()->call_hierarchy(), "w1#*/w2#$");
 }
 
 TEST_F(HloParserTest, DeduplicateOriginalValues) {
@@ -7101,6 +7755,161 @@ TEST_F(HloParserTest, SparsityConfig_Both) {
   EXPECT_EQ(config.rhs().num_non_zero(), 3);
   EXPECT_EQ(config.rhs().dimension(), 0);
   EXPECT_EQ(config.rhs().stride(), 1);
+}
+
+TEST_F(HloParserTest, BlockScalingConfig_RHSOnly) {
+  const char* const hlo_string = R"(
+  HloModule BlockScalingConfigModule
+  ENTRY BlockScalingConfig {
+    %input = f32[1,2] parameter(0)
+    %filter = f32[2,2] parameter(1)
+    %scale = f32[2,1] parameter(2)
+    ROOT %convolution = f32[1,2] convolution(%input, %filter, %scale), dim_labels=bf_io->bf,
+      block_scaling_config={rhs={scale_idx=2 strides=1x4 steps=1x1}}
+  }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo_string));
+  auto* conv = module->entry_computation()->root_instruction();
+  auto config = conv->block_scaling_config();
+  EXPECT_EQ(config.rhs().scale_idx(), 2);
+  EXPECT_THAT(config.rhs().strides(), ::testing::ElementsAre(1, 4));
+  EXPECT_THAT(config.rhs().steps(), ::testing::ElementsAre(1, 1));
+}
+
+TEST_F(HloParserTest, BlockScalingConfig_Both) {
+  const char* const hlo_string = R"(
+  HloModule BlockScalingConfigModule
+  ENTRY BlockScalingConfig {
+    %input = f32[1,2] parameter(0)
+    %filter = f32[2,2] parameter(1)
+    %lhs_scale = f32[1,1] parameter(2)
+    %rhs_scale = f32[2,1] parameter(3)
+    ROOT %convolution = f32[1,2] convolution(%input, %filter, %lhs_scale, %rhs_scale), dim_labels=bf_io->bf,
+      block_scaling_config={lhs={scale_idx=2 strides=1x4 steps=1x1} rhs={scale_idx=3 strides=1x4 steps=1x1}}
+  }
+  )";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo_string));
+  auto* conv = module->entry_computation()->root_instruction();
+  auto config = conv->block_scaling_config();
+  EXPECT_EQ(config.lhs().scale_idx(), 2);
+  EXPECT_THAT(config.lhs().strides(), ::testing::ElementsAre(1, 4));
+  EXPECT_THAT(config.lhs().steps(), ::testing::ElementsAre(1, 1));
+  EXPECT_EQ(config.rhs().scale_idx(), 3);
+  EXPECT_THAT(config.rhs().strides(), ::testing::ElementsAre(1, 4));
+  EXPECT_THAT(config.rhs().steps(), ::testing::ElementsAre(1, 1));
+}
+
+TEST_F(HloParserTest, BlockScalingConfig_RoundTrip) {
+  const char* const hlo_string = R"(
+HloModule BlockScalingConfigModule
+ENTRY BlockScalingConfig {
+  %input = f32[1,2] parameter(0)
+  %filter = f32[2,2] parameter(1)
+  %lhs_scale = f32[1,1] parameter(2)
+  %rhs_scale = f32[2,1] parameter(3)
+  ROOT %convolution = f32[1,2] convolution(%input, %filter, %lhs_scale, %rhs_scale), window={size=1x1}, dim_labels=bf_io->bf, block_scaling_config={lhs={scale_idx=2 zero_idx=3 strides=1x4 steps=1x1} rhs={scale_idx=3 strides=1x4 steps=1x1}}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo_string));
+  auto config_before =
+      module->entry_computation()->root_instruction()->block_scaling_config();
+  std::string printed = module->ToString();
+  ASSERT_OK_AND_ASSIGN(auto parsed_module,
+                       ParseAndReturnUnverifiedModule(printed));
+  auto config_after = parsed_module->entry_computation()
+                          ->root_instruction()
+                          ->block_scaling_config();
+  EXPECT_EQ(config_after.DebugString(), config_before.DebugString());
+}
+
+TEST_F(HloParserTest, DotBlockScalingAndSparsityConfig_RoundTrip) {
+  const char* const hlo_string = R"(
+HloModule DotBlockScalingConfigModule
+ENTRY DotBlockScalingConfig {
+  %lhs = bf16[64,64] parameter(0)
+  %rhs = bf16[128,64] parameter(1)
+  %lhs_scale = f8e8m0fnu[64,2] parameter(2)
+  %lhs_indices = s8[64,16] parameter(3)
+  ROOT %dot = bf16[64,64] dot(%lhs, %rhs, %lhs_scale, %lhs_indices),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    sparsity_config={lhs={sparsity=2x4 dimension=1 stride=1 idx=3}},
+    block_scaling_config={lhs={scale_idx=2 strides=1x32 steps=1x1}}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo_string));
+  auto* dot_before = module->entry_computation()->root_instruction();
+  auto bs_before = dot_before->block_scaling_config();
+  auto sp_before = dot_before->sparsity_config();
+  std::string printed = module->ToString();
+  ASSERT_OK_AND_ASSIGN(auto parsed_module,
+                       ParseAndReturnUnverifiedModule(printed));
+  auto* dot_after = parsed_module->entry_computation()->root_instruction();
+  EXPECT_EQ(dot_after->block_scaling_config().DebugString(),
+            bs_before.DebugString());
+  EXPECT_EQ(dot_after->sparsity_config().DebugString(),
+            sp_before.DebugString());
+}
+
+TEST_F(HloParserTest, DotGeneralRoundTrip) {
+  const char* const hlo_string =
+      R"(HloModule DotGeneralModule, entry_computation_layout={(f8e4m3fn[128,256]{1,0}, f8e4m3fn[64,128]{1,0}, f8e8m0fnu[128,8]{1,0}, f8e8m0fnu[8,128]{1,0}, u8[64,128]{1,0})->f32[128,128]{1,0}}
+
+ENTRY %main (lhs: f8e4m3fn[128,256], rhs: f8e4m3fn[64,128], lhs_scale: f8e8m0fnu[128,8], rhs_scale: f8e8m0fnu[8,128], rhs_indices: u8[64,128]) -> f32[128,128] {
+  %lhs = f8e4m3fn[128,256]{1,0} parameter(0)
+  %rhs = f8e4m3fn[64,128]{1,0} parameter(1)
+  %lhs_scale = f8e8m0fnu[128,8]{1,0} parameter(2)
+  %rhs_scale = f8e8m0fnu[8,128]{1,0} parameter(3)
+  %rhs_indices = u8[64,128]{1,0} parameter(4)
+  ROOT %dot-general = f32[128,128]{1,0} dot-general(%lhs, %rhs, %lhs_scale, %rhs_scale, %rhs_indices), lhs_contracting_dims={1}, rhs_contracting_dims={0}, operand_precision={high,high}, sparsity_config={rhs={sparsity=1x4 dimension=0 stride=1 idx=4}}, block_scaling_config={lhs={scale_idx=2 strides=0x128 steps=0x8 block_sizes=1x32} rhs={scale_idx=3 strides=128x0 steps=8x0}}
+}
+
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kDotGeneral);
+  EXPECT_EQ(root->operand_count(), 5);
+  EXPECT_EQ(root->precision_config().operand_precision_size(), 2);
+  EXPECT_EQ(root->sparsity_config().rhs().idx(), 4);
+  EXPECT_EQ(root->block_scaling_config().lhs().scale_idx(), 2);
+  EXPECT_EQ(root->block_scaling_config().rhs().scale_idx(), 3);
+  EXPECT_THAT(root->block_scaling_config().lhs().block_sizes(),
+              ::testing::ElementsAre(1, 32));
+  EXPECT_EQ(module->ToString(), hlo_string);
+
+  // The proto form carries the same configs.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> from_proto,
+      HloModule::CreateFromProto(module->ToProto(), module->config()));
+  EXPECT_EQ(from_proto->ToString(), hlo_string);
+}
+
+TEST_F(HloParserTest, DotGeneralScaleSubdimensionsRoundTrip) {
+  const char* const hlo_string =
+      R"(HloModule DotGeneralScaleSubdims, entry_computation_layout={(f8e4m3fn[2,100,100]{2,1,0}, f8e4m3fn[2,100,256]{2,0,1}, f8e8m0fnu[1,1,32,4,4]{4,3,2,1,0}, f8e8m0fnu[2,2,1,32,4,4]{5,4,3,2,1,0})->bf16[2,100,256]{2,1,0}}
+
+ENTRY %main (lhs: f8e4m3fn[2,100,100], rhs: f8e4m3fn[2,100,256], lhs_scale: f8e8m0fnu[1,1,32,4,4], rhs_scale: f8e8m0fnu[2,2,1,32,4,4]) -> bf16[2,100,256] {
+  %lhs = f8e4m3fn[2,100,100]{2,1,0} parameter(0)
+  %rhs = f8e4m3fn[2,100,256]{2,0,1} parameter(1)
+  %lhs_scale = f8e8m0fnu[1,1,32,4,4]{4,3,2,1,0} parameter(2)
+  %rhs_scale = f8e8m0fnu[2,2,1,32,4,4]{5,4,3,2,1,0} parameter(3)
+  ROOT %dot-general = bf16[2,100,256]{2,1,0} dot-general(%lhs, %rhs, %lhs_scale, %rhs_scale), lhs_batch_dims={0}, lhs_contracting_dims={2}, rhs_batch_dims={0}, rhs_contracting_dims={1}, block_scaling_config={lhs={scale_idx=2 block_sizes=2x1x32 scale_subdimensions={{},{0,3,2},{1,4}}} rhs={scale_idx=3 block_sizes=1x32x1 scale_subdimensions={{0},{2,5},{1,4,3}}}}
+}
+
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const auto& lhs_subdims =
+      root->block_scaling_config().lhs().scale_subdimensions();
+  ASSERT_EQ(lhs_subdims.size(), 3);
+  EXPECT_THAT(lhs_subdims[0].dimensions(), ::testing::IsEmpty());
+  EXPECT_THAT(lhs_subdims[1].dimensions(), ::testing::ElementsAre(0, 3, 2));
+  EXPECT_THAT(lhs_subdims[2].dimensions(), ::testing::ElementsAre(1, 4));
+  EXPECT_EQ(module->ToString(), hlo_string);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> from_proto,
+      HloModule::CreateFromProto(module->ToProto(), module->config()));
+  EXPECT_EQ(from_proto->ToString(), hlo_string);
 }
 
 TEST_F(HloParserTest, DesugarParsingTest_DotStart) {
@@ -7580,6 +8389,39 @@ ENTRY main {
   EXPECT_EQ(called_computation->root_instruction()->operand_count(), 2);
 }
 
+TEST_F(HloParserTest, DesugarParsingTest_CallStart_InvalidToApply) {
+  // The braces open a nested computation, and `%nope` is not a valid
+  // instruction inside it.
+  const char* const hlo = R"(
+HloModule test
+
+ENTRY main {
+  call-start = ((), (), s32[]) call-start(), to_apply={%nope}
+  ROOT call-done = s32[] call-done(call-start)
+}
+  )";
+  auto module_or_status = ParseAndReturnUnverifiedModule(hlo);
+  EXPECT_FALSE(module_or_status.ok());
+  EXPECT_THAT(module_or_status.status().message(),
+              HasSubstr("expects '=' in instruction"));
+}
+
+TEST_F(HloParserTest, DesugarParsingTest_CustomCallStart_MissingTarget) {
+  const char* const hlo = R"(
+HloModule test
+
+ENTRY main {
+  cc-start = ((), (), s32[]) custom-call-start()
+  ROOT cc-done = s32[] custom-call-done(cc-start)
+}
+  )";
+  auto module_or_status = ParseAndReturnUnverifiedModule(hlo);
+  EXPECT_FALSE(module_or_status.ok());
+  EXPECT_THAT(
+      module_or_status.status().message(),
+      HasSubstr("attribute custom_call_target is expected but not seen"));
+}
+
 TEST_F(HloParserTest,
        DesugarParsingTest_CallStart_RootShape_CallDone_Mismatch) {
   const char* const hlo = R"(
@@ -7604,6 +8446,64 @@ ENTRY main {
   // shape of async-done.
   EXPECT_EQ(async_wrapped_computation->root_instruction()->shape().ToString(),
             "f32[64]");
+}
+
+TEST_F(HloParserTest,
+       DesugarParsingTest_CallStart_LayoutSyncFromCalledComputation) {
+  const char* const hlo = R"(
+HloModule main
+
+comp {
+  ROOT root = f32[16,8]{1,0} parameter(0)
+}
+
+ENTRY main {
+  arg.0 = f32[16,8]{0,1} parameter(0)
+  call-start = ((f32[16,8]{0,1}), f32[16,8]{0,1}, s32[]) call-start(arg.0), async_execution_thread="thread", to_apply=comp
+  call-update = ((f32[16,8]{0,1}), f32[16,8]{0,1}, s32[]) call-update(call-start)
+  ROOT call-done = f32[16,8]{0,1} call-done(call-update)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo));
+  HloInstruction* async_done = module->entry_computation()->root_instruction();
+  HloComputation* async_wrapped = async_done->async_wrapped_computation();
+  ASSERT_NE(async_wrapped, nullptr);
+  // Parameters and root of the async-wrapped computation must synchronize their
+  // layouts with the called computation `comp` ({1,0}), even if call-start
+  // initially specified a different layout ({0,1}).
+  EXPECT_EQ(async_wrapped->parameter_instruction(0)->shape().ToString(
+                /*print_layout=*/true),
+            "f32[16,8]{1,0}");
+  EXPECT_EQ(async_wrapped->root_instruction()->shape().ToString(
+                /*print_layout=*/true),
+            "f32[16,8]{1,0}");
+}
+
+TEST_F(HloParserTest,
+       DesugarParsingTest_FusionStart_LayoutSyncFromFusedComputation) {
+  const char* const hlo = R"(
+HloModule main
+
+ENTRY main {
+  arg.0 = f32[16,8]{0,1} parameter(0)
+  fusion-start = ((f32[16,8]{0,1}), f32[16,8]{0,1}, s32[]) fusion-start(arg.0), kind=kLoop, calls={
+    p0 = f32[16,8]{1,0} parameter(0)
+    ROOT root = f32[16,8]{1,0} negate(p0)
+  }
+  fusion-update = ((f32[16,8]{0,1}), f32[16,8]{0,1}, s32[]) fusion-update(fusion-start)
+  ROOT fusion-done = f32[16,8]{0,1} fusion-done(fusion-update)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo));
+  HloInstruction* async_done = module->entry_computation()->root_instruction();
+  HloComputation* async_wrapped = async_done->async_wrapped_computation();
+  ASSERT_NE(async_wrapped, nullptr);
+  EXPECT_EQ(async_wrapped->parameter_instruction(0)->shape().ToString(
+                /*print_layout=*/true),
+            "f32[16,8]{1,0}");
+  EXPECT_EQ(async_wrapped->root_instruction()->shape().ToString(
+                /*print_layout=*/true),
+            "f32[16,8]{1,0}");
 }
 
 TEST_F(HloParserTest, DeeplyNestedOperandsExceedsRecursionLimit) {
@@ -7994,5 +8894,563 @@ ENTRY Entry {
       ShapeUtil::MakeTupleShape(
           {ShapeUtil::MakeShape(F32, {3}), ShapeUtil::MakeShape(F32, {3})})));
 }
+TEST_F(HloParserTest, LoopCrossingAsync) {
+  const char* const hlo_string = R"(
+HloModule LoopCrossingAsync
+
+async_computation {
+  p = f32[1024] parameter(0)
+  ROOT custom-call = f32[1024] custom-call(p), custom_call_target="foo"
+}
+
+while_cond {
+  param = (s32[], ((f32[1024]), f32[1024], s32[])) parameter(0)
+  count = s32[] get-tuple-element(param), index=0
+  limit = s32[] constant(10)
+  ROOT cmp = pred[] compare(count, limit), direction=LT
+}
+
+while_body {
+  param = (s32[], ((f32[1024]), f32[1024], s32[])) parameter(0)
+  count = s32[] get-tuple-element(param), index=0
+  one = s32[] constant(1)
+  new_count = s32[] add(count, one)
+  
+  async_state = ((f32[1024]), f32[1024], s32[]) get-tuple-element(param), index=1
+  
+  async_update = ((f32[1024]), f32[1024], s32[]) async-update(async_state), calls=async_computation
+  
+  ROOT body_root = (s32[], ((f32[1024]), f32[1024], s32[])) tuple(new_count, async_update)
+}
+
+ENTRY main {
+  p0 = f32[1024] parameter(0)
+  async-start = ((f32[1024]), f32[1024], s32[]) async-start(p0), calls=async_computation
+  
+  start_count = s32[] constant(0)
+  iter_init = (s32[], ((f32[1024]), f32[1024], s32[])) tuple(start_count, async-start)
+  
+  while_loop = (s32[], ((f32[1024]), f32[1024], s32[])) while(iter_init), condition=while_cond, body=while_body
+  
+  final_async_state = ((f32[1024]), f32[1024], s32[]) get-tuple-element(while_loop), index=1
+  
+  ROOT async-done = f32[1024] async-done(final_async_state), calls=async_computation
+}
+  )";
+  HloModuleConfig config;
+  config.set_content_aware_computation_sorting(true);
+  auto test_name =
+      ::testing::UnitTest::GetInstance()->current_test_info()->name();
+
+  ASSERT_OK_AND_ASSIGN(auto module, xla::ParseAndReturnVerifiedModule(
+                                        test_name, hlo_string, config));
+  EXPECT_NE(module, nullptr);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto roundtrip_sugar,
+      xla::ParseAndReturnVerifiedModule(
+          test_name,
+          module->ToString(HloPrintOptions().set_syntax_sugar_async_ops(true)),
+          config));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto roundtrip_no_sugar,
+      xla::ParseAndReturnVerifiedModule(
+          test_name,
+          module->ToString(HloPrintOptions().set_syntax_sugar_async_ops(false)),
+          config));
+
+  auto fp_options = HloPrintOptions::Fingerprint();
+  EXPECT_EQ(roundtrip_sugar->ToString(fp_options),
+            module->ToString(fp_options));
+  EXPECT_EQ(roundtrip_no_sugar->ToString(fp_options),
+            module->ToString(fp_options));
+}
+
+TEST_F(HloParserTest, LoopCrossingAsyncDynamicUpdateSliceSyntaxSugar) {
+  const char* const hlo_string = R"(
+HloModule LoopCrossingAsyncDynamicUpdateSliceSyntaxSugar
+
+while_cond (state: (f32[10,10], ((f32[10,10], f32[2,2], s32[], s32[]), f32[10,10], s32[]))) -> pred[] {
+  state = (f32[10,10], ((f32[10,10], f32[2,2], s32[], s32[]), f32[10,10], s32[])) parameter(0)
+  ROOT cond = pred[] constant(true)
+}
+
+while_body (state: (f32[10,10], ((f32[10,10], f32[2,2], s32[], s32[]), f32[10,10], s32[]))) -> (f32[10,10], ((f32[10,10], f32[2,2], s32[], s32[]), f32[10,10], s32[])) {
+  state = (f32[10,10], ((f32[10,10], f32[2,2], s32[], s32[]), f32[10,10], s32[])) parameter(0)
+  val = f32[10,10]{1,0} get-tuple-element(state), index=0
+  async_state = ((f32[10,10], f32[2,2], s32[], s32[]), f32[10,10], s32[]) get-tuple-element(state), index=1
+
+  async_update = ((f32[10,10], f32[2,2], s32[], s32[]), f32[10,10], s32[]) dynamic-update-slice-update(async_state)
+  done = f32[10,10]{1,0} dynamic-update-slice-done(async_update)
+  
+  slice = f32[2,2]{1,0} constant({ {1.0, 2.0}, {3.0, 4.0} })
+  zero = s32[] constant(0)
+  next_start = ((f32[10,10], f32[2,2], s32[], s32[]), f32[10,10], s32[]) dynamic-update-slice-start(done, slice, zero, zero)
+  ROOT next_state = (f32[10,10], ((f32[10,10], f32[2,2], s32[], s32[]), f32[10,10], s32[])) tuple(done, next_start)
+}
+
+ENTRY Entry (p0: f32[10,10], p1: f32[2,2], idx0: s32[], idx1: s32[]) -> f32[10,10] {
+  p0 = f32[10,10]{1,0} parameter(0)
+  p1 = f32[2,2]{1,0} parameter(1)
+  idx0 = s32[] parameter(2)
+  idx1 = s32[] parameter(3)
+  async_start = ((f32[10,10], f32[2,2], s32[], s32[]), f32[10,10], s32[]) dynamic-update-slice-start(p0, p1, idx0, idx1)
+  init = (f32[10,10], ((f32[10,10], f32[2,2], s32[], s32[]), f32[10,10], s32[])) tuple(p0, async_start)
+  loop = (f32[10,10], ((f32[10,10], f32[2,2], s32[], s32[]), f32[10,10], s32[])) while(init), condition=while_cond, body=while_body
+  post_loop_async = ((f32[10,10], f32[2,2], s32[], s32[]), f32[10,10], s32[]) get-tuple-element(loop), index=1
+  ROOT post_loop_done = f32[10,10]{1,0} dynamic-update-slice-done(post_loop_async)
+}
+  )";
+  HloModuleConfig config;
+  config.set_content_aware_computation_sorting(true);
+  auto test_name =
+      ::testing::UnitTest::GetInstance()->current_test_info()->name();
+
+  ASSERT_OK_AND_ASSIGN(auto module, xla::ParseAndReturnVerifiedModule(
+                                        test_name, hlo_string, config));
+  EXPECT_NE(module, nullptr);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto roundtrip_sugar,
+      xla::ParseAndReturnVerifiedModule(
+          test_name,
+          module->ToString(HloPrintOptions().set_syntax_sugar_async_ops(true)),
+          config));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto roundtrip_no_sugar,
+      xla::ParseAndReturnVerifiedModule(
+          test_name,
+          module->ToString(HloPrintOptions().set_syntax_sugar_async_ops(false)),
+          config));
+
+  auto fp_options = HloPrintOptions::Fingerprint();
+  EXPECT_EQ(roundtrip_sugar->ToString(fp_options),
+            module->ToString(fp_options));
+  EXPECT_EQ(roundtrip_no_sugar->ToString(fp_options),
+            module->ToString(fp_options));
+}
+
+TEST_F(HloParserTest, LoopCrossingAsyncDynamicUpdateSliceExplicit) {
+  const char* const hlo_string = R"(
+HloModule LoopCrossingAsyncDynamicUpdateSliceExplicit
+
+async_dus (base: f32[100], update: f32[10], idx: s32[]) -> f32[100] {
+  base = f32[100]{0} parameter(0)
+  update = f32[10]{0} parameter(1)
+  idx = s32[] parameter(2)
+  ROOT dynamic-update-slice = f32[100]{0} dynamic-update-slice(base, update, idx)
+}
+
+while_cond (state: (s32[], ((f32[100], f32[10], s32[]), f32[100], s32[]))) -> pred[] {
+  state = (s32[], ((f32[100], f32[10], s32[]), f32[100], s32[])) parameter(0)
+  count = s32[] get-tuple-element(state), index=0
+  limit = s32[] constant(5)
+  ROOT cond = pred[] compare(count, limit), direction=LT
+}
+
+while_body (state: (s32[], ((f32[100], f32[10], s32[]), f32[100], s32[]))) -> (s32[], ((f32[100], f32[10], s32[]), f32[100], s32[])) {
+  state = (s32[], ((f32[100], f32[10], s32[]), f32[100], s32[])) parameter(0)
+  count = s32[] get-tuple-element(state), index=0
+  one = s32[] constant(1)
+  next_count = s32[] add(count, one)
+
+  async_state = ((f32[100], f32[10], s32[]), f32[100], s32[]) get-tuple-element(state), index=1
+
+  async-update = ((f32[100], f32[10], s32[]), f32[100], s32[]) async-update(async_state), calls=async_dus
+  done = f32[100]{0} async-done(async-update), calls=async_dus
+
+  update = f32[10]{0} constant({1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0})
+  next_start = ((f32[100], f32[10], s32[]), f32[100], s32[]) async-start(done, update, next_count), calls=async_dus
+  ROOT next_state = (s32[], ((f32[100], f32[10], s32[]), f32[100], s32[])) tuple(next_count, next_start)
+}
+
+ENTRY Entry (p0: f32[100], update: f32[10], idx: s32[]) -> f32[100] {
+  p0 = f32[100]{0} parameter(0)
+  update = f32[10]{0} parameter(1)
+  idx = s32[] parameter(2)
+  async-start = ((f32[100], f32[10], s32[]), f32[100], s32[]) async-start(p0, update, idx), calls=async_dus
+  init_count = s32[] constant(0)
+  init = (s32[], ((f32[100], f32[10], s32[]), f32[100], s32[])) tuple(init_count, async-start)
+  loop = (s32[], ((f32[100], f32[10], s32[]), f32[100], s32[])) while(init), condition=while_cond, body=while_body
+  post_loop_async = ((f32[100], f32[10], s32[]), f32[100], s32[]) get-tuple-element(loop), index=1
+  ROOT post_loop_done = f32[100]{0} async-done(post_loop_async), calls=async_dus
+}
+  )";
+  HloModuleConfig config;
+  config.set_content_aware_computation_sorting(true);
+  auto test_name =
+      ::testing::UnitTest::GetInstance()->current_test_info()->name();
+
+  ASSERT_OK_AND_ASSIGN(auto module, xla::ParseAndReturnVerifiedModule(
+                                        test_name, hlo_string, config));
+  EXPECT_NE(module, nullptr);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto roundtrip_sugar,
+      xla::ParseAndReturnVerifiedModule(
+          test_name,
+          module->ToString(HloPrintOptions().set_syntax_sugar_async_ops(true)),
+          config));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto roundtrip_no_sugar,
+      xla::ParseAndReturnVerifiedModule(
+          test_name,
+          module->ToString(HloPrintOptions().set_syntax_sugar_async_ops(false)),
+          config));
+
+  auto fp_options = HloPrintOptions::Fingerprint();
+  EXPECT_EQ(roundtrip_sugar->ToString(fp_options),
+            module->ToString(fp_options));
+  EXPECT_EQ(roundtrip_no_sugar->ToString(fp_options),
+            module->ToString(fp_options));
+}
+
+TEST_F(HloParserTest, AsyncUpdateWithAliasing) {
+  const char* const hlo_string = R"(
+HloModule module
+
+async_computation {
+  p0 = f32[32,32] parameter(0)
+  ROOT custom-call = (f32[32,32]) custom-call(p0), custom_call_target="foo"
+}
+
+ENTRY main {
+  p = f32[32,32] parameter(0)
+  async-start = ((f32[32,32]), (f32[32,32]), s32[]) async-start(p), calls=async_computation
+  async-update = ((f32[32,32]), (f32[32,32]), s32[]) async-update(async-start), output_to_operand_aliasing={{2}: (0, {2})}
+  ROOT async-done = (f32[32,32]) async-done(async-update)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo_string));
+  auto root = module->entry_computation()->root_instruction();
+  auto async_update = Cast<HloAsyncUpdateInstruction>(root->operand(0));
+  EXPECT_EQ(async_update->opcode(), HloOpcode::kAsyncUpdate);
+  EXPECT_FALSE(async_update->output_to_operand_aliasing().empty());
+  const auto& aliasing = async_update->output_to_operand_aliasing();
+  EXPECT_EQ(aliasing.size(), 1);
+  EXPECT_EQ(aliasing[0].first, ShapeIndex({2}));
+  EXPECT_EQ(aliasing[0].second.first, 0);                 // operand 0
+  EXPECT_EQ(aliasing[0].second.second, ShapeIndex({2}));  // index 2
+}
+
+TEST_F(HloParserTest, AsyncDoneWithFrontendAttributes) {
+  const char* const hlo_string =
+      R"(%all-to-all-done.3 = bf16[1,2,4,1,1024]{4,2,3,0,1:T(4,128)(2,1)S(1)} async-done(((bf16[1,2,4,1,1024]{4,2,3,0,1:T(4,128)(2,1)}), bf16[1,2,4,1,1024]{4,2,3,0,1:T(4,128)(2,1)S(1)}, u32[]{:S(2)}, u32[]{:S(2)}) %all-to-all-start.3), frontend_attributes={is_spmd_generated="true"})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo_string));
+  auto root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->opcode(), HloOpcode::kAsyncDone);
+  EXPECT_EQ(root->frontend_attributes().map_size(), 1);
+  EXPECT_EQ(root->frontend_attributes().map().at("is_spmd_generated"), "true");
+}
+
+TEST_F(HloParserTest, ModuleAndComputationBackendConfigTextRoundTrip) {
+  const std::string hlo_string =
+      R"(HloModule test_module, entry_computation_layout={(f32[])->f32[]}, backend_config={"module_option":"enabled"}
+
+ENTRY %main (p0: f32[]) -> f32[] {
+  ROOT %p0 = f32[] parameter(0)
+}, backend_config={"computation_option":"active"}
+
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_TRUE(module->has_backend_config());
+  EXPECT_EQ(module->raw_backend_config_string(),
+            R"({"module_option":"enabled"})");
+  EXPECT_TRUE(module->entry_computation()->has_backend_config());
+  EXPECT_EQ(module->entry_computation()->raw_backend_config_string(),
+            R"({"computation_option":"active"})");
+
+  std::string printed = module->ToString();
+  EXPECT_EQ(printed, hlo_string);
+
+  ASSERT_OK_AND_ASSIGN(auto roundtrip_module,
+                       ParseAndReturnVerifiedModule(printed));
+  EXPECT_EQ(roundtrip_module->raw_backend_config_string(),
+            module->raw_backend_config_string());
+  EXPECT_EQ(roundtrip_module->entry_computation()->raw_backend_config_string(),
+            module->entry_computation()->raw_backend_config_string());
+  EXPECT_EQ(roundtrip_module->ToString(), printed);
+}
+
+TEST_F(HloParserTest, ModuleAndComputationStringBackendConfigTextRoundTrip) {
+  const std::string hlo_string =
+      R"(HloModule test_module, entry_computation_layout={(f32[])->f32[]}, backend_config="raw_module_config"
+
+ENTRY %main (p0: f32[]) -> f32[] {
+  ROOT %p0 = f32[] parameter(0)
+}, backend_config="raw_computation_config"
+
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_TRUE(module->has_backend_config());
+  EXPECT_EQ(module->raw_backend_config_string(), "raw_module_config");
+  EXPECT_TRUE(module->entry_computation()->has_backend_config());
+  EXPECT_EQ(module->entry_computation()->raw_backend_config_string(),
+            "raw_computation_config");
+
+  std::string printed = module->ToString();
+  EXPECT_EQ(printed, hlo_string);
+
+  ASSERT_OK_AND_ASSIGN(auto roundtrip_module,
+                       ParseAndReturnVerifiedModule(printed));
+  EXPECT_EQ(roundtrip_module->raw_backend_config_string(), "raw_module_config");
+  EXPECT_EQ(roundtrip_module->entry_computation()->raw_backend_config_string(),
+            "raw_computation_config");
+  EXPECT_EQ(roundtrip_module->ToString(), printed);
+}
+
+TEST_F(HloParserTest, ShuffleUnsupportedMode) {
+  const std::string original = R"(HloModule shuffle_unsupported_mode
+
+ENTRY %entry (p: f32[4,3]) -> f32[4,3] {
+  %p = f32[4,3]{1,0} parameter(0)
+  ROOT %shuffle = f32[4,3]{1,0} shuffle(f32[4,3]{1,0} %p), dimensions={0,1}, mode=transpose
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(result.status().message(),
+                  "expects shuffle mode but sees: transpose, error: Unknown "
+                  "shuffle mode: transpose");
+}
+
+TEST_F(HloParserTest, ShuffleModeIsCaseSensitive) {
+  const std::string original = R"(HloModule shuffle_uppercase_mode
+
+ENTRY %entry (p: f32[4,3]) -> f32[4,3] {
+  %p = f32[4,3]{1,0} parameter(0)
+  ROOT %shuffle = f32[4,3]{1,0} shuffle(f32[4,3]{1,0} %p), dimensions={0,1}, mode=ROTATE, shifts={1,2}
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(result.status().message(),
+                  "expects shuffle mode but sees: ROTATE, error: Unknown "
+                  "shuffle mode: ROTATE");
+}
+
+TEST_F(HloParserTest, ShuffleModeIsNotAnIdentifier) {
+  const std::string original = R"(HloModule shuffle_non_identifier_mode
+
+ENTRY %entry (p: f32[4,3]) -> f32[4,3] {
+  %p = f32[4,3]{1,0} parameter(0)
+  ROOT %shuffle = f32[4,3]{1,0} shuffle(f32[4,3]{1,0} %p), dimensions={0,1}, mode=0, shifts={1,2}
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(result.status().message(), "expects shuffle mode");
+}
+
+TEST_F(HloParserTest, ShuffleMissingMode) {
+  const std::string original = R"(HloModule shuffle_missing_mode
+
+ENTRY %entry (p: f32[4,3]) -> f32[4,3] {
+  %p = f32[4,3]{1,0} parameter(0)
+  ROOT %shuffle = f32[4,3]{1,0} shuffle(f32[4,3]{1,0} %p), dimensions={0,1}, shifts={1,2}
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(result.status().message(),
+                  "attribute mode is expected but not seen");
+}
+
+TEST_F(HloParserTest, ShuffleMissingDimensions) {
+  const std::string original = R"(HloModule shuffle_missing_dimensions
+
+ENTRY %entry (p: f32[4,3]) -> f32[4,3] {
+  %p = f32[4,3]{1,0} parameter(0)
+  ROOT %shuffle = f32[4,3]{1,0} shuffle(f32[4,3]{1,0} %p), mode=rotate, shifts={1,2}
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(result.status().message(),
+                  "attribute dimensions is expected but not seen");
+}
+
+// The `shifts` attribute is specific to the rotate mode, so it must be present
+// if and only if the mode is rotate.
+TEST_F(HloParserTest, ShuffleRotateWithoutShifts) {
+  const std::string original = R"(HloModule shuffle_rotate_without_shifts
+
+ENTRY %entry (p: f32[4,3]) -> f32[4,3] {
+  %p = f32[4,3]{1,0} parameter(0)
+  ROOT %shuffle = f32[4,3]{1,0} shuffle(f32[4,3]{1,0} %p), dimensions={0,1}, mode=rotate
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(result.status().message(),
+                  "expects shifts for a shuffle in rotate mode");
+}
+
+TEST_F(HloParserTest, ShuffleUnknownAttribute) {
+  const std::string original = R"(HloModule shuffle_unknown_attribute
+
+ENTRY %entry (p: f32[4,3]) -> f32[4,3] {
+  %p = f32[4,3]{1,0} parameter(0)
+  ROOT %shuffle = f32[4,3]{1,0} shuffle(f32[4,3]{1,0} %p), dimensions={0,1}, mode=rotate, shifts={1,2}, strides={1,1}
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(result.status().message(),
+                  "unexpected attribute \"strides\"");
+}
+
+TEST_F(HloParserTest, ShuffleRepeatedAttribute) {
+  const std::string original = R"(HloModule shuffle_repeated_attribute
+
+ENTRY %entry (p: f32[4,3]) -> f32[4,3] {
+  %p = f32[4,3]{1,0} parameter(0)
+  ROOT %shuffle = f32[4,3]{1,0} shuffle(f32[4,3]{1,0} %p), dimensions={0,1}, mode=rotate, shifts={1,2}, shifts={1,2}
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(result.status().message(), "attribute shifts already exists");
+}
+
+TEST_F(HloParserTest, ShuffleWrongOperandsSize) {
+  const std::string original = R"(HloModule shuffle_wrong_operands_size
+
+ENTRY %entry (p: f32[4,3]) -> f32[4,3] {
+  %p = f32[4,3]{1,0} parameter(0)
+  ROOT %shuffle = f32[4,3]{1,0} shuffle(f32[4,3]{1,0} %p, f32[4,3]{1,0} %p), dimensions={0,1}, mode=rotate, shifts={1,2}
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(result.status().message(), "expects 1 operands");
+}
+
+// The tests below omit the shape of the shuffle, which makes the parser infer
+// it and report the shape inference errors that the mode violates.
+TEST_F(HloParserTest, ShuffleShiftsSizeMismatchesDimensionsSize) {
+  const std::string original = R"(HloModule shuffle_shifts_size_mismatch
+
+ENTRY %entry (p: f32[4,3]) -> f32[4,3] {
+  %p = f32[4,3]{1,0} parameter(0)
+  ROOT %shuffle = shuffle(f32[4,3]{1,0} %p), dimensions={0,1}, mode=rotate, shifts={1}
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(result.status().message(),
+                  "failed to infer shape for opcode: shuffle, error: "
+                  "dimensions and shifts must have the same size, got 2 and 1");
+}
+
+TEST_F(HloParserTest, ShuffleNoDimensions) {
+  const std::string original = R"(HloModule shuffle_no_dimensions
+
+ENTRY %entry (p: f32[4,3]) -> f32[4,3] {
+  %p = f32[4,3]{1,0} parameter(0)
+  ROOT %shuffle = shuffle(f32[4,3]{1,0} %p), dimensions={}, mode=rotate, shifts={}
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(result.status().message(),
+                  "A shuffle must shuffle at least one dimension.");
+}
+
+TEST_F(HloParserTest, ShuffleDuplicateDimensions) {
+  const std::string original = R"(HloModule shuffle_duplicate_dimensions
+
+ENTRY %entry (p: f32[4,3]) -> f32[4,3] {
+  %p = f32[4,3]{1,0} parameter(0)
+  ROOT %shuffle = shuffle(f32[4,3]{1,0} %p), dimensions={0,0}, mode=rotate, shifts={1,2}
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(result.status().message(),
+                  "A dimension number is duplicated in shuffle.");
+}
+
+TEST_F(HloParserTest, ShuffleDimensionOutOfBounds) {
+  const std::string original = R"(HloModule shuffle_dimension_out_of_bounds
+
+ENTRY %entry (p: f32[4,3]) -> f32[4,3] {
+  %p = f32[4,3]{1,0} parameter(0)
+  ROOT %shuffle = shuffle(f32[4,3]{1,0} %p), dimensions={0,2}, mode=rotate, shifts={1,2}
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(
+      result.status().message(),
+      "One of the shuffle dimensions (2) is out-of-bounds in shape f32[4,3]");
+}
+
+TEST_F(HloParserTest, ShuffleOperandIsNotAnArray) {
+  const std::string original = R"(HloModule shuffle_non_array_operand
+
+ENTRY %entry (p: f32[4,3]) -> (f32[4,3]) {
+  %p = f32[4,3]{1,0} parameter(0)
+  %tuple = (f32[4,3]{1,0}) tuple(f32[4,3]{1,0} %p)
+  ROOT %shuffle = shuffle((f32[4,3]{1,0}) %tuple), dimensions={0}, mode=rotate, shifts={1}
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(result.status().message(),
+                  "Expected array argument for operand of shuffle");
+}
+
+TEST_F(HloParserTest, Fma) {
+  const std::string original =
+      R"(HloModule fma_test, entry_computation_layout={(f32[4]{0}, f32[4]{0}, f32[4]{0})->f32[4]{0}}
+
+ENTRY %entry (a: f32[4], b: f32[4], c: f32[4]) -> f32[4] {
+  %a = f32[4]{0} parameter(0)
+  %b = f32[4]{0} parameter(1)
+  %c = f32[4]{0} parameter(2)
+  ROOT %fma_op = f32[4]{0} fma(%a, %b, %c)
+}
+
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(original));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->opcode(), HloOpcode::kFma);
+  EXPECT_EQ(module->ToString(HloPrintOptions().set_print_operand_shape(false)),
+            original);
+}
+
+TEST_F(HloParserTest, GetTupleElementNonTupleOperand) {
+  const std::string original = R"(HloModule m
+
+ENTRY e {
+  p = f32[8] parameter(0)
+  ROOT g = get-tuple-element(p), index=0
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(result.status().message(),
+                  "failed to infer shape for opcode: get-tuple-element, error: "
+                  "Cannot infer shape: attempting to index into non-tuple");
+}
+
+TEST_F(HloParserTest, GetTupleElementIndexOutOfBounds) {
+  const std::string original = R"(HloModule m
+
+ENTRY e {
+  p = (f32[8], s32[]) parameter(0)
+  ROOT g = get-tuple-element(p), index=2
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(
+      result.status().message(),
+      "failed to infer shape for opcode: get-tuple-element, error: "
+      "Cannot infer shape: attempt to index out of tuple bounds: 2 >= 2");
+}
+
+TEST_F(HloParserTest, GetTupleElementNegativeIndex) {
+  const std::string original = R"(HloModule m
+
+ENTRY e {
+  p = (f32[8], s32[]) parameter(0)
+  ROOT g = get-tuple-element(p), index=-1
+})";
+  auto result = ParseAndReturnUnverifiedModule(original);
+  EXPECT_NE(absl::OkStatus(), result.status());
+  ExpectHasSubstr(
+      result.status().message(),
+      "failed to infer shape for opcode: get-tuple-element, error: "
+      "Cannot infer shape: attempt to index out of tuple bounds: -1");
+}
+
 }  // namespace
 }  // namespace xla

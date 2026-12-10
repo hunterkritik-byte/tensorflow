@@ -25,17 +25,18 @@ limitations under the License.
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
-#include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/synchronization/mutex.h"
 #include "third_party/gpus/cuda/include/cuda.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/kernel.h"
+#include "xla/stream_executor/kernel_args.h"
 #include "xla/stream_executor/kernel_metadata.h"
 #include "xla/stream_executor/launch_dim.h"
+#include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
-#include "tsl/platform/logging.h"
 
 namespace stream_executor::gpu {
 
@@ -60,6 +61,9 @@ class CudaKernel : public Kernel {
   void set_gpu_function(CUfunction gpu_function) {
     gpu_function_ = gpu_function;
   }
+  PlatformSpecificHandle platform_specific_handle() const override {
+    return PlatformSpecificHandle{gpu_function_};
+  }
 
   // Collects metadata for the specified kernel.
   absl::StatusOr<KernelMetadata> GetKernelMetadata();
@@ -68,18 +72,27 @@ class CudaKernel : public Kernel {
   absl::Status UpdateMaxDynamicSharedMemoryBytes(
       int32_t shared_memory_bytes) const;
 
+  // Enables non-portable cluster sizes (> 8 blocks per cluster) for this
+  // kernel when required by `cluster_dims`.
+  absl::Status UpdateNonPortableClusterSize(
+      const std::optional<ClusterDim>& cluster_dims) const;
+
  private:
   absl::Status Launch(const ThreadDim& thread_dims, const BlockDim& block_dims,
                       const std::optional<ClusterDim>& cluster_dims,
                       Stream* stream, const KernelArgs& args) override;
+  absl::Status LaunchWithCompletionEvent(
+      const ThreadDim& thread_dims, const BlockDim& block_dims,
+      const std::optional<ClusterDim>& cluster_dims, Stream* stream,
+      const KernelArgs& args, Event* launch_completion_event) override;
 
   StreamExecutor* executor_ = nullptr;
 
   CUfunction gpu_function_ = nullptr;  // wrapped CUDA kernel handle
   unsigned arity_ = 0;  // number of formal parameters the kernel takes
 
-  mutable absl::Mutex mu_;
   mutable std::atomic<int32_t> max_dynamic_shared_memory_bytes_{0};
+  mutable std::atomic<bool> non_portable_cluster_size_allowed_{false};
 };
 
 }  // namespace stream_executor::gpu

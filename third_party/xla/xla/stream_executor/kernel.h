@@ -81,6 +81,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/kernel_args.h"
 #include "xla/stream_executor/kernel_metadata.h"
 #include "xla/stream_executor/launch_dim.h"
@@ -91,6 +92,17 @@ namespace stream_executor {
 //===----------------------------------------------------------------------===//
 // Kernel
 //===----------------------------------------------------------------------===//
+
+// Platform-agnostic wrapper for an externally-managed native device function
+// pointer (e.g. CUfunction or hipFunction_t).
+struct NativeKernel {
+  void* device_fn = nullptr;
+  std::string kernel_name;
+  bool pdl = false;
+
+  absl::string_view name() const { return kernel_name; }
+  bool use_pdl() const { return pdl; }
+};
 
 // A data-parallel kernel (code entity) for launching via the StreamExecutor,
 // analogous to a void* device function pointer. See TypedKernel for the typed
@@ -144,6 +156,22 @@ class Kernel {
                               const BlockDim& block_dims,
                               const std::optional<ClusterDim>& cluster_dims,
                               Stream* stream, const KernelArgs& args) = 0;
+
+  // `launch_completion_event` fires at last-block dispatch, not completion.
+  virtual absl::Status LaunchWithCompletionEvent(
+      const ThreadDim& thread_dims, const BlockDim& block_dims,
+      const std::optional<ClusterDim>& cluster_dims, Stream* stream,
+      const KernelArgs& args, Event* launch_completion_event) {
+    return absl::UnimplementedError("Not implemented");
+  }
+
+  struct PlatformSpecificHandle {
+    void* kernel = nullptr;
+  };
+
+  virtual PlatformSpecificHandle platform_specific_handle() const {
+    return PlatformSpecificHandle{};
+  }
 
   void set_use_pdl(bool use_pdl) { use_pdl_ = use_pdl; }
   bool use_pdl() const { return use_pdl_; }
@@ -211,6 +239,21 @@ class TypedKernel {
                              Stream* stream, Args... args) {
     auto kernel_args = PackKernelArgs(*this, args...);
     return kernel_->Launch(thread_dims, block_dims, stream, *kernel_args);
+  }
+
+  // As above, with an event recorded at last-block dispatch.
+  template <typename... Args>
+  absl::Status LaunchWithCompletionEvent(ThreadDim thread_dims,
+                                         BlockDim block_dims, Stream* stream,
+                                         Event* launch_completion_event,
+                                         Args... args) {
+    if (launch_completion_event == nullptr) {
+      return Launch(thread_dims, block_dims, stream, args...);
+    }
+    auto kernel_args = PackKernelArgs(*this, args...);
+    return kernel_->LaunchWithCompletionEvent(
+        thread_dims, block_dims, std::nullopt, stream, *kernel_args,
+        launch_completion_event);
   }
 
   template <typename... Args>

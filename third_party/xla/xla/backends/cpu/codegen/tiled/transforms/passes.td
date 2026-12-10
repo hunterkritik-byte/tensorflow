@@ -25,66 +25,13 @@ def LowerXTileEntryPass : Pass<"xtile-cpu-lower-xtile-entry", "mlir::ModuleOp"> 
     "xla::cpu::XlaCpuDialect",
     "xla::xtile::XTileDialect"
   ];
-}
 
-def ShloToVectorPass : Pass<"xtile-cpu-shlo-to-vector", "mlir::ModuleOp"> {
-  let summary = "Lowering satble hlo ops to vector ops";
-
-  let dependentDialects = [
-    "mlir::arith::ArithDialect",
-    "mlir::bufferization::BufferizationDialect",
-    "mlir::memref::MemRefDialect",
-    "mlir::scf::SCFDialect",
-    "mlir::stablehlo::StablehloDialect",
-    "mlir::tensor::TensorDialect",
-    "mlir::vector::VectorDialect",
+  let options = [
+    Option<"prefer_vector_width_", "prefer_vector_width", "int32_t",
+           /*default=*/"0",
+           "prefer-vector-width value to set on the kernel function. "
+           "Not set if 0.">,
   ];
-}
-
-def LinalgElementwiseToVectorPass : Pass<"xtile-cpu-linalg-elementwise-to-vector",
-                                       "mlir::ModuleOp"> {
-  let summary = "Convert elementwise linalg ops to vector ops";
-
-  let dependentDialects = [
-    "mlir::arith::ArithDialect",
-    "mlir::scf::SCFDialect",
-    "mlir::vector::VectorDialect",
-  ];
-}
-
-def TensorOpsToBufferizablePass : Pass<"xtile-cpu-tensor-ops-to-bufferizable",
-                                 "mlir::ModuleOp"> {
-  let summary = "Lowering tensor dialect ops to bufferizable ops";
-
-  let description = [{
-    Some tensor ops such as bitcast are not directly bufferizable. This pass
-    lowers such ops to ops that have bufferization support.
-  }];
-
-  let dependentDialects = [
-    "mlir::arith::ArithDialect",
-  ];
-}
-
-
-def MemrefCopyToLoopsPass : Pass<"xtile-cpu-memref-copy-to-loops",
-                                 "mlir::ModuleOp"> {
-  let summary = "Rewrite mmeref.copy to loops.";
-
-  let dependentDialects = [
-    "::mlir::scf::SCFDialect",
-    "::mlir::memref::MemRefDialect",
-  ];
-}
-
-def FuseElementwisePass : Pass<"xtile-cpu-fuse-elementwise"> {
-  let summary = "Fuse linalg elementwise ops.";
-
-  let description = [{
-    This pass fuses multiple linalg elementwise ops into linalg elementwise ops
-    that contain multiple instructions. This allows for fewer matrializations
-    and fewer temporary allocations in bufferization.
-  }];
 }
 
 def VectorToScalarPass : Pass<"xtile-cpu-vector-to-scalar"> {
@@ -100,6 +47,66 @@ def VectorToScalarPass : Pass<"xtile-cpu-vector-to-scalar"> {
   ];
 }
 
+def DropVectorUnitDimsPass : Pass<"xtile-cpu-drop-vector-unit-dims"> {
+  let summary = "Drop unit dimensions from vector operations.";
+  let dependentDialects = ["::mlir::vector::VectorDialect"];
+}
+
+def UnrollVectorsPass : Pass<"xtile-cpu-unroll-vectors"> {
+  let summary = "Unroll multi-dimensional vectors to 1D vectors.";
+  let dependentDialects = [
+    "::mlir::affine::AffineDialect",
+    "::mlir::arith::ArithDialect",
+    "::mlir::vector::VectorDialect",
+  ];
+}
+
+
+def LegalizeNarrowFloatStoragePass
+    : Pass<"xtile-cpu-legalize-narrow-float-storage", "mlir::ModuleOp"> {
+  let summary = "Moves data movement of narrow floats onto same-width integers.";
+
+  let description = [{
+    x86 has no legal vector register class for float types narrower than 32
+    bits unless the matching ISA extension is present (AVX512-BF16,
+    AVX512-FP16, ...). SelectionDAG therefore scalarizes any such vector that
+    is not immediately extended or truncated, promoting every element to f32
+    and paying a libcall (e.g. `__truncsfbf2`) per element on the way back.
+    This happens for phis, shuffles, masked loads and stores and selects of
+    narrow float vectors, i.e. for exactly the ops that only move data around.
+
+    This pass treats 8- and 16-bit floats as storage-only types:
+
+    * Tile accesses to narrow float buffers go through an
+      `xtile.memref_bitcast` view of the buffer as the same-width integer type,
+      followed by a `tensor.bitcast` back to the float type.
+    * These bitcasts are then moved through data movement ops (transpose,
+      reshape, broadcast, slice, concatenate, mask, select) towards the ops that
+      compute on the float values, e.g. `arith.extf`/`arith.truncf`, where the
+      remaining pairs cancel.
+
+    Ops the pass does not know simply stop the bitcasts, so it never changes
+    semantics; at worst the float type survives on that op, as before.
+  }];
+
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::tensor::TensorDialect",
+    "::xla::xtile::XTileDialect",
+  ];
+}
+
+def LowerMemRefBitcastPass
+    : Pass<"xtile-cpu-lower-memref-bitcast", "mlir::ModuleOp"> {
+  let summary = "Lowers xtile.memref_bitcast to LLVM.";
+
+  let description = [{
+    The memref descriptor holds an opaque pointer, so its LLVM type does not
+    depend on the element type and the op lowers to nothing.
+  }];
+
+  let dependentDialects = ["::mlir::LLVM::LLVMDialect"];
+}
 
 def UnpackSubByteVectorWritePass : Pass<"xtile-cpu-unpack-sub-byte-vector-write"> {
   let summary = "Unpacks sub-byte vector writes.";
@@ -118,27 +125,6 @@ def UnpackSubByteVectorWritePass : Pass<"xtile-cpu-unpack-sub-byte-vector-write"
   ];
 }
 
-def InitializeAllocsPass : Pass<"xtile-cpu-initialize-allocs"> {
-  let summary = "Initializes allocations.";
-
-  let description = [{
-    We don't currently have the infrastructure to instrument JIT kernels fully
-    with msan, therefore to avoid false positives we initialize all allocated
-    memory to set values.
-
-    Integer values will be initialized with all high bits and floats with NaNs.
-
-    This pass will also add a call to __msan_unpoison for each allocation as
-    optimizations can remove the set values.
-  }];
-
-  let dependentDialects = [
-    "mlir::arith::ArithDialect",
-    "::mlir::scf::SCFDialect",
-    "::mlir::LLVM::LLVMDialect",
-  ];
-}
-
 def HoistAllocaPass : Pass<"xtile-cpu-hoist-alloca", "mlir::func::FuncOp"> {
   let summary = "Hoist memref.alloca ops to the entry block of the function.";
   let dependentDialects = [
@@ -154,6 +140,51 @@ def VectorizeXTilePass : Pass<"xtile-cpu-vectorize-xtile", "mlir::ModuleOp"> {
     "mlir::vector::VectorDialect",
     "mlir::tensor::TensorDialect",
     "xla::XlaDialect",
+  ];
+}
+
+def NormalizeVectorContractPass
+    : Pass<"xtile-cpu-normalize-vector-contract", "mlir::ModuleOp"> {
+  let summary = "Promotes mixed-precision operands and drops unit parallel dims from vector.contract.";
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::vector::VectorDialect",
+  ];
+}
+
+def HoistGemvReductionPass
+    : Pass<"xtile-cpu-hoist-gemv-reduction", "mlir::func::FuncOp"> {
+  let summary = "Hoists K-minor GEMV horizontal reductions out of scf.for loops.";
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::scf::SCFDialect",
+    "::mlir::vector::VectorDialect",
+  ];
+  let options = [
+    Option<"vector_width_", "vector_width", "int32_t",
+           /*default=*/"256",
+           "Target SIMD register width in bits used to bound live accumulator "
+           "registers across the loop.">,
+  ];
+}
+
+def LowerVectorContractPass
+    : Pass<"xtile-cpu-lower-vector-contract", "mlir::ModuleOp"> {
+  let summary = "Lowers vector.contract via outer products.";
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::vector::VectorDialect",
+  ];
+}
+
+def InterchangeReductionLoopPass
+    : Pass<"xtile-cpu-interchange-reduction-loop", "mlir::func::FuncOp"> {
+  let summary = "Interchanges parallel outer and reduction inner loops for contiguous minor-dim streaming.";
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::memref::MemRefDialect",
+    "::mlir::scf::SCFDialect",
+    "::mlir::vector::VectorDialect",
   ];
 }
 

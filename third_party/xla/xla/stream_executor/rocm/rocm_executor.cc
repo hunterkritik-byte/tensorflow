@@ -15,11 +15,10 @@ limitations under the License.
 
 #include "xla/stream_executor/rocm/rocm_executor.h"
 
-#include <unistd.h>
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -33,7 +32,6 @@ limitations under the License.
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
-#include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -43,8 +41,6 @@ limitations under the License.
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
-#include "absl/synchronization/notification.h"
-#include "absl/types/span.h"
 #include "rocm/include/hip/driver_types.h"
 #include "rocm/include/hip/hip_runtime.h"
 #include "rocm/include/hip/hip_version.h"
@@ -62,7 +58,7 @@ limitations under the License.
 #include "xla/stream_executor/generic_memory_allocation.h"
 #include "xla/stream_executor/generic_memory_allocator.h"
 #include "xla/stream_executor/gpu/context.h"
-#include "xla/stream_executor/gpu/read_numa_node.h"
+#include "xla/stream_executor/gpu/core_info.h"
 #include "xla/stream_executor/gpu/scoped_activate_context.h"
 #include "xla/stream_executor/kernel.h"
 #include "xla/stream_executor/kernel_args.h"
@@ -77,9 +73,11 @@ limitations under the License.
 #include "xla/stream_executor/platform/initialize.h"
 #include "xla/stream_executor/plugin_registry.h"
 #include "xla/stream_executor/rocm/rocm_command_buffer.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/rocm/rocm_context.h"
 #include "xla/stream_executor/rocm/rocm_event.h"
 #include "xla/stream_executor/rocm/rocm_kernel.h"
+#include "xla/stream_executor/rocm/rocm_memory_bandwidth.h"
 #include "xla/stream_executor/rocm/rocm_pcie_bandwidth.h"
 #include "xla/stream_executor/rocm/rocm_platform_id.h"
 #include "xla/stream_executor/rocm/rocm_status.h"
@@ -95,10 +93,6 @@ limitations under the License.
 #include "xla/tsl/platform/logging.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
-#include "tsl/platform/casts.h"
-#include "tsl/platform/fingerprint.h"
-#include "tsl/platform/numa.h"
-#include "tsl/platform/numbers.h"
 
 namespace stream_executor {
 namespace gpu {
@@ -119,9 +113,20 @@ hipDeviceptr_t AsROCmDevicePtr(DeviceAddressBase* gpu_mem) {
   return AsROCmDevicePtr(*gpu_mem);
 }
 
-absl::uint128 Fingerprint128(const absl::string_view s) {
-  auto fp = tsl::Fingerprint128(s);
-  return absl::MakeUint128(fp.high64, fp.low64);
+bool ShouldLaunchDelayKernel() {
+  // The delay kernel blocks the stream until the host releases it, so it
+  // deadlocks if the HIP runtime is configured to serialize launches.
+  static bool value = [] {
+    auto is_enabled = [](const char* name) {
+      const char* value = std::getenv(name);
+      return value != nullptr && !absl::string_view{value}.empty() &&
+             absl::string_view{value} != "0";
+    };
+    return !is_enabled("HIP_LAUNCH_BLOCKING") &&
+           !is_enabled("AMD_SERIALIZE_KERNEL") &&
+           !is_enabled("AMD_SERIALIZE_COPY");
+  }();
+  return value;
 }
 
 // Loads HSACO with the ROCM runtime and stores the resulting handle in
@@ -173,117 +178,6 @@ void UnloadRocmModule(Context* context, hipModule_t module) {
     LOG(ERROR) << "failed to unload module " << module
                << "; leaking: " << ToString(res);
   }
-}
-
-// Returns the name of the device.
-absl::StatusOr<std::string> GetDeviceName(hipDevice_t device) {
-  static const size_t kCharLimit = 64;
-  absl::InlinedVector<char, 4> chars(kCharLimit);
-  ABSL_RETURN_IF_ERROR(
-      ToStatus(hipDeviceGetName(chars.begin(), kCharLimit - 1, device),
-               "Failed to get device name"));
-  chars[kCharLimit - 1] = '\0';
-  return chars.begin();
-}
-
-absl::StatusOr<int> GetGpuISAVersion(hipDevice_t device) {
-  hipDeviceProp_t props;
-  hipError_t result = hipGetDeviceProperties(&props, device);
-  if (result == hipSuccess) {
-    std::string gcnName = props.gcnArchName;
-    std::vector<std::string> tokens = absl::StrSplit(gcnName, ':');
-    std::string amdgpu_version = gcnName;
-    if (!tokens.empty() && tokens[0].size() >= 3) {
-      amdgpu_version = tokens[0].substr(3);
-    }
-    int version = std::stoi(amdgpu_version);
-    return version;
-  }
-  return absl::InternalError(absl::StrFormat(
-      "failed to determine AMDGpu ISA version for device %d", device));
-}
-
-// Return the full GCN Architecture Name for the device
-// for eg: amdgcn-amd-amdhsa--gfx908:sramecc+:xnack-
-absl::StatusOr<std::string> GetGpuGCNArchName(hipDevice_t device) {
-  hipDeviceProp_t props;
-  hipError_t result = hipGetDeviceProperties(&props, device);
-  if (result == hipSuccess) {
-    return props.gcnArchName;
-  }
-  return absl::InternalError(absl::StrFormat(
-      "failed to determine AMDGpu GCN Arch Name for device %d", device));
-}
-
-// Helper function that turns the integer output of hipDeviceGetAttribute to
-// type T and wraps it in a absl::StatusOr.
-template <typename T>
-static absl::StatusOr<T> GetSimpleAttribute(hipDevice_t device,
-                                            hipDeviceAttribute_t attribute) {
-  int value = -1;
-  hipError_t result = hipDeviceGetAttribute(&value, attribute, device);
-  if (result != hipSuccess) {
-    return absl::NotFoundError(
-        absl::StrCat("could not retrieve ROCM device attribute (", attribute,
-                     "): ", ToString(result)));
-  }
-  T converted = value;
-  return converted;
-}
-
-// Returns the number of multiprocessors on the device (note that the device
-// may be multi-GPU-per-board).
-
-absl::StatusOr<int> GetMultiprocessorCount(hipDevice_t device) {
-  return GetSimpleAttribute<int>(device, hipDeviceAttributeMultiprocessorCount);
-}
-
-absl::StatusOr<int64_t> GetMaxSharedMemoryPerCore(hipDevice_t device) {
-  return GetSimpleAttribute<int64_t>(
-      device, hipDeviceAttributeMaxSharedMemoryPerMultiprocessor);
-}
-
-absl::StatusOr<int64_t> GetMaxSharedMemoryPerBlock(hipDevice_t device) {
-  return GetSimpleAttribute<int64_t>(device,
-                                     hipDeviceAttributeMaxSharedMemoryPerBlock);
-}
-
-absl::StatusOr<int64_t> GetMaxThreadsPerMultiprocessor(hipDevice_t device) {
-  return GetSimpleAttribute<int64_t>(
-      device, hipDeviceAttributeMaxThreadsPerMultiProcessor);
-}
-
-absl::StatusOr<int64_t> GetMaxRegistersPerBlock(hipDevice_t device) {
-  return GetSimpleAttribute<int64_t>(device,
-                                     hipDeviceAttributeMaxRegistersPerBlock);
-}
-
-absl::StatusOr<int64_t> GetThreadsPerWarp(hipDevice_t device) {
-  return GetSimpleAttribute<int64_t>(device, hipDeviceAttributeWarpSize);
-}
-
-absl::Status GetGridLimits(int* x, int* y, int* z, hipDevice_t device) {
-  int value;
-  ABSL_RETURN_IF_ERROR(ToStatus(
-      hipDeviceGetAttribute(&value, hipDeviceAttributeMaxGridDimX, device),
-      "failed to query max grid dim x"));
-  *x = value;
-
-  ABSL_RETURN_IF_ERROR(ToStatus(
-      hipDeviceGetAttribute(&value, hipDeviceAttributeMaxGridDimY, device),
-      "failed to query max grid dim y"));
-  *y = value;
-
-  ABSL_RETURN_IF_ERROR(ToStatus(
-      hipDeviceGetAttribute(&value, hipDeviceAttributeMaxGridDimZ, device),
-      "failed to query max grid dim z"));
-  *z = value;
-  return absl::OkStatus();
-}
-
-absl::StatusOr<int64_t> GetMaxRegistersPerMultiprocessor(hipDevice_t device) {
-  return GetSimpleAttribute<int64_t>(
-      device, hipDeviceAttributeMaxRegistersPerMultiprocessor);
 }
 
 // Returns the device associated with the given device_ordinal.
@@ -352,57 +246,25 @@ absl::Status EnablePeerAccess(Context* from, Context* to) {
   return absl::OkStatus();
 }
 
-std::string GetPCIBusID(hipDevice_t device) {
-  std::string pci_bus_id;
-  static const int kBufferSize = 64;
-  absl::InlinedVector<char, 4> chars(kBufferSize);
-  chars[kBufferSize - 1] = '\0';
-  hipError_t res = hipDeviceGetPCIBusId(chars.begin(), kBufferSize - 1, device);
-  if (res != hipSuccess) {
-    LOG(ERROR) << "failed to query PCI bus id for device: " << ToString(res);
-    return pci_bus_id;
-  }
-  pci_bus_id = chars.begin();
-  return pci_bus_id;
-}
+absl::StatusOr<std::string> GetPCIBusID(int device_ordinal) {
+  std::array<char, 64> chars{};
+  ABSL_RETURN_IF_ERROR(
+      ToStatus(hipDeviceGetPCIBusId(chars.begin(), chars.size() - 1,
+                                    static_cast<hipDevice_t>(device_ordinal)),
+               "failed to query PCI bus id for device"));
 
-absl::StatusOr<bool> IsEccEnabled(hipDevice_t device) {
-  int value = 0;
-  ABSL_RETURN_IF_ERROR(ToStatus(
-      hipDeviceGetAttribute(&value, hipDeviceAttributeEccEnabled, device),
-      "hipDeviceGetAttribute(hipDeviceAttributeEccEnabled) failed"));
-  return value != 0;
-}
-
-bool GetDeviceProperties(hipDeviceProp_t* device_properties,
-                         int device_ordinal) {
-  hipError_t res = hipGetDeviceProperties(device_properties, device_ordinal);
-  if (res != hipSuccess) {
-    LOG(ERROR) << "failed to query device properties: " << ToString(res);
-    return false;
-  }
-
-  return true;
+  // Lower the hex characters to match sysfs.
+  return absl::AsciiStrToLower(absl::string_view(chars.begin()));
 }
 
 // Allocates memory on the GPU device.
-absl::StatusOr<void*> DeviceAllocate(Context* context, uint64_t bytes,
-                                     bool is_fine_grained = false) {
+absl::StatusOr<void*> DeviceAllocate(Context* context, uint64_t bytes) {
   if (bytes == 0) {
     return nullptr;
   }
   ScopedActivateContext activated(context);
   hipDeviceptr_t device_mem = nullptr;
-  hipError_t res;
-  if (is_fine_grained) {
-    // Fine-grained memory, which has better coherence during the kernel
-    // execution. This type of memory is only used in P2P communication to solve
-    // the cache coherence issue for some archs (e.g., MI200); most of the time,
-    // you don't have to use it.
-    res = hipExtMallocWithFlags(&device_mem, bytes, hipDeviceMallocFinegrained);
-  } else {
-    res = hipMalloc(&device_mem, bytes);
-  }
+  hipError_t res = hipMalloc(&device_mem, bytes);
   if (res != hipSuccess) {
     return absl::InternalError(absl::StrFormat(
         "failed to allocate %d bytes from device: %s", bytes, ToString(res)));
@@ -528,63 +390,14 @@ absl::StatusOr<DeviceAddressBase> RocmExecutor::GetMemoryRange(
                       location.opaque(), ToString(result).c_str()));
 }
 
-absl::StatusOr<std::shared_ptr<DeviceAddressBase>>
-RocmExecutor::CreateOrShareConstant(Stream* stream,
-                                    absl::Span<const uint8_t> content) {
-  absl::MutexLock lock{shared_constants_mu_};
-  // We assume all constants are uniquely identified by this hash. In the
-  // (highly unlikely) event of a hash collision, the program will likely crash
-  // (because the cached constant that will be returned by mistake is unlikely
-  // to have the correct size).
-  absl::uint128 fingerprint = Fingerprint128(absl::string_view(
-      reinterpret_cast<const char*>(content.data()), content.size()));
-  // Must insert nullptr first to get an iterator to the insertion point.
-  auto insert_result = shared_constants_.insert(
-      {fingerprint, std::weak_ptr<DeviceAddressBase>()});
-  auto it = insert_result.first;
-  bool was_already_in_cache = !insert_result.second;
-  std::shared_ptr<DeviceAddressBase> shared_constant;
-
-  if (was_already_in_cache) {
-    shared_constant = it->second.lock();
-  }
-
-  if (shared_constant == nullptr) {
-    // Either the constant wasn't found in the cache, or it was but its
-    // weak_ptr had expired.
-    DeviceAddressBase* new_constant =
-        new DeviceAddressBase(Allocate(content.size(), /*memory_space=*/0));
-    if (new_constant->opaque() == nullptr) {
-      return absl::InternalError(absl::StrFormat(
-          "Failed to allocate %d bytes for new constant", content.size()));
-    }
-
-    ABSL_RETURN_IF_ERROR(
-        stream->Memcpy(new_constant, content.data(), content.size()));
-    absl::Status status = stream->BlockHostUntilDone();
-    if (!status.ok()) {
-      Deallocate(new_constant);
-      status.Update(absl::InternalError(absl::StrFormat(
-          "Memcpy to device address %p failed", new_constant->opaque())));
-      return status;
-    }
-
-    // Capturing 'this' in the custom deleter means this executor must
-    // outlive all shared uses of this constant.
-    shared_constant = std::shared_ptr<DeviceAddressBase>(
-        new_constant, [this](DeviceAddressBase* p) {
-          Deallocate(p);
-          delete p;
-        });
-    it->second = std::weak_ptr<DeviceAddressBase>(shared_constant);
-  }
-
-  return shared_constant;
-}
-
 absl::StatusOr<std::unique_ptr<EventBasedTimer>>
 RocmExecutor::CreateEventBasedTimer(Stream* stream, bool use_delay_kernel) {
-  ABSL_ASSIGN_OR_RETURN(auto timer, RocmTimer::Create(this, stream));
+  const RocmTimer::TimerType timer_type =
+      (use_delay_kernel && ShouldLaunchDelayKernel())
+          ? RocmTimer::TimerType::kDelayKernel
+          : RocmTimer::TimerType::kEventBased;
+
+  ABSL_ASSIGN_OR_RETURN(auto timer, RocmTimer::Create(this, stream, timer_type));
   return std::make_unique<RocmTimer>(std::move(timer));
 }
 
@@ -629,8 +442,6 @@ void RocmExecutor::UnloadKernel(const Kernel* kernel) {
 
 absl::Status RocmExecutor::Init() {
   ABSL_ASSIGN_OR_RETURN(device_, GetDevice(device_ordinal()));
-  ABSL_ASSIGN_OR_RETURN(version_, GetGpuISAVersion(device_));
-
   // Initialize peer access cache for all devices
   int device_count = 0;
   ABSL_RETURN_IF_ERROR(
@@ -766,7 +577,7 @@ DeviceAddressBase RocmExecutor::Allocate(uint64_t size, int64_t mem_space_id) {
       result = CollectiveMemoryAllocate(&rocm_context_, size);
       break;
     case MemorySpace::kDevice:
-      result = DeviceAllocate(&rocm_context_, size, /*is_fine_grained*/ false);
+      result = DeviceAllocate(&rocm_context_, size);
       break;
     case MemorySpace::kHost:
       result = HostAllocate(&rocm_context_, size);
@@ -782,7 +593,7 @@ DeviceAddressBase RocmExecutor::Allocate(uint64_t size, int64_t mem_space_id) {
   // Do not track allocations in device memory since they are the default case.
   if (*result != nullptr && (memory_space == MemorySpace::kCollective ||
                              memory_space == MemorySpace::kHost)) {
-    absl::MutexLock lock{&mu_};
+    absl::MutexLock lock{mu_};
     tracked_allocations_[*result] = memory_space;
   }
   return DeviceAddressBase(*result, size);
@@ -794,7 +605,7 @@ void RocmExecutor::Deallocate(DeviceAddressBase* mem) {
   }
   MemorySpace space = MemorySpace::kDevice;
   {
-    absl::MutexLock lock{&mu_};
+    absl::MutexLock lock{mu_};
     auto it = tracked_allocations_.find(mem->opaque());
     if (it != tracked_allocations_.end()) {
       space = it->second;
@@ -1076,22 +887,6 @@ absl::StatusOr<DeviceAddressBase> RocmExecutor::GetSymbol(
                    reinterpret_cast<uintptr_t>(module_handle.id()), ")"));
 }
 
-namespace {
-absl::Status FillBlockDimLimit(hipDevice_t device, BlockDim* block_dim_limit) {
-  // The BlockDim name is a mismatch against these GRID_DIM_* queries because
-  // we use BlockDims to express the dimensions of blocks within a grid
-  // (as opposed to ThreadDim which expresses the dimensions of threads
-  // within a block).
-  int x, y, z;
-  ABSL_RETURN_IF_ERROR(GetGridLimits(&x, &y, &z, device));
-
-  block_dim_limit->x = x;
-  block_dim_limit->y = y;
-  block_dim_limit->z = z;
-  return absl::OkStatus();
-}
-}  // namespace
-
 absl::StatusOr<std::unique_ptr<Event>> RocmExecutor::CreateEvent() {
   ABSL_ASSIGN_OR_RETURN(auto event, RocmEvent::Create(this, /*allow_timing=*/false));
   return std::make_unique<RocmEvent>(std::move(event));
@@ -1127,144 +922,134 @@ int RocmExecutor::GetGpuStreamPriority(StreamPriority priority) {
 
 absl::StatusOr<std::unique_ptr<DeviceDescription>>
 RocmExecutor::CreateDeviceDescription(int device_ordinal) {
-  ABSL_ASSIGN_OR_RETURN(hipDevice_t device, GetDevice(device_ordinal));
-
-  ABSL_ASSIGN_OR_RETURN(std::string gcn_arch_name, GetGpuGCNArchName(device));
-
   DeviceDescription desc;
+  hipDeviceProp_t prop;
+  ABSL_RETURN_IF_ERROR(ToStatus(hipGetDeviceProperties(&prop, device_ordinal),
+                           "failed to query device properties"));
 
-  std::string pci_bus_id = GetPCIBusID(device);
-  pci_bus_id = absl::AsciiStrToLower(pci_bus_id);
-  desc.set_pci_bus_id(pci_bus_id);
   {
-    // Read the NUMA node corresponding to the PCI bus ID out of sysfs.
-    std::optional<int> numa_node = ReadNumaNode(pci_bus_id, device_ordinal);
-    // If the kernel reports -1, adjust to 0; leave as -1 if no value could be
-    // obtained.
-    desc.set_numa_node(numa_node.has_value() ? std::max(0, *numa_node)
-                                             : tsl::port::kNUMANoAffinity);
+    ABSL_ASSIGN_OR_RETURN(std::string pci_bus_id, GetPCIBusID(device_ordinal));
+    desc.set_pci_bus_id(pci_bus_id);
   }
 
-  hipDeviceProp_t prop;
-  if (GetDeviceProperties(&prop, device_ordinal)) {
-    desc.set_threads_per_block_limit(prop.maxThreadsPerBlock);
+  {
+    int32_t numa_node;
+    ABSL_RETURN_IF_ERROR(ToStatus(
+        hipDeviceGetAttribute(&numa_node, hipDeviceAttributeHostNumaId,
+                              static_cast<hipDevice_t>(device_ordinal)),
+        "failed to get device host numa id"));
 
+    desc.set_numa_node(numa_node);
+  }
+  {
+    std::string gcn_arch_name(prop.gcnArchName);
+    desc.set_name(prop.name[0] == '\0' ? gcn_arch_name
+                                       : std::string(prop.name));
+    desc.set_platform_version(
+        absl::StrCat("AMDGPU ISA version: ", gcn_arch_name));
+    desc.set_rocm_compute_capability(std::move(gcn_arch_name));
+  }
+
+  desc.set_threads_per_block_limit(prop.maxThreadsPerBlock);
+  {
     ThreadDim thread_dim_limit;
     thread_dim_limit.x = prop.maxThreadsDim[0];
     thread_dim_limit.y = prop.maxThreadsDim[1];
     thread_dim_limit.z = prop.maxThreadsDim[2];
     desc.set_thread_dim_limit(thread_dim_limit);
-
-    float clock_rate_ghz = static_cast<float>(prop.clockRate) / 1e6;
-    desc.set_clock_rate_ghz(clock_rate_ghz);
-
-    // mem_bandwidth = 2 * mem_bus_width_in_bytes * mem_clock_rate_in_hz
-    int64_t memory_bandwidth =
-        2 * (static_cast<int64_t>(prop.memoryBusWidth) / 8) *
-        (static_cast<int64_t>(prop.memoryClockRate) * 1000);
-    desc.set_memory_bandwidth(memory_bandwidth);
-
-    desc.set_l2_cache_size(prop.l2CacheSize);
   }
 
+  float clock_rate_ghz = static_cast<float>(prop.clockRate) / 1e6;
+  desc.set_clock_rate_ghz(clock_rate_ghz);
+
+  // HIP reports the memory controller clock (UCLK), not the data-rate clock,
+  // so the legacy `2 * bus * clock` formula undercounts on HBM3+/GDDR6.
+  // GetRocmMemoryBandwidth prefers the SMI firmware peak, then a per-gfx
+  // peak, then that formula.
+  desc.set_memory_bandwidth(gpu::GetRocmMemoryBandwidth(
+      desc.pci_bus_id(),
+      *desc.gpu_compute_capability().rocm_compute_capability(),
+      prop.memoryBusWidth, prop.memoryClockRate));
+
+  desc.set_l2_cache_size(prop.l2CacheSize);
+
   {
-    std::optional<int64_t> pcie_bw = gpu::GetRocmPcieBandwidth(pci_bus_id);
-    if (pcie_bw.has_value()) {
+    absl::StatusOr<int64_t> pcie_bw =
+        gpu::GetRocmPcieBandwidth(desc.pci_bus_id());
+    if (pcie_bw.ok()) {
       desc.set_pcie_bandwidth(*pcie_bw);
     } else {
       LOG(WARNING) << "Could not determine PCIe bandwidth for device "
-                   << device_ordinal
-                   << " via rocm_smi. Assuming PCIe Gen4 x16.";
+                   << device_ordinal << " via SMI ("
+                   << pcie_bw.status().message()
+                   << "). Assuming PCIe Gen4 x16.";
       desc.set_pcie_bandwidth(32LL * 1024 * 1024 * 1024);
     }
   }
 
   {
-    gpu::XgmiTopologyInfo xgmi = gpu::GetRocmXgmiTopology(pci_bus_id);
-    if (xgmi.active_links > 0) {
+    absl::StatusOr<gpu::XgmiTopologyInfo> xgmi =
+        gpu::GetRocmXgmiTopology(desc.pci_bus_id());
+    if (!xgmi.ok()) {
+      LOG(WARNING) << "Could not determine xGMI topology for device "
+                   << device_ordinal << " via SMI: " << xgmi.status().message();
+    } else if (xgmi->active_links > 0) {
       DeviceInterconnectInfo info;
-      info.active_links = xgmi.active_links;
+      info.active_links = xgmi->active_links;
       desc.set_device_interconnect_info(info);
       VLOG(1) << "Device " << device_ordinal << ": detected "
-              << xgmi.active_links << " active xGMI links"
-              << " (hive_id=" << xgmi.hive_id << ")";
+              << xgmi->active_links << " active xGMI links"
+              << " (hive_id=" << xgmi->hive_id << ")";
     }
   }
 
-  {
-    auto ecc_enabled_or = IsEccEnabled(device);
-    if (!ecc_enabled_or.ok()) {
-      LOG(ERROR) << "Device " << device_ordinal
-                 << ": ECC status query failed: " << ecc_enabled_or.status();
-      return ecc_enabled_or.status();
-    }
-    desc.set_ecc_enabled(*ecc_enabled_or);
-  }
-
-  uint64_t device_memory_size = 0;
-  {
-    size_t value = 0;
-    hipError_t res = hipDeviceTotalMem(&value, device);
-    if (res == hipSuccess) {
-      device_memory_size = value;
-    } else {
-      LOG(ERROR) << "failed to query total available memory: " << ToString(res);
-    }
-  }
-  desc.set_device_memory_size(device_memory_size);
-
+  desc.set_ecc_enabled(prop.ECCEnabled);
+  desc.set_device_memory_size(prop.totalGlobalMem);
   {
     BlockDim block_dim_limit;
-    ABSL_RETURN_IF_ERROR(FillBlockDimLimit(device, &block_dim_limit));
+    block_dim_limit.x = prop.maxGridSize[0];
+    block_dim_limit.y = prop.maxGridSize[1];
+    block_dim_limit.z = prop.maxGridSize[2];
     desc.set_block_dim_limit(block_dim_limit);
   }
 
-  {
-    ABSL_ASSIGN_OR_RETURN(std::string device_name, GetDeviceName(device));
-    desc.set_name(device_name.empty() ? gcn_arch_name : device_name);
-  }
-
-  desc.set_platform_version(
-      absl::StrCat("AMDGPU ISA version: ", gcn_arch_name));
-
-  // TODO(leary) should be a way to query this from the driver, but this is
-  // unlikely to change for us any time soon.
   desc.set_device_address_bits(64);
 
   desc.set_device_vendor("Advanced Micro Devices, Inc");
-  desc.set_rocm_compute_capability(gcn_arch_name);
 
-  desc.set_shared_memory_per_core(GetMaxSharedMemoryPerCore(device).value());
-  desc.set_shared_memory_per_block(GetMaxSharedMemoryPerBlock(device).value());
-  desc.set_shared_memory_per_block_optin(
-      GetMaxSharedMemoryPerBlock(device).value());
-  int core_count = GetMultiprocessorCount(device).value();
-  desc.set_core_count(core_count);
-  // TODO(ROCm): replace this hardcoded value with a per-arch lookup table and
-  // populate scalar_unit_description / matrix_unit_description so the perf
-  // model picks the right FP32 path (vector vs. matrix).
-  desc.set_fpus_per_core(128);
-  desc.set_threads_per_core_limit(
-      GetMaxThreadsPerMultiprocessor(device).value());
-  desc.set_registers_per_block_limit(GetMaxRegistersPerBlock(device).value());
-  desc.set_threads_per_warp(GetThreadsPerWarp(device).value());
+  desc.set_shared_memory_per_core(prop.maxSharedMemoryPerMultiProcessor);
+  desc.set_shared_memory_per_block(prop.sharedMemPerBlock);
+  desc.set_shared_memory_per_block_optin(prop.sharedMemPerBlockOptin);
+  desc.set_core_count(prop.multiProcessorCount);
   {
-    ABSL_ASSIGN_OR_RETURN(int64_t regs_per_mp,
-                     GetMaxRegistersPerMultiprocessor(device));
-    desc.set_registers_per_core_limit(regs_per_mp);
+    desc.set_fpus_per_core(GetFpusPerCore(desc.gpu_compute_capability()));
+    FillExecutionUnitDesc(desc.gpu_compute_capability(), desc.clock_rate_ghz(),
+                          desc);
   }
+  desc.set_threads_per_core_limit(prop.maxThreadsPerMultiProcessor);
+  desc.set_registers_per_block_limit(prop.regsPerBlock);
+  desc.set_threads_per_warp(prop.warpSize);
+  desc.set_registers_per_core_limit(prop.regsPerMultiprocessor);
+
   desc.set_compile_time_toolkit_version(
       SemanticVersion{HIP_VERSION_MAJOR, HIP_VERSION_MINOR, HIP_VERSION_PATCH});
-  int32_t runtime_version;
-  ABSL_RETURN_IF_ERROR(ToStatus(hipRuntimeGetVersion(&runtime_version),
-                           "Failed call to hipRuntimeGetVersion"));
-  desc.set_runtime_version(
-      ParseRocmVersion(runtime_version).value_or(SemanticVersion{0, 0, 0}));
-  int32_t driver_version;
-  ABSL_RETURN_IF_ERROR(ToStatus(hipDriverGetVersion(&driver_version),
-                           "Could not get driver version"));
-  desc.set_driver_version(
-      ParseRocmVersion(driver_version).value_or(SemanticVersion{0, 0, 0}));
+  {
+    int32_t runtime_version;
+    ABSL_RETURN_IF_ERROR(ToStatus(hipRuntimeGetVersion(&runtime_version),
+                             "Failed call to hipRuntimeGetVersion"));
+    desc.set_runtime_version(
+        ParseRocmVersion(runtime_version).value_or(SemanticVersion{0, 0, 0}));
+  }
+  {
+    int32_t driver_version;
+    ABSL_RETURN_IF_ERROR(ToStatus(hipDriverGetVersion(&driver_version),
+                             "Could not get driver version"));
+    desc.set_driver_version(
+        ParseRocmVersion(driver_version).value_or(SemanticVersion{0, 0, 0}));
+  }
+  // This is currently hardcoded in rocm_dnn.cc.
+  // TODO(ROCm): Query MIOpen version instead of hardcoding.
+  desc.set_dnn_version(SemanticVersion(1, 3, 0));
 
   // It would be better to use the PCI device ID or some other truly unique
   // identifier for the GPU model.  But getting this requires using NVML or
@@ -1275,8 +1060,8 @@ RocmExecutor::CreateDeviceDescription(int device_ordinal) {
   //
   // TODO(jlebar): This really should be more unique.  In CUDA land, we mix in
   // the clock speed and L2 cache size.
-  desc.set_model_str(
-      absl::StrFormat("%dB RAM, %d cores", device_memory_size, core_count));
+  desc.set_model_str(absl::StrFormat(
+      "%dB RAM, %d cores", desc.device_memory_size(), desc.core_count()));
 
   return std::make_unique<DeviceDescription>(std::move(desc));
 }
@@ -1285,6 +1070,17 @@ absl::StatusOr<MemorySpace> RocmExecutor::GetPointerMemorySpace(
     const void* ptr) {
   hipDeviceptr_t pointer =
       reinterpret_cast<hipDeviceptr_t>(const_cast<void*>(ptr));
+
+  // Managed memory is reported with a device/unified memory type depending on
+  // where it currently resides, so query the managed attribute first (as the
+  // CUDA executor does) to classify it consistently.
+  unsigned int is_managed = 0;
+  if (hipPointerGetAttribute(&is_managed, HIP_POINTER_ATTRIBUTE_IS_MANAGED,
+                             pointer) == hipSuccess &&
+      is_managed) {
+    return MemorySpace::kUnified;
+  }
+
   unsigned int value;
   hipError_t result = hipPointerGetAttribute(
       &value, HIP_POINTER_ATTRIBUTE_MEMORY_TYPE, pointer);
@@ -1294,6 +1090,9 @@ absl::StatusOr<MemorySpace> RocmExecutor::GetPointerMemorySpace(
         return MemorySpace::kDevice;
       case hipMemoryTypeHost:
         return MemorySpace::kHost;
+      case hipMemoryTypeManaged:
+      case hipMemoryTypeUnified:
+        return MemorySpace::kUnified;
       default:
         return absl::InternalError(
             absl::StrCat("unknown memory space provided by ROCM API: ", value));
@@ -1312,9 +1111,12 @@ bool RocmExecutor::IsHostMemoryPinned(const void* ptr, uint64_t size) {
   hipDeviceptr_t pointer =
       reinterpret_cast<hipDeviceptr_t>(const_cast<void*>(ptr));
 
-  uint64_t start_addr;
-  uint64_t range_size;
-  unsigned int memory_type;
+  // For pageable host memory, hipDrvPointerGetAttributes succeeds but doesn't
+  // write RANGE_START_ADDR and RANGE_SIZE. So don't leave the results
+  // uninitialized.
+  uint64_t start_addr = 0;
+  uint64_t range_size = 0;
+  unsigned int memory_type = 0;
   hipPointer_attribute attrs[3] = {HIP_POINTER_ATTRIBUTE_MEMORY_TYPE,
                                    HIP_POINTER_ATTRIBUTE_RANGE_START_ADDR,
                                    HIP_POINTER_ATTRIBUTE_RANGE_SIZE};

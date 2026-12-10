@@ -1,4 +1,4 @@
-# Release 2.22.0
+# Release 2.23.0
 
 ## TensorFlow
 
@@ -6,66 +6,135 @@
 
 ### Breaking Changes
 
-The TensorBoard dependency is no longer included by default. If you use `tf.summary.*` APIs or `tf.keras.callbacks.TensorBoard`, please install the `tensorboard` package separately (`pip install tensorboard`). Otherwise, TensorFlow will raise an ImportError.
-
-In `tensorflow/c/experimental/filesystem/filesystem_interface.h`, removed `TF_TransactionToken` and associated APIs.
+*   **Build System**:
+    *   TensorFlow now requires Bazel **8.8.2** and builds with **Bzlmod**
+        (`MODULE.bazel`) enabled by default (`--enable_bzlmod
+        --noenable_workspace`). Legacy `--config=workspace` builds remain
+        temporarily available on Linux and macOS during the transition while
+        downstream projects migrate; Windows builds require Bzlmod.
+*   **C++ and CUDA Dependency Upgrades**:
+    *   `protobuf` upgraded to **33.6** (`protobuf` Python requirement bumped to
+        `6.33.6`): `Descriptor::name()`, `Descriptor::full_name()`, and related
+        accessors now return `absl::string_view`, and `MessageLite` requires
+        complete types in additional contexts.
+    *   `abseil-cpp` upgraded to **20260526.0**, `grpc` upgraded to **1.81.0**,
+        and `pybind11_bazel` upgraded to **3.0.0** (with `pybind11_abseil`
+        static status caster registration).
+    *   CUDA `CCCL` upgraded to **3.4.0** (`Thrust 3.2+`, which replaces
+        `thrust::detail::iterator_facade_category` with
+        `thrust::detail::iterator_facade_category_t`).
 
 ### Known Caveats
 
-* <CAVEATS REGARDING THE RELEASE (BUT NOT BREAKING CHANGES).>
-* <ADDING/BUMPING DEPENDENCIES SHOULD GO HERE>
-* <KNOWN LACK OF SUPPORT ON SOME PLATFORM, SHOULD GO HERE>
+*   <CAVEATS REGARDING THE RELEASE (BUT NOT BREAKING CHANGES).>
 
 ### Major Features and Improvements
 
 * `tf.lite`
-    * Adds support for QUI4 (Quantized Unsigned 4-bit) in Dequantize operator.
-    * Adds support for FP16 and BF16 in Unpack operator.
-    * Adds support for FP16 in Transpose and DynamicUpdateSlice operator.
-    * Transpose now supports up to 8D tensors.
-    * Adds support for FLOAT8_E4M3FN and FLOAT8_E5M2 data types.
+    * Adds blockwise quantization support in the converter and `quant_spec` metadata in `FullyConnectedOptions`.
+    * `tfl.sum` now supports FLOAT16 inputs and outputs (SUM op version 3).
+    * `tfl.cast` now supports casting packed INT2/INT4/UINT4 inputs to any non-packed output type (CAST op version 10).
+    * `tfl.dequantize` now supports inputs quantized with N-D blockwise quantization (`BlockwiseQuantization.block_shape`) (DEQUANTIZE op version 10).
+    * `tfl.batch_matmul` now supports RHS inputs quantized with N-D blockwise quantization (`BlockwiseQuantization.block_shape`) alongside INT8 affine LHS and output tensors (BATCH_MATMUL op version 5).
+    * `tfl.fully_connected` now supports INT2, INT4, UINT4, INT8, UINT8 and INT16 filters quantized with N-D blockwise quantization (`BlockwiseQuantization.block_shape`), including fractional zero points, alongside INT8 per-tensor input and output tensors and an optional INT32 bias carrying its own scale (FULLY_CONNECTED op version 16).
+    * `tfl.fully_connected` now supports dynamic range (hybrid) quantization with N-D blockwise quantized filters: FLOAT32 or FLOAT16 input and output, with each input row quantized to INT8 at runtime (symmetrically by default, or asymmetrically with its own zero point when `asymmetric_quantize_inputs` is set), and an optional bias of the input type or FLOAT32 (FULLY_CONNECTED op version 17).
+    * `tfl.quantize` now supports FLOAT16 inputs on the CPU kernels (quantized as FLOAT32), to per-tensor INT4, UINT4, INT8, UINT8 and INT16 and per-channel INT8, UINT8 and INT16 outputs.
+    * `tfl.embedding_lookup` now supports INT2, INT4, UINT4, INT8, UINT8 and INT16 tables quantized with N-D blockwise quantization (`BlockwiseQuantization.block_shape`), including fractional zero points such as a centered INT2 grid, with FLOAT32 or FLOAT16 outputs (EMBEDDING_LOOKUP op version 6). The converter folds constant blockwise dequantized tables into such lookups.
+    * `tfl.logistic` now accepts FLOAT16 inputs and outputs (the LOGISTIC kernel already supports them at version 1), and the converter fuses float16 sigmoids into it, including the overflow-free `select(x >= 0, 1, exp(-|x|)) / (1 + exp(-|x|))` form that JAX lowers `jax.nn.sigmoid` to.
+    * Added int8-input, float32/float16-output support to `FULLY_CONNECTED` (v18) and `BATCH_MATMUL` (v6) reference kernels.
+* `tf.function` / `PolymorphicFunction`:
+    * Added `clear_cache()` method to `PolymorphicFunction` to explicitly clear compiled concrete functions and dispatch tables, freeing retained graph memory.
+* `tf.distribute.experimental`
+    * Introduces `tf.distribute.experimental.auto_strategy`, a dynamic factory API that automatically detects available hardware (TPUs, multiple GPUs, or multi-worker clusters via `TF_CONFIG`) and resolves the optimal distribution strategy, safely falling back to single device execution.
+*   `tf.experimental.fold`: Adds support for folding/reconstructing image
+    tensors from extracted spatial patches as an inverse operation to
+    `tf.image.extract_patches`.
 
 ### Bug Fixes and Other Changes
 
-* `BatchFunction Operator`
-    * Adds the `num_warmup_batch_threads` op attribute to support a separate thread pool for processing warmup requests.
-* `TensorFlow API`
-    * Exports `__new__` in public API golden files for subclasses of `tuple` (like `tf.io.FixedLenFeature`) to fix false positives during static type checking.>
-* `tf.data`
-    * Fixes a bug in `tf.data.Dataset.scan` where the shape of the state returned by `scan_func` was not strictly validated against the initial state.
-*   `tf.experimental.numpy`
-
-    *   `tf.experimental.numpy.isclose` and `tf.experimental.numpy.allclose` now
-        apply `rtol` and `atol` to integer inputs, matching NumPy, instead of
-        comparing with pure equality. The comparison stays in integer
-        arithmetic; combining integer inputs with floating-point tolerances
-        (including the defaults) now raises an error unless automatic type
-        promotion is enabled, which keeps the cost of promotion opt-in.
-
-*   oneDNN (MKL) convolution and transpose kernels
-
-    *   Raises `InvalidArgumentError` instead of aborting the process for a
-        rank-mismatched `Conv3DBackpropFilterV2` input and for
-        `ConjugateTranspose` on a scalar. Fixes
-        [#118340](https://github.com/tensorflow/tensorflow/issues/118340) and
-        [#118345](https://github.com/tensorflow/tensorflow/issues/118345).
-
-*   `tf.image.non_max_suppression`
-
-    *   Fixes a segmentation fault under `jit_compile=True` when `boxes` and
-        `scores` are empty. The XLA lowering now returns an empty selection,
-        matching the non-XLA kernels. Fixes
-        [#117245](https://github.com/tensorflow/tensorflow/issues/117245).
-
-* <SIMILAR TO ABOVE SECTION, BUT FOR OTHER IMPORTANT CHANGES / BUG FIXES>
-* <IF A CHANGE CLOSES A GITHUB ISSUE, IT SHOULD BE DOCUMENTED HERE>
-* <NOTES SHOULD BE GROUPED PER AREA>
+*   `tf.linalg.band_part`: `num_lower` and `num_upper` values that exceed the
+    number of rows or columns of the input are now clamped to the matrix
+    dimensions instead of raising an `InvalidArgumentError`. This matches the
+    documented definition of the op and the behavior of the XLA lowering used by
+    `tf.function(jit_compile=True)`.
+*   `tf.image.resize_with_pad`: the resized size and padding are now computed
+    exactly instead of in float32. For some sizes the image used to be scaled
+    one pixel short of the target and padded with a row or column of zeros
+    (e.g. 512x512 to 224x224), or placed one pixel off center.
+*   `tf.signal.hann_window` and `tf.signal.hamming_window`: `periodic=True`
+    (the default) now also produces a periodic window for odd
+    `window_length`. Previously odd lengths always got the symmetric window,
+    so `tf.signal.stft` and `tf.signal.inverse_stft` with the default window
+    and an odd `frame_length` now return different values. The new values
+    match `scipy.signal.get_window` and `tf.raw_ops.AudioSpectrogram`.
+*   `tf.dtypes.saturate_cast`: `int64` inputs no longer get a wrong upper limit
+    on x86 when the output dtype can hold the `int64` maximum, which clamped
+    every value to the `int64` minimum. `uint32` and `uint64` inputs no longer
+    raise `NotFoundError`.
+*   `tf.data.experimental.CsvDataset` and `make_csv_dataset`: restoring an
+    iterator from a checkpoint with `header=True` no longer loses rows or fails
+    with a parse error.
+*   `tf.vectorized_map`, `tf.GradientTape.jacobian` and `batch_jacobian`:
+    `tf.roll` with a negative axis no longer rolls along the wrong dimension,
+    which could mix values between batch elements or return a wrong Jacobian.
+*   `tf.vectorized_map` / `parallel_for`: `tf.gather` with loop-dependent
+    indices and loop-invariant params now handles negative `batch_dims` and
+    symbolic `axis` tensors instead of raising shape errors or
+    `OperatorNotAllowedInGraphError`.
+*   `tf.nn.elu`: Fixes the second derivative computed by automatic
+    differentiation for small negative inputs. There `elu(x)` rounds to `0.0`,
+    which made the backward pass of the gradient take the positive branch and
+    return `0` instead of a value close to `1`. Fixes
+    [#124830](https://github.com/tensorflow/tensorflow/issues/124830).
 
 ## Thanks to our Contributors
 
 This release contains contributions from many people at Google, as well as:
 
 <INSERT>, <NAME>, <HERE>, <USING>, <GITHUB>, <HANDLE>
+
+# Release 2.22.0
+
+## TensorFlow
+
+### Breaking Changes
+
+* The TensorBoard dependency is no longer included by default. If you use `tf.summary.*` APIs or `tf.keras.callbacks.TensorBoard`, please install the `tensorboard` package separately (`pip install tensorboard`). Otherwise, TensorFlow will raise an `ImportError`.
+* In `tensorflow/c/experimental/filesystem/filesystem_interface.h`, removed `TF_TransactionToken` and associated APIs.
+
+### Major Features and Improvements
+
+* **Python 3.14 Support:** Added official support for Python 3.14 (`cp314`) across Linux, macOS, and Windows (supporting Python 3.10–3.14).
+* **NVIDIA CUDA 13 Support:** Added initial CUDA 13.0 + cuDNN 9.12 support via the dedicated `tensorflow-cuda13` package (`pip install tensorflow-cuda13`), alongside default CUDA 12.5 + cuDNN 9.10 wheels.
+* **Intel oneDNN v3.14.1:** Upgraded Intel oneDNN to v3.14.1 with optimized convolution and transpose kernels.
+* **Stable Keras Dependency:** Pinned stable `keras >= 3.12.0` (replacing `keras-nightly`).
+* `tf.lite`:
+  * Adds support for `QUI4` (Quantized Unsigned 4-bit) in the `Dequantize` operator.
+  * Adds support for FP16 and BF16 in the `Unpack` operator.
+  * Adds support for FP16 in the `Transpose` and `DynamicUpdateSlice` operators.
+  * `Transpose` now supports up to 8D tensors.
+  * Adds support for `FLOAT8_E4M3FN` and `FLOAT8_E5M2` data types.
+
+### Bug Fixes and Other Changes
+
+* **Custom-Op Shim & Build Rules:** Exported `tf_op_shim` sources (`shape.cc`, `tf_op_shim.cc`, `tf_tensor_view.cc`), fixed protobuf attribute lookup across shared-library boundaries for downstream custom-op libraries, and fixed boolean parsing of `USE_PYWRAP_RULES` ([#129858](https://github.com/tensorflow/tensorflow/pull/129858)).
+* **`CheckpointReader`:** Releases the Python GIL during synchronous read operations to prevent deadlocks under multithreading.
+* **CUDA Driver Logging:** Demoted missing CUDA driver messages from warning/info to `VLOG(1)` on CPU-only machines to eliminate noisy STDERR output on import.
+* **oneDNN (MKL) Kernels:** Raises `InvalidArgumentError` instead of aborting the process for rank-mismatched `Conv3DBackpropFilterV2` inputs and scalar `ConjugateTranspose`. Fixes [#118340](https://github.com/tensorflow/tensorflow/issues/118340) and [#118345](https://github.com/tensorflow/tensorflow/issues/118345).
+* **`BatchFunction` Operator:** Adds `num_warmup_batch_threads` and `per_criticality_batch_timeout_micros` op attributes.
+* **TensorFlow API:** Exports `__new__` in public API golden files for subclasses of `tuple` (e.g., `tf.io.FixedLenFeature`) to fix false positives during static type checking.
+* **`tf.data`:** Fixes a bug in `tf.data.Dataset.scan` where the shape of the state returned by `scan_func` was not strictly validated against the initial state.
+* **`tf.image.adjust_contrast`:** Registers the missing Python gradient for `AdjustContrastv2` so it can be differentiated with `GradientTape`. Fixes [#126083](https://github.com/tensorflow/tensorflow/issues/126083).
+* **`tf.nn.softsign`:** Fixes second-order gradients of `tf.nn.softsign`.
+* **`tf.math.reciprocal`:** Constrains XLA registration of `Reciprocal` and `Inv` to device-supported types so `jit_compile=True` no longer silently accepts integer inputs. Fixes [#126414](https://github.com/tensorflow/tensorflow/issues/126414).
+* **`tf.experimental.numpy`:** `isclose` and `allclose` now apply `rtol` and `atol` to integer inputs, matching NumPy, instead of comparing with pure equality. The comparison stays in integer arithmetic; combining integer inputs with floating-point tolerances (including the defaults) now raises an error unless automatic type promotion is enabled, which keeps the cost of promotion opt-in.
+* **`tf.image.non_max_suppression`:** Fixes a segmentation fault under `jit_compile=True` when `boxes` and `scores` are empty. Fixes [#117245](https://github.com/tensorflow/tensorflow/issues/117245).
+
+## Thanks to our Contributors
+
+This release contains contributions from many people at Google, as well as:
+
+0xASTRA, 3zzzz_0x, aarushisingh04, Abdul Wahab Ahmed Khan, Abhijeet Awasthi, abhijeet117, Abhinav Srivastava, Adi-Il, Adil Burak Şen, adilburaksen, Adithyan Ak, Aditya Gaurav, Ag Ramesh, Ahmed Sagar, Akhil Goel, Alex Y. Chan, Aman Sachan, andersendsa, animesh68, Ankit Vishwakarma, Anna Mayne, Anthony Platanios, Anupam Mediratta, Anupamkumar-1, Apoorv Darshan, AratiGanesh, Arun, Ashiq Imran, Ashish Rao, Ashitesh Singh, Ashutosh Kumar Singh, Ashutosh0x, Avneesh Jadhav, Ayaka Mikazuki, Beans, Benjamin Demaille, Bhavani Subramanian, Bradley Fargo, C. Antonio Sánchez, Chao, Chenna-Nagesh, Chenxi Hou, Chirag, Chirag Wattamwar, Christian Aurich, chuanzhisongshu, Chunyu Jin, clarke, Cocoa, CodeByMoriarty, codeXsidd, complexbulb, Corentin Kerisit, cuishuang, Cyrax321, Daksh Prajapati, Dakshprajapati-Afk, Daniil S, Danyal Ahmed, David Nichols, debaditya, Deep Patel, dependabot[bot], destro4evr, Dlcompilers-Infra-Bot, Doehyun Baek, Dragan Mladjenovic, Edrilan Berisha, Eetu Sjöblom, Elshad Toklayev, Emil Nichita, Emily, endorphin13, evilgensec, Eylon Eliyahu Krause, Faijul Amin, Florian Assmuth, foodlook, Furkan Egecan Nizam, FuZoe, gaurides, gladiator9797, Gulsum Gudukbay Akbulut, Guozhong Zhuang, Hanuman Singh, Harsha H S, Harsha Hs, Henry Bergin, Hsien-Ching Chung, htalaco, Hunterkritik-Byte, Huy Phung, Ian Tayler Lessa, Javid Khan, Jean-Baptiste Braun, Jian Li, Johannes Tenhumberg, Johnny Qiu, Justin Chiu, Kaivalya-Cyber, Kanvi Khanna, Kasper Nielsen, keerthanakadiri, Kejie Zhang, Kevin Barre, Keyur Ranipa, kgotlinux, kiwigitops, Kobi Hikri, kokol16, Kuldeeep18, Lakshit Verma, Lakshmi Arunachalam, Lao Fan, Lia, Linchen1-Robot, liruiyi, Luca Bruni, Maddipatla Chatan, madhanalagarsamy, Manish Reddy, Manjunath Gaonkar, Marco Minutoli, masaya.shiramizu, Matt Van Horn, Max Riffi-Aslett, Maxime France-Pillois, mcuiaws, Melissa Weber Mendonça, Mert Çakır, Michael Goldfarb, Milica Makevic, Min Htet Myet, Mina Ibrahim, Ming-Xu Huang, mohamedelabbas1996, Mohammadmseet-Hue, Mohammed Adib, mraunak, Mundur, Myself-Praveen, Nikhil Bhargava, Nikhita Hegde, Nishad Shabbir, Noxtimo, Nurul Gofran, nurulgofran, Oleg Eterevsky, Oliver Zhang, Olli Lupton, Om Thakkar, Omar Khaleel, Pavel Emeliyanenko, Pavithra Eswaramoorthy, pemeliya, Pham Binh, Praneeth Kodumagulla, Prasanna Dabi, prasanna8585, Priyanshu Doshi, Punya Modi, PwntGambit, qgao007, Qiu-Tiandev, Rachit-Mangawa, RadikHoroshev, Raghunandan Kumar, Rahul-S-007, Remin Franklin Eliyas, Ricardo Salveti, Rishu Ranjan, Roy Kim, rstar327, Ruturaj Kiran Vaidya, RuwanpuragePawan, Ryan Benney, Sahil Bhardwaj, Sai Ramineni, Sairam Veereddy, Saketh Reddy Pingili, Saksham Kapoor, Saksham Singh Rathore, Sam Ezeh, Samaresh Kumar Singh, SamareshSingh, Sankalp Thakur, Sepuri-Sai-Krishna, Sevin Fide Varoglu, Shanbin Ke, Shaogang Wang, Shin, Shinpache Shimura, shreyas, Som Tripathi, Srijan Upadhyay, Sudam Ranasinghe, Sumit Chauhan, Syed Mohammed Nayyar, Syed Osama Ali Shah, Techie03, Teerth Sharma, Terry Sun, Tirth, Tj Xu, tongke, Trighap52, Tristan, tsrw2048, Tushar Darote, Vaggelis, Vaisman, Vamshi Kiran Alugulla, Veer Jain, vfdev, Vibhor Gautam, VibhorGautam, Ville Vesilehto, VirajMishra1, Vishwak Thatikonda, Wei Wang, wilmerdooley, Xuefei Jiang, y198nt, Yash2277-Ctrl, Yasir Ashfaq, yasiribmcon, Yigtwxx, Yimei Sun, Zach, Zhihao "Zephyr" Yao, Zoranjovanovic-Ns
 
 # Release 2.21.0
 
@@ -1878,7 +1947,7 @@ Add an upper bound for `protobuf` in `setup.py` since `protobuf` after version 3
     try it out, though be aware that the DTensor API is experimental and up-to
     backward-incompatible changes. DTensor and Keras integration is published
     under `tf.keras.dtensor` in this release (refer to the `tf.keras` entry).
-    The tutoral and guide for DTensor will be published on
+    The tutorial and guide for DTensor will be published on
     https://www.tensorflow.org/. Please stay tuned.
 
 *   [oneDNN CPU performance optimizations](https://github.com/tensorflow/community/blob/master/rfcs/20210930-enable-onednn-ops.md)
@@ -3464,7 +3533,7 @@ This release introduces several vulnerability fixes:
     *   Promoting `tf.data.experimental.scan` API to `tf.data.Dataset.scan` and
         deprecating the experimental endpoint.
     *   Promoting `tf.data.experimental.snapshot` API to
-        `tf.data.Dataset.shapshot` and deprecating the experimental endpoint.
+        `tf.data.Dataset.snapshot` and deprecating the experimental endpoint.
     *   Promoting `tf.data.experimental.take_while` API to
         `tf.data.Dataset.take_while` and deprecating the experimental endpoint.
     *   Promoting `tf.data.experimental.ThreadingOptions` API to
@@ -3496,7 +3565,7 @@ This release introduces several vulnerability fixes:
     *   Add `keepdims` argument to all `GlobalPooling` layers.
     *   Add `include_preprocessing` argument to `MobileNetV3` architectures to
         control the inclusion of `Rescaling` layer in the model.
-    *   Add optional argument (`force`) to `make_(train|test|predict)_funtion`
+    *   Add optional argument (`force`) to `make_(train|test|predict)_function`
         methods to skip the cached function and generate a new one. This is
         useful to regenerate in a single call the compiled training function
         when any `.trainable` attribute of any model's layer has changed.
@@ -8354,7 +8423,7 @@ love to hear your migration feedback and questions.
         transition canned Estimators that are warm started from
         `tf.train.Optimizers` to `tf.keras.optimizers`.
     *   Losses are scaled in canned estimator v2 and not in the optimizers
-        anymore. If you are using Estimator + distribution strategy + optimikzer
+        anymore. If you are using Estimator + distribution strategy + optimizer
         v1 then the behavior does not change. This implies that if you are using
         custom estimator with optimizer v2, you have to scale losses. We have
         new utilities to help scale losses `tf.nn.compute_average_loss`,

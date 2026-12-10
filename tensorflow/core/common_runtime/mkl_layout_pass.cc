@@ -1593,12 +1593,18 @@ class MklLayoutRewritePass : public GraphOptimizationPass {
 
     string data_format_str;
     TensorFormat data_format;
-    std::vector<int32> ksize, strides;
+    // Read `ksize` and `strides` as int64_t, the type attributes are stored
+    // in, so that a value outside the int32 range reaches the kernel, which
+    // rejects it, instead of aborting here.
+    std::vector<int64_t> ksize, strides;
     TF_CHECK_OK(GetNodeAttr(n->def(), "ksize", &ksize));
     TF_CHECK_OK(GetNodeAttr(n->def(), "strides", &strides));
     TF_CHECK_OK(GetNodeAttr(n->def(), "data_format", &data_format_str));
     bool result = FormatFromString(data_format_str, &data_format);
-    DCHECK(result);
+    // The oneDNN MaxPool ops accept only NHWC and NCHW (NDHWC and NCDHW in 3D).
+    if (!result || (data_format != FORMAT_NHWC && data_format != FORMAT_NCHW)) {
+      return false;
+    }
 
     // Condition that specifies non-batch-wise and non-depth-wise pooling.
     if (GetTensorDim(ksize, data_format, 'N') == 1 &&
@@ -2077,8 +2083,8 @@ class MklLayoutRewritePass : public GraphOptimizationPass {
   static void CopyAttrsQuantizedConv2D(const Node* orig_node, NodeBuilder* nb,
                                        bool change_format = false);
   static void CopyFormatAttrsConv(const Node* orig_node, NodeBuilder* nb,
-                                  const std::vector<int32>& strides,
-                                  const std::vector<int32>& dilations,
+                                  const std::vector<int64_t>& strides,
+                                  const std::vector<int64_t>& dilations,
                                   bool change_format = false);
 
   static void CopyAttrsQuantizedMatMulWithBias(const Node* orig_node,
@@ -2694,9 +2700,9 @@ void MklLayoutRewritePass::CopyAttrsConv(const Node* orig_node, NodeBuilder* nb,
                                          bool change_format) {
   DataType T;
   string padding;
-  std::vector<int32> strides;
-  std::vector<int32> dilations;
-  std::vector<int32> explicit_paddings;
+  std::vector<int64_t> strides;
+  std::vector<int64_t> dilations;
+  std::vector<int64_t> explicit_paddings;
 
   // Get all attributes from old node.
   TF_CHECK_OK(GetNodeAttr(orig_node->def(), "T", &T));
@@ -2729,8 +2735,8 @@ void MklLayoutRewritePass::CopyAttrsFromPadAndConv2D(const Node* orig_node1,
   DataType T;
   string data_format;
   string padding;
-  std::vector<int32> strides;
-  std::vector<int32> dilations;
+  std::vector<int64_t> strides;
+  std::vector<int64_t> dilations;
   bool use_cudnn_on_gpu;
 
   // Get all attributes from old node 1.
@@ -2761,8 +2767,8 @@ void MklLayoutRewritePass::CopyAttrsFromPadAndFusedConv2D(
   int num_args;
   string data_format;
   string padding;
-  std::vector<int32> strides;
-  std::vector<int32> dilations;
+  std::vector<int64_t> strides;
+  std::vector<int64_t> dilations;
   float epsilon;
   std::vector<string> fused_ops;
   DataType Tpaddings;
@@ -2800,7 +2806,7 @@ void MklLayoutRewritePass::CopyAttrsQuantizedConv2D(const Node* orig_node,
   DataType Tinput, Tfilter, out_type;
   string padding;
   string data_format("NHWC");
-  std::vector<int32> strides, dilations, padding_list;
+  std::vector<int64_t> strides, dilations, padding_list;
   bool has_padding_list = HasNodeAttr(orig_node->def(), "padding_list");
 
   // Get all attributes from old node.
@@ -2877,8 +2883,8 @@ void MklLayoutRewritePass::CopyAttrsQuantizedMatMulWithBias(
 }
 
 void MklLayoutRewritePass::CopyFormatAttrsConv(
-    const Node* orig_node, NodeBuilder* nb, const std::vector<int32>& strides,
-    const std::vector<int32>& dilations, bool change_format) {
+    const Node* orig_node, NodeBuilder* nb, const std::vector<int64_t>& strides,
+    const std::vector<int64_t>& dilations, bool change_format) {
   string data_format;
 
   if (!change_format) {
@@ -2888,8 +2894,8 @@ void MklLayoutRewritePass::CopyFormatAttrsConv(
     TF_CHECK_OK(GetNodeAttr(orig_node->def(), "data_format", &data_format));
     nb->Attr("data_format", data_format);
   } else {
-    std::vector<int32> new_strides;
-    std::vector<int32> new_dilations;
+    std::vector<int64_t> new_strides;
+    std::vector<int64_t> new_dilations;
     if (strides.size() == 5) {
       // `strides` and `dilations` also need to be changed according to
       // `data_format`. In this case, from `NDHWC` to `NCDHW`.
@@ -3032,8 +3038,8 @@ Status MklLayoutRewritePass::MergeConv2DWithBiasAdd(std::unique_ptr<Graph>* g,
   // 1. Get all attributes from input nodes.
   DataType T_pred, T_succ;
   string padding;
-  std::vector<int32> strides;
-  std::vector<int32> dilations;
+  std::vector<int64_t> strides;
+  std::vector<int64_t> dilations;
   string data_format_pred, data_format_succ;
   bool use_cudnn_on_gpu;
   TF_CHECK_OK(GetNodeAttr(pred->def(), "T", &T_pred));
@@ -3198,8 +3204,8 @@ Status MklLayoutRewritePass::MergePadWithConv2D(std::unique_ptr<Graph>* g,
   // 1. Get all attributes from input nodes.
   DataType T_pred, T_succ;
   string padding;
-  std::vector<int32> strides;
-  std::vector<int32> dilations;
+  std::vector<int64_t> strides;
+  std::vector<int64_t> dilations;
   string data_format_pred, data_format_succ;
 
   TF_CHECK_OK(GetNodeAttr(pred->def(), "T", &T_pred));

@@ -90,9 +90,9 @@ func.func @test_fuse_dynamic_dimension_ops(%arg0: tensor<*xi32>, %arg1: tensor<*
   %1 = "tf.Shape"(%arg0) {__op_key = 1: i32, device = "/CPU:0"} : (tensor<*xi32>) -> tensor<?xi64>
   %2 = "tf.Shape"(%0) {__op_key = 2: i32, device = "/CPU:0"} : (tensor<*xi32>) -> tensor<?xi64>
   // CHECK: [[rendezvous_key_base:%.*]], [[result_future:%.*]] = tf_mlrt_tpu.compile_and_execute
-  // CHECK-SAME: constant_operand_indices = array<i32: 2>
+  // CHECK-SAME: constant_operand_indices = [2]
   // CHECK-SAME: num_operands = 4
-  // CHECK-SAME: operands_with_static_shape = array<i32: 0, 1, 3>
+  // CHECK-SAME: operands_with_static_shape = [0, 1, 3]
   %rendezvous_key_base, %results = "tf.TPUCompileMlirAndExecute"(%arg0, %2, %0, %1, %arg5, %arg6, %arg7) {operands_with_static_shape = [0 : i32, 1 : i32, 3 : i32], metadata = "metadata", mlir_module = "mlir_module", operandSegmentSizes = array<i32: 4, 3>, producer_name = "producer_name"} : (tensor<*xi32>, tensor<?xi64>, tensor<*xi32>, tensor<?xi64>, tensor<?xi64>, tensor<?xi64>, tensor<?xi64>) -> (tensor<3x!tf_type.string>, tensor<*xi32>)
   func.return %results : tensor<*xi32>
 }
@@ -140,7 +140,7 @@ func.func @preserve_constant_args(%arg0: tensor<i32>, %arg1: tensor<*x!tf_type.r
   // CHECK-SAME: Cast
   %0 = "tf.Cast"(%arg0) {__op_key = 3: i32, device = "/device:CPU:0"} : (tensor<i32>) -> tensor<f32>
   // CHECK: tf_mlrt_tpu.compile_and_execute({{%.*}}, [[cast]]
-  // CHECK-SAME: constant_operand_indices = array<i32: 1, 3, 4>
+  // CHECK-SAME: constant_operand_indices = [1, 3, 4]
   %1, %2 = "tf.TPUCompileMlirAndExecute"(%0, %v1, %0, %v2, %v0, %arg0) {metadata = "metadata", mlir_module = "mlir_module", operandSegmentSizes = array<i32: 6, 0>, producer_name = "producer_name"} : (tensor<f32>, tensor<i32>, tensor<f32>, tensor<i32>, tensor<i32>, tensor<i32>) -> (tensor<i32>, tensor<i32>)
   func.return %2 : tensor<i32>
 }
@@ -239,5 +239,95 @@ func.func @batch_function(%arg0: tensor<i32>, %arg1: tensor<i32>) -> (tensor<i32
   func.return %0 : tensor<i32>
 }
 
+// -----
+// All in_tensors of the batched op used by IfrtCall should lower to
+// tf_mlrt.batch_function.device.
+
+func.func @batched_ifrt_func(%arg0: tensor<i32>, %arg1: tensor<i32>) -> (tensor<i32>) {
+  %0 = "tf.IfrtCall"(%arg0, %arg1) <{operandSegmentSizes = array<i32: 2, 0>, program_id = 6515870160938153680 : i64, variable_arg_indices = []}> {__op_key = 0 : i32} : (tensor<i32>, tensor<i32>) -> tensor<i32>
+  func.return %0 : tensor<i32>
+}
+
+// CHECK-LABEL: func @batch_function_ifrt
+func.func @batch_function_ifrt(%arg0: tensor<i32>, %arg1: tensor<i32>) -> (tensor<i32>) {
+  // CHECK: [[device:%.*]] = tf_mlrt_tpu.get_tpu_host_device
+  // CHECK: [[batch_result_future:%.*]] = tf_mlrt.batch_function.device([[device]]) (%arg0, %arg1)
+  // CHECK: [[batch_result:%.*]] = tf_mlrt.await [[batch_result_future]]
+  // CHECK: return [[batch_result]]
+  %0 = "tf.BatchFunction"(%arg0, %arg1) {device = "/device:CPU:0", allowed_batch_sizes = [64], batch_timeout_micros = 1 : i64, batching_queue = "", container = "", f = @batched_ifrt_func, max_batch_size = 256 : i64, num_batch_threads = 2 : i64, operandSegmentSizes = array<i32: 2, 0>, shared_name = ""} : (tensor<i32>, tensor<i32>) -> tensor<i32>
+  func.return %0 : tensor<i32>
+}
+
+// -----
+// All in_tensors of the batched op used by AsyncIfrtCall should lower to
+// tf_mlrt.batch_function.device.
+
+func.func @batched_async_ifrt_func(%arg0: tensor<i32>, %arg1: tensor<i32>) -> (tensor<i32>) {
+  %0 = "tf.AsyncIfrtCall"(%arg0, %arg1) <{operandSegmentSizes = array<i32: 2, 0>, program_id = 6515870160938153680 : i64, variable_arg_indices = []}> : (tensor<i32>, tensor<i32>) -> tensor<i32>
+  func.return %0 : tensor<i32>
+}
+
+// CHECK-LABEL: func @batch_function_async_ifrt
+func.func @batch_function_async_ifrt(%arg0: tensor<i32>, %arg1: tensor<i32>) -> (tensor<i32>) {
+  // CHECK: [[device:%.*]] = tf_mlrt_tpu.get_tpu_host_device
+  // CHECK: [[batch_result_future:%.*]] = tf_mlrt.batch_function.device([[device]]) (%arg0, %arg1)
+  // CHECK: [[batch_result:%.*]] = tf_mlrt.await [[batch_result_future]]
+  // CHECK: return [[batch_result]]
+  %0 = "tf.BatchFunction"(%arg0, %arg1) {device = "/device:CPU:0", allowed_batch_sizes = [64], batch_timeout_micros = 1 : i64, batching_queue = "", container = "", f = @batched_async_ifrt_func, max_batch_size = 256 : i64, num_batch_threads = 2 : i64, operandSegmentSizes = array<i32: 2, 0>, shared_name = ""} : (tensor<i32>, tensor<i32>) -> tensor<i32>
+  func.return %0 : tensor<i32>
+}
 
 
+
+// -----
+// An in_tensor used only as a variable arg of IfrtCall should not lower
+// batch_function to tf_mlrt.batch_function.device.
+
+func.func @batched_ifrt_variable_arg_func(%arg0: tensor<i32>, %arg1: tensor<i32>) -> (tensor<i32>) {
+  %0 = "tf.IfrtCall"(%arg0, %arg1) <{operandSegmentSizes = array<i32: 2, 0>, program_id = 6515870160938153680 : i64, variable_arg_indices = [0 : i32]}> {__op_key = 0 : i32} : (tensor<i32>, tensor<i32>) -> tensor<i32>
+  func.return %0 : tensor<i32>
+}
+
+// CHECK-LABEL: func @batch_function_ifrt_variable_arg
+func.func @batch_function_ifrt_variable_arg(%arg0: tensor<i32>, %arg1: tensor<i32>) -> (tensor<i32>) {
+  // CHECK: tf_mlrt.batch_function(%arg0, %arg1)
+  // CHECK-NOT:  batch_function.device
+  %0 = "tf.BatchFunction"(%arg0, %arg1) {device = "/device:CPU:0", allowed_batch_sizes = [64], batch_timeout_micros = 1 : i64, batching_queue = "", container = "", f = @batched_ifrt_variable_arg_func, max_batch_size = 256 : i64, num_batch_threads = 2 : i64, operandSegmentSizes = array<i32: 2, 0>, shared_name = ""} : (tensor<i32>, tensor<i32>) -> tensor<i32>
+  func.return %0 : tensor<i32>
+}
+
+// -----
+// An in_tensor used only as a static shape of IfrtCall should not lower
+// batch_function to tf_mlrt.batch_function.device.
+
+func.func @batched_ifrt_static_shape_func(%arg0: tensor<i32>, %arg1: tensor<i32>) -> (tensor<i32>) {
+  %0 = "tf.IfrtCall"(%arg0, %arg1) <{operandSegmentSizes = array<i32: 1, 1>, program_id = 6515870160938153680 : i64, variable_arg_indices = []}> {__op_key = 0 : i32} : (tensor<i32>, tensor<i32>) -> tensor<i32>
+  func.return %0 : tensor<i32>
+}
+
+// CHECK-LABEL: func @batch_function_ifrt_static_shape
+func.func @batch_function_ifrt_static_shape(%arg0: tensor<i32>, %arg1: tensor<i32>) -> (tensor<i32>) {
+  // CHECK: tf_mlrt.batch_function(%arg0, %arg1)
+  // CHECK-NOT:  batch_function.device
+  %0 = "tf.BatchFunction"(%arg0, %arg1) {device = "/device:CPU:0", allowed_batch_sizes = [64], batch_timeout_micros = 1 : i64, batching_queue = "", container = "", f = @batched_ifrt_static_shape_func, max_batch_size = 256 : i64, num_batch_threads = 2 : i64, operandSegmentSizes = array<i32: 2, 0>, shared_name = ""} : (tensor<i32>, tensor<i32>) -> tensor<i32>
+  func.return %0 : tensor<i32>
+}
+
+// -----
+// If not all in_tensors of the batched op are used by IfrtCall, should not
+// lower batch_function to tf_mlrt.batch_function.device.
+
+func.func @batched_ifrt_partial_func(%arg0: tensor<i32>, %arg1: tensor<i32>) -> (tensor<i32>) {
+  %0 = "tf.IfrtCall"(%arg0) <{operandSegmentSizes = array<i32: 1, 0>, program_id = 6515870160938153680 : i64, variable_arg_indices = []}> {__op_key = 0 : i32} : (tensor<i32>) -> tensor<i32>
+  %const = "tf.Const"() {value = dense<1> : tensor<i32>} : () -> tensor<i32>
+  %a = "tf.AddV2"(%arg1, %const) {__op_key = 1: i32}: (tensor<i32>, tensor<i32>) -> tensor<i32>
+  func.return %0 : tensor<i32>
+}
+
+// CHECK-LABEL: func @batch_function_ifrt_partial
+func.func @batch_function_ifrt_partial(%arg0: tensor<i32>, %arg1: tensor<i32>) -> (tensor<i32>) {
+  // CHECK: tf_mlrt.batch_function(%arg0, %arg1)
+  // CHECK-NOT:  batch_function.device
+  %0 = "tf.BatchFunction"(%arg0, %arg1) {device = "/device:CPU:0", allowed_batch_sizes = [64], batch_timeout_micros = 1 : i64, batching_queue = "", container = "", f = @batched_ifrt_partial_func, max_batch_size = 256 : i64, num_batch_threads = 2 : i64, operandSegmentSizes = array<i32: 2, 0>, shared_name = ""} : (tensor<i32>, tensor<i32>) -> tensor<i32>
+  func.return %0 : tensor<i32>
+}

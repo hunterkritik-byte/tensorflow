@@ -17,7 +17,6 @@ limitations under the License.
 #define XLA_SERVICE_SPMD_SHARDY_UTILS_H_
 
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <string>
 
@@ -55,11 +54,6 @@ mlir::DictionaryAttr getFrontendAttrs(mlir::Operation* op);
 mlir::DictionaryAttr getFuncArgFrontendAttrs(mlir::func::FuncOp funcOp,
                                              unsigned int index);
 
-// Returns a vector of attributes from `frontendAttributes` dict excluding
-// `excludedAttribute` one.
-llvm::SmallVector<mlir::NamedAttribute> getExistingFrontendAttributes(
-    mlir::DictionaryAttr frontendAttributes, mlir::StringRef excludedAttribute);
-
 // Adds `name` into the frontend attributes of `op` with value `value`. If
 // `name` already exists, it will be overwritten. Note that `value` will be
 // turned into a `StringAttr`.
@@ -71,17 +65,6 @@ void setFrontendAttribute(mlir::Operation* op, mlir::StringRef name,
 // that `value` will be turned into a `StringAttr`.
 void setFrontendAttribute(mlir::func::FuncOp funcOp, mlir::StringRef name,
                           mlir::Attribute value, int64_t argNum);
-
-// Sets `funcOp` argument at `index` w/ frontend attributes to `frontendAttrs`.
-void setFuncArgFrontendAttrs(
-    mlir::func::FuncOp funcOp, unsigned int index,
-    llvm::ArrayRef<mlir::NamedAttribute> frontendAttrs);
-
-// Remove `attributeName` from `frontendAttributes`.
-void removeFrontendAttribute(
-    mlir::DictionaryAttr frontendAttributes, mlir::StringRef attributeName,
-    std::function<void(llvm::ArrayRef<mlir::NamedAttribute>)> setAttr,
-    std::function<void()> removeAttr);
 
 // Remove `attributeName` from the frontend attributes of `op`.
 void removeFrontendAttribute(mlir::Operation* op,
@@ -181,7 +164,8 @@ bool hasFrontendMeshes(mlir::ModuleOp module);
 
 // Check if the module has any sort of Shardy mesh:
 // - `mesh`
-// - `maximal_mesh_{X}`
+// - `single_device_{X}`
+// - `maximal_mesh_{X}` (for backward compatibility)
 // - `empty_mesh`
 // TODO(b/420837831): delete this once we don't fall back to GSPMD.
 bool hasShardyMesh(mlir::ModuleOp module);
@@ -194,13 +178,21 @@ mlir::sdy::AxisRefAttr toSdyAxisRefAttr(const AxisRef& axisRef,
                                         const Mesh& mesh,
                                         mlir::MLIRContext* context);
 
-// Converts a non-tuple XLA HloSharding to an SDY TensorShardingAttr.
+// Converts a non-tuple XLA HloSharding to an SDY TensorShardingAttr, where
+// `rank` is the rank of the value the sharding applies to.
+//
+// The rank is needed because HLO omits the dimension shardings of a fully
+// manual tensor, whereas `TensorShardingAttr` always has one per dimension.
 mlir::sdy::TensorShardingAttr convertToSdyShardingAttr(
-    const HloSharding& hloSharding, mlir::MLIRContext* context);
+    const HloSharding& hloSharding, int64_t rank, mlir::MLIRContext* context);
 
-// Converts a tuple XLA HloSharding to an SDY TensorShardingPerValueAttr.
+// Converts an XLA HloSharding to an SDY TensorShardingPerValueAttr, where
+// `types` are the types of the values the sharding applies to.
+//
+// See `convertToSdyShardingAttr` for why the types are needed.
 mlir::sdy::TensorShardingPerValueAttr convertToSdySharding(
-    const HloSharding& hloSharding, mlir::MLIRContext* context);
+    const HloSharding& hloSharding, mlir::TypeRange types,
+    mlir::MLIRContext* context);
 
 // Returns whether the call is on a manual computation.
 bool isManualComputation(mlir::func::CallOp callOp);

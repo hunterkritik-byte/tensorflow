@@ -309,7 +309,7 @@ absl::StatusOr<int> CountIf(OpKernelContext* context, const float* dev_array,
       num_elements, op, cuda_stream));
   TF_RETURN_IF_CUDA_ERROR(gpuEventRecord(copy_done, device.stream()));
   TF_RETURN_IF_CUDA_ERROR(gpuEventSynchronize(copy_done));
-  return *num_selected.flat<int32_t>().data();
+  return num_selected.flat<int32_t>()(0);
 }
 
 absl::Status DoNMS(OpKernelContext* context, const Tensor& boxes,
@@ -483,6 +483,9 @@ absl::Status CheckValidInputs(const Tensor& boxes, const Tensor& scores,
         "max_output_size must be 0-D, got shape ",
         max_output_size.shape().DebugString(), " (Shape must be rank 0 but is ",
         "rank ", max_output_size.dims(), ")"));
+  }
+  if (max_output_size.scalar<int>()() < 0) {
+    return absl::InvalidArgumentError("max_output_size must be non-negative");
   }
   if (!TensorShapeUtils::IsScalar(iou_threshold.shape())) {
     return absl::InvalidArgumentError(absl::StrCat(

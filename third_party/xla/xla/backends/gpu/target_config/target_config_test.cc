@@ -23,7 +23,6 @@ limitations under the License.
 #include "google/protobuf/text_format.h"
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/semantic_version.h"
-#include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/status_matchers.h"
 #include "tsl/platform/path.h"
@@ -52,20 +51,6 @@ TEST_P(GetGpuTargetConfigTest, TestProtoRetrieval) {
     ASSERT_THAT(config, absl_testing::IsOk());
     EXPECT_TRUE(config->has_gpu_device_info());
     EXPECT_GT(config->gpu_device_info().threads_per_block_limit(), 0);
-
-    stream_executor::SemanticVersion top_level_version(
-        static_cast<unsigned>(config->dnn_version_info().major()),
-        static_cast<unsigned>(config->dnn_version_info().minor()),
-        static_cast<unsigned>(config->dnn_version_info().patch()));
-
-    stream_executor::SemanticVersion device_version(0, 0, 0);
-    if (!config->gpu_device_info().dnn_version().empty()) {
-      ASSERT_OK_AND_ASSIGN(device_version,
-                           stream_executor::SemanticVersion::ParseFromString(
-                               config->gpu_device_info().dnn_version()));
-    }
-
-    EXPECT_EQ(top_level_version, device_version);
   } else {
     EXPECT_THAT(config,
                 absl_testing::StatusIs(absl::StatusCode::kNotFound,
@@ -81,14 +66,21 @@ INSTANTIATE_TEST_SUITE_P(
         {"A100_SXM_80", GpuModel::A100_SXM_80, true},
         {"A6000", GpuModel::A6000, true},
         {"B200", GpuModel::B200, true},
+        {"B200_MIG", GpuModel::B200_MIG, true},
         {"B300", GpuModel::B300, true},
         {"BMG_G21", GpuModel::BMG_G21, true},
         {"H100_PCIE", GpuModel::H100_PCIE, true},
         {"H100_SXM", GpuModel::H100_SXM, true},
+        {"H100_SXM_MIG", GpuModel::H100_SXM_MIG, true},
         {"H200", GpuModel::H200, true},
         {"MI200", GpuModel::MI200, true},
+        {"MI300", GpuModel::MI300, true},
+        {"MI350", GpuModel::MI350, true},
+        {"MI450", GpuModel::MI450, true},
+        {"GFX1250_STRICT", GpuModel::GFX1250_STRICT, true},
         {"P100", GpuModel::P100, true},
         {"PVC", GpuModel::PVC, true},
+        {"VR_NVL72", GpuModel::VR_NVL72, true},
         {"V100", GpuModel::V100, true},
         {"GB200", GpuModel::GB200, true},
         {"GB300", GpuModel::GB300, true},
@@ -102,7 +94,6 @@ TEST(TargetConfigTest, CompareEqualFromSameProto) {
   ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
       R"pb(
         platform_name: "platform"
-        dnn_version_info { major: 2 }
         runtime_version { major: 12 }
         gpu_device_info { threads_per_block_limit: 5 }
         device_description_str: "foo"
@@ -121,13 +112,80 @@ TEST(TargetConfigTest, GetTargetConfigFromFile) {
     platform_name: "platform"
     gpu_device_info { threads_per_block_limit: 5 }
   )pb";
-  TF_ASSERT_OK(
+  ASSERT_OK(
       tsl::WriteStringToFile(tsl::Env::Default(), filename, proto_content));
 
   ASSERT_OK_AND_ASSIGN(GpuTargetConfig config,
                        GetTargetConfigFromFile(filename));
   EXPECT_EQ(config.platform_name, "platform");
   EXPECT_EQ(config.device_description.threads_per_block_limit(), 5);
+}
+
+TEST(TargetConfigTest, FromProtoPreservesExplicitDeviceName) {
+  stream_executor::GpuTargetConfigProto config_proto;
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        platform_name: "CUDA"
+        gpu_device_info { name: "NVIDIA B300 SXM6 AC" }
+        device_description_str: "NVIDIA B300"
+      )pb",
+      &config_proto));
+
+  ASSERT_OK_AND_ASSIGN(GpuTargetConfig config,
+                       GpuTargetConfig::FromProto(config_proto));
+  EXPECT_EQ(config.device_description.name(), "NVIDIA B300 SXM6 AC");
+  EXPECT_EQ(config.device_description_str, "NVIDIA B300");
+
+  stream_executor::GpuTargetConfigProto round_trip = config.ToProto();
+  EXPECT_EQ(round_trip.gpu_device_info().name(), "NVIDIA B300 SXM6 AC");
+  EXPECT_EQ(round_trip.device_description_str(), "NVIDIA B300");
+}
+
+TEST(TargetConfigTest, EmbeddedB300SpecPreservesGpuDeviceInfoName) {
+  ASSERT_OK_AND_ASSIGN(stream_executor::GpuTargetConfigProto config_proto,
+                       GetGpuTargetConfig(GpuModel::B300));
+  ASSERT_FALSE(config_proto.gpu_device_info().name().empty());
+  ASSERT_NE(config_proto.gpu_device_info().name(), "<undefined>");
+
+  ASSERT_OK_AND_ASSIGN(GpuTargetConfig config,
+                       GpuTargetConfig::FromProto(config_proto));
+  EXPECT_EQ(config.device_description.name(),
+            config_proto.gpu_device_info().name());
+  EXPECT_EQ(config.device_description_str,
+            config_proto.device_description_str());
+}
+
+TEST(TargetConfigTest, FromProtoFallsBackToDeviceDescriptionStrWhenNameEmpty) {
+  stream_executor::GpuTargetConfigProto config_proto;
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        platform_name: "CUDA"
+        gpu_device_info { threads_per_block_limit: 1024 }
+        device_description_str: "NVIDIA A100 80GB PCIe"
+      )pb",
+      &config_proto));
+
+  ASSERT_OK_AND_ASSIGN(GpuTargetConfig config,
+                       GpuTargetConfig::FromProto(config_proto));
+  EXPECT_EQ(config.device_description.name(), "NVIDIA A100 80GB PCIe");
+  EXPECT_EQ(config.device_description_str, "NVIDIA A100 80GB PCIe");
+}
+
+TEST(TargetConfigTest,
+     FromProtoFallsBackToDeviceDescriptionStrWhenNameUndefined) {
+  stream_executor::GpuTargetConfigProto config_proto;
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        platform_name: "CUDA"
+        gpu_device_info { name: "<undefined>" }
+        device_description_str: "NVIDIA H100 80GB HBM3"
+      )pb",
+      &config_proto));
+
+  ASSERT_OK_AND_ASSIGN(GpuTargetConfig config,
+                       GpuTargetConfig::FromProto(config_proto));
+  EXPECT_EQ(config.device_description.name(), "NVIDIA H100 80GB HBM3");
+  EXPECT_EQ(config.device_description_str, "NVIDIA H100 80GB HBM3");
 }
 
 }  // namespace

@@ -25,6 +25,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/no_destructor.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -32,9 +34,13 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
 #include "xla/backends/gpu/runtime/collective_memory.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
+#include "xla/backends/gpu/runtime/execution_stream_id.h"
+#include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
+#include "xla/backends/gpu/runtime/launch_ordering.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_id.h"
 #include "xla/backends/gpu/runtime/thunk_kind.pb.h"
@@ -42,15 +48,23 @@ limitations under the License.
 #include "xla/ffi/execution_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/runtime/buffer_use.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/buffer_allocations.h"
-#include "xla/service/gpu/gpu_executable_run_options.h"
+#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/util.h"
 
 namespace xla::gpu {
+
+//===----------------------------------------------------------------------===//
+// Thunk::ExecutableSource
+//===----------------------------------------------------------------------===//
+
+const BinaryMap& Thunk::ExecutableSource::EmptyDnnCompiledGraphs() {
+  static const absl::NoDestructor<BinaryMap> kEmpty;
+  return *kEmpty;
+}
 
 //===----------------------------------------------------------------------===//
 // Thunk::ExecuteParams
@@ -65,7 +79,9 @@ Thunk::ExecuteParams Thunk::ExecuteParams::Create(
     std::vector<se::Stream*> additional_compute_streams,
     ExecutionScopedState* execution_scoped_state,
     std::optional<absl::Span<const BufferAllocation::Index>>
-        persistent_alloc_indices) {
+        persistent_alloc_indices,
+    absl::flat_hash_map<LocalityDomainStreamId, se::Stream*>
+        locality_domain_streams) {
   const gpu::GpuExecutableRunOptions* gpu_opts =
       run_options.run_options().gpu_executable_run_options();
 
@@ -75,17 +91,18 @@ Thunk::ExecuteParams Thunk::ExecuteParams::Create(
   uint64_t rng_seed =
       static_cast<uint64_t>(run_options.run_options().rng_seed());
 
-  return ExecuteParams(&buffer_allocations, stream, command_buffer_trace_stream,
-                       collective_params, collective_cliques, collective_memory,
-                       run_options.run_options().device_to_host_stream(),
-                       run_options.run_options().host_to_device_stream(),
-                       run_options.run_options().send_device_memory_function(),
-                       run_options.run_options().recv_device_memory_function(),
-                       run_options.run_options().ffi_execution_context(),
-                       additional_compute_streams, execution_scoped_state,
-                       enable_mock_collectives,
-                       run_options.run_options().run_id().ToInt(), rng_seed,
-                       persistent_alloc_indices);
+  return ExecuteParams(
+      &buffer_allocations, stream, command_buffer_trace_stream,
+      collective_params, collective_cliques, collective_memory,
+      run_options.run_options().device_to_host_stream(),
+      run_options.run_options().host_to_device_stream(),
+      run_options.run_options().send_device_memory_function(),
+      run_options.run_options().recv_device_memory_function(),
+      run_options.run_options().custom_options(),
+      run_options.run_options().ffi_execution_context(),
+      additional_compute_streams, execution_scoped_state,
+      enable_mock_collectives, run_options.run_options().run_id().ToInt(),
+      rng_seed, persistent_alloc_indices, std::move(locality_domain_streams));
 }
 
 Thunk::ExecuteParams Thunk::ExecuteParams::CloneWithNewAllocations(
@@ -98,13 +115,9 @@ Thunk::ExecuteParams Thunk::ExecuteParams::CloneWithNewAllocations(
 
 Thunk::ExecuteParams Thunk::ExecuteParams::WithComputeStream(
     se::Stream* stream) const {
-  return ExecuteParams(buffer_allocations, stream, command_buffer_trace_stream,
-                       collective_params, collective_cliques, collective_memory,
-                       device_to_host_stream, host_to_device_stream,
-                       send_device_memory_function, recv_device_memory_function,
-                       ffi_execution_context, additional_compute_streams,
-                       execution_scoped_state, mock_collectives, execution_id,
-                       rng_seed, persistent_alloc_indices);
+  ExecuteParams params = *this;
+  params.stream = stream;
+  return params;
 }
 
 Thunk::ExecuteParams::ExecuteParams(
@@ -115,12 +128,15 @@ Thunk::ExecuteParams::ExecuteParams(
     se::Stream* host_to_device_stream,
     SendDeviceMemoryFunction* send_device_memory_function,
     RecvDeviceMemoryFunction* recv_device_memory_function,
+    const CustomOptions* custom_options,
     const ffi::ExecutionContext* ffi_execution_context,
     std::vector<se::Stream*> additional_compute_streams,
     ExecutionScopedState* execution_scoped_state, bool mock_collectives,
     int64_t execution_id, uint64_t rng_seed,
     std::optional<absl::Span<const BufferAllocation::Index>>
-        persistent_alloc_indices)
+        persistent_alloc_indices,
+    absl::flat_hash_map<LocalityDomainStreamId, se::Stream*>
+        locality_domain_streams)
     : buffer_allocations(buffer_allocations),
       stream(stream),
       command_buffer_trace_stream(command_buffer_trace_stream),
@@ -131,8 +147,10 @@ Thunk::ExecuteParams::ExecuteParams(
       host_to_device_stream(host_to_device_stream),
       send_device_memory_function(send_device_memory_function),
       recv_device_memory_function(recv_device_memory_function),
+      custom_options(custom_options),
       ffi_execution_context(ffi_execution_context),
       additional_compute_streams(additional_compute_streams),
+      locality_domain_streams(std::move(locality_domain_streams)),
       execution_scoped_state(execution_scoped_state),
       mock_collectives(mock_collectives),
       execution_id(execution_id),
@@ -159,6 +177,8 @@ ThunkKindProto Thunk::KindToProto(Kind kind) {
       return THUNK_KIND_BUFFERS_DEBUG_FLOAT_CHECK;
     case kCollectiveBroadcast:
       return THUNK_KIND_COLLECTIVE_BROADCAST;
+    case kCollectiveReduce:
+      return THUNK_KIND_COLLECTIVE_REDUCE;
     case kCollectiveKernel:
       return THUNK_KIND_COLLECTIVE_KERNEL;
     case kCollectiveMetadata:
@@ -227,10 +247,10 @@ ThunkKindProto Thunk::KindToProto(Kind kind) {
       return THUNK_KIND_REDUCE_SCATTER;
     case kReplicaId:
       return THUNK_KIND_REPLICA_ID;
+    case kRngGetAndUpdateState:
+      return THUNK_KIND_RNG_GET_AND_UPDATE_STATE;
     case kRngSeed:
       return THUNK_KIND_RNG_SEED;
-    case kSelectK:
-      return THUNK_KIND_SELECT_K;
     case kSend:
       return THUNK_KIND_SEND;
     case kSequential:
@@ -260,6 +280,8 @@ absl::StatusOr<Thunk::Kind> Thunk::KindFromProto(ThunkKindProto kind) {
       return kBuffersDebugFloatCheck;
     case THUNK_KIND_COLLECTIVE_BROADCAST:
       return kCollectiveBroadcast;
+    case THUNK_KIND_COLLECTIVE_REDUCE:
+      return kCollectiveReduce;
     case THUNK_KIND_COLLECTIVE_KERNEL:
       return kCollectiveKernel;
     case THUNK_KIND_COLLECTIVE_METADATA:
@@ -326,10 +348,10 @@ absl::StatusOr<Thunk::Kind> Thunk::KindFromProto(ThunkKindProto kind) {
       return kReduceScatter;
     case THUNK_KIND_REPLICA_ID:
       return kReplicaId;
+    case THUNK_KIND_RNG_GET_AND_UPDATE_STATE:
+      return kRngGetAndUpdateState;
     case THUNK_KIND_RNG_SEED:
       return kRngSeed;
-    case THUNK_KIND_SELECT_K:
-      return kSelectK;
     case THUNK_KIND_SEND:
       return kSend;
     case THUNK_KIND_SEQUENTIAL:
@@ -360,6 +382,7 @@ absl::StatusOr<Thunk::Kind> Thunk::KindFromProto(ThunkKindProto kind) {
     CASE(kCollectiveKernel);
     CASE(kCollectiveMetadata);
     CASE(kCollectivePermute);
+    CASE(kCollectiveReduce);
     CASE(kCommand);
     CASE(kCommandBuffer);
     CASE(kConditional);
@@ -391,8 +414,8 @@ absl::StatusOr<Thunk::Kind> Thunk::KindFromProto(ThunkKindProto kind) {
     CASE(kRecv);
     CASE(kReduceScatter);
     CASE(kReplicaId);
+    CASE(kRngGetAndUpdateState);
     CASE(kRngSeed);
-    CASE(kSelectK);
     CASE(kSend);
     CASE(kSequential);
     CASE(kTriangularSolve);
@@ -406,7 +429,8 @@ std::ostream& operator<<(std::ostream& os, Thunk::Kind kind) {
 }
 
 bool IsReductionCollective(Thunk::Kind kind) {
-  return kind == Thunk::kAllReduce || kind == Thunk::kReduceScatter;
+  return kind == Thunk::kAllReduce || kind == Thunk::kReduceScatter ||
+         kind == Thunk::kCollectiveReduce;
 }
 
 absl::StatusOr<Thunk::ThunkInfo> Thunk::ThunkInfo::FromProto(
@@ -429,6 +453,14 @@ Thunk::ThunkInfo Thunk::ThunkInfo::WithProfileAnnotation(
   return thunk_info;
 }
 
+absl::StatusOr<se::Event*> Thunk::ExecuteParams::TakeLaunchEvent(
+    const Thunk* thunk, se::Stream* stream) const {
+  if (launch_ordering == nullptr) {
+    return nullptr;
+  }
+  return launch_ordering->TakeLaunchEvent(stream, thunk->profile_annotation());
+}
+
 bool Thunk::IsCollective() const {
   switch (kind()) {
     // go/keep-sorted start
@@ -437,6 +469,7 @@ bool Thunk::IsCollective() const {
     case kAllToAll:
     case kCollectiveBroadcast:
     case kCollectivePermute:
+    case kCollectiveReduce:
     case kGroup:
     case kRaggedAllToAll:
     case kRecv:
@@ -515,14 +548,16 @@ ThunkSequence::ThunkSequence(int64_t len)
 ThunkSequence::ThunkSequence(std::vector<std::unique_ptr<Thunk>> thunks)
     : std::vector<std::unique_ptr<Thunk>>(std::move(thunks)) {}
 
-void ThunkSequence::Append(std::unique_ptr<Thunk> thunk) {
-  push_back(std::move(thunk));
-}
+ThunkSequence ThunkSequence::Empty() { return ThunkSequence(); }
 
 ThunkSequence ThunkSequence::Of(std::unique_ptr<Thunk> thunk) {
   ThunkSequence thunks;
   thunks.Append(std::move(thunk));
   return thunks;
+}
+
+Thunk* ThunkSequence::Append(std::unique_ptr<Thunk> thunk) {
+  return emplace_back(std::move(thunk)).get();
 }
 
 absl::Status ThunkSequence::WalkNested(Thunk::Walker callback) {

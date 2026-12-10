@@ -77,18 +77,31 @@ namespace {
 absl::StatusOr<Shape> GetShardedShape(const Shape& shape,
                                       const OpSharding& sharding) {
   ABSL_ASSIGN_OR_RETURN(HloSharding hlo_sharding, HloSharding::FromProto(sharding));
-  if (shape.IsTuple()) {
-    Shape sharded_shape = shape;
-    ShapeUtil::ForEachMutableSubshape(
-        &sharded_shape, [&](Shape* subshape, const ShapeIndex& index) {
-          if (!subshape->IsTuple()) {
-            HloSharding subsharding = hlo_sharding.GetSubSharding(shape, index);
-            *subshape = subsharding.TileShape(*subshape);
-          }
-        });
-    return sharded_shape;
+  if (!shape.IsTuple()) {
+    return hlo_sharding.TileShape(shape);
   }
-  return hlo_sharding.TileShape(shape);
+  if (!hlo_sharding.IsTuple()) {
+    TF_RET_CHECK(!hlo_sharding.IsTiled())
+        << "Expected tuple or non-tiled sharding for tuple shape "
+        << shape.ToString() << ", got " << hlo_sharding.ToString();
+    return shape;
+  }
+  Shape sharded_shape = shape;
+  absl::Span<const HloSharding> tuple_elements = hlo_sharding.tuple_elements();
+  int64_t leaf_index = 0;
+  ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachMutableLeafShapeWithStatus(
+      &sharded_shape,
+      [&](Shape* subshape, const ShapeIndex& /*index*/) -> absl::Status {
+        TF_RET_CHECK(leaf_index < static_cast<int64_t>(tuple_elements.size()));
+        *subshape = tuple_elements[leaf_index++].TileShape(*subshape);
+        return absl::OkStatus();
+      }));
+  TF_RET_CHECK(leaf_index == static_cast<int64_t>(tuple_elements.size()) ||
+               (leaf_index == 0 && tuple_elements.size() == 1))
+      << "Tuple sharding has " << tuple_elements.size()
+      << " elements, but shape " << shape.ToString() << " has " << leaf_index
+      << " leaves";
+  return sharded_shape;
 }
 
 absl::StatusOr<Shape> GetShardedShape(const HloInstructionProto& instr) {
@@ -230,6 +243,11 @@ absl::StatusOr<MemorySpaceColor> GetMemorySpaceColor(
   }
   if (memory_kind == "device") {
     return xla::Layout::kDefaultMemorySpace;
+  }
+  if (memory_kind == "swap") {
+    return InvalidArgument(
+        "Memory kind '%s' cannot be used for compilation or execution",
+        memory_kind);
   }
   return InvalidArgument("Unknown memory kind %s", memory_kind);
 }
@@ -539,19 +557,6 @@ absl::StatusOr<Shape> LayoutModeToXlaShape(
   Shape result = unsharded_shape;
   LayoutUtil::ClearLayout(&result);
   LayoutMode::Mode mode = layout_mode.mode;
-  if (mode == LayoutMode::Mode::kAuto &&
-      memory_space == Layout::kHostMemorySpace) {
-    // Fall back to default layout mode so that the memory space is preserved,
-    // in order to prevent the
-    // CompileTimeHostOffloadOutputLocationMismatch error later.
-    LOG(WARNING) << "Auto layout mode is not supported for host memory "
-                    "space (memory space is part of Layout). Falling back to "
-                    "default layout mode. "
-                 << "unsharded_shape: " << unsharded_shape.ToString()
-                 << ", sharded_shape: " << sharded_shape.ToString()
-                 << ", memory_space: " << memory_space;
-    mode = LayoutMode::Mode::kDefault;
-  }
   switch (mode) {
     case LayoutMode::Mode::kDefault: {
       ABSL_ASSIGN_OR_RETURN(Shape layout,
@@ -565,11 +570,13 @@ absl::StatusOr<Shape> LayoutModeToXlaShape(
       break;
     }
     case LayoutMode::Mode::kAuto: {
-      // Don't set any layout on `result`.
-      break;
+      if (memory_space != Layout::kDefaultMemorySpace) {
+        // AUTO has no layout but it can have memory space.
+        result.mutable_layout()->set_memory_space(memory_space);
+      }
+      return result;
     }
   }
-  // When layout is AUTO, memory space can't be set since it will be partial.
   if (result.has_layout()) {
     result.mutable_layout()->set_memory_space(memory_space);
   }
@@ -805,7 +812,7 @@ absl::Status DetermineArgumentLayoutsFromCompileOptions(
   return absl::OkStatus();
 }
 
-absl::StatusOr<std::vector<int>> ComputeParametersThatMustBeDonated(
+absl::StatusOr<std::vector<int>> ComputeParametersThatMayBeDonated(
     const HloModule& module, bool tuple_inputs) {
   const HloComputation* computation = module.entry_computation();
   int number_of_parameters = [&]() -> int {
@@ -818,11 +825,11 @@ absl::StatusOr<std::vector<int>> ComputeParametersThatMustBeDonated(
     }
     return computation->num_parameters();
   }();
-  return ComputeParametersThatMustBeDonated(module.input_output_alias_config(),
-                                            number_of_parameters, tuple_inputs);
+  return ComputeParametersThatMayBeDonated(module.input_output_alias_config(),
+                                           number_of_parameters, tuple_inputs);
 }
 
-absl::StatusOr<std::vector<int>> ComputeParametersThatMustBeDonated(
+absl::StatusOr<std::vector<int>> ComputeParametersThatMayBeDonated(
     const HloInputOutputAliasConfig& config, int num_parameters,
     bool tuple_inputs) {
   // If any buffer in a parameter is aliased we will donate the entire input

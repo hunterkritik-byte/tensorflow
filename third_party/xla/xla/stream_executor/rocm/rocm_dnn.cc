@@ -15,9 +15,6 @@ limitations under the License.
 
 #include "xla/stream_executor/rocm/rocm_dnn.h"
 
-#include <hip/hip_bfloat16.h>
-#include <hip/hip_fp16.h>
-
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -44,12 +41,9 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "Eigen/Core"
-#include "rocm/include/hip/amd_detail/amd_hip_bfloat16.h"
-#include "rocm/include/hip/amd_detail/hip_fp16_gcc.h"
 #include "rocm/include/miopen/miopen.h"
 #include "rocm/rocm_config.h"
 #include "xla/stream_executor/activate_context.h"
-#include "xla/stream_executor/blas.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/dnn.h"
@@ -361,7 +355,7 @@ class CachedFusionPlans {
   // Is the Fusion plan corresponding to this hash unsupported
   static bool IsUnsupportedFusionPlan(uint64_t hash) {
     absl::MutexLock lock{cached_plans_mutex};
-    return unsupported_plans.count(hash) > 0;
+    return unsupported_plans.contains(hash);
   }
 
   // Mark the given hash value as corresponding to an unsupported fusion plan
@@ -450,12 +444,7 @@ class MIOpenAccess {
   miopenHandle_t handle_ ABSL_GUARDED_BY(mutex_);  // Owned.
 };
 
-MIOpenSupport::MIOpenSupport(StreamExecutor* parent) : parent_(parent) {
-  bool enable_pooling_cache = false;
-  CHECK_OK(tsl::ReadBoolFromEnvVar("TF_ROCM_BW_POOL_CACHE", false,
-                                   &enable_pooling_cache));
-  if (enable_pooling_cache) m_pooling_cache_allowed = true;
-}
+MIOpenSupport::MIOpenSupport(StreamExecutor* parent) : parent_(parent) {}
 
 absl::Status MIOpenSupport::Init() {
   std::unique_ptr<ActivateContext> context = parent_->Activate();
@@ -2564,12 +2553,13 @@ MIOpenSupport::CreateRnnDescriptor(
   }
 
   auto miopen = miopen_->GetHandle(parent_, nullptr);
-  std::unique_ptr<MIOpenRnnDescriptor> rnn_desc(new MIOpenRnnDescriptor(
-      miopen.handle(), num_layers, hidden_size, input_size,
-      ToMIOpenRnnInputMode(input_mode),
-      ToMIOpenRnnDirectionMode(direction_mode), ToMIOpenRnnMode(rnn_mode),
-      ToMIOpenDataType(data_type), dropout, seed, algorithm_config,
-      state_allocator));
+  std::unique_ptr<MIOpenRnnDescriptor> rnn_desc =
+      std::make_unique<MIOpenRnnDescriptor>(
+          miopen.handle(), num_layers, hidden_size, input_size,
+          ToMIOpenRnnInputMode(input_mode),
+          ToMIOpenRnnDirectionMode(direction_mode), ToMIOpenRnnMode(rnn_mode),
+          ToMIOpenDataType(data_type), dropout, seed, algorithm_config,
+          state_allocator);
   if (!rnn_desc->ok()) {
     return rnn_desc->Status();
   }
@@ -2581,9 +2571,9 @@ absl::StatusOr<std::unique_ptr<dnn::RnnSequenceTensorDescriptor>>
 MIOpenSupport::CreateRnnSequenceTensorDescriptor(int seq_length, int batch_size,
                                                  int data_size,
                                                  dnn::DataType data_type) {
-  std::unique_ptr<MIOpenRnnSequenceTensorDescriptor> seq_desc(
-      new MIOpenRnnSequenceTensorDescriptor(seq_length, batch_size, data_size,
-                                            ToMIOpenDataType(data_type)));
+  std::unique_ptr<MIOpenRnnSequenceTensorDescriptor> seq_desc =
+      std::make_unique<MIOpenRnnSequenceTensorDescriptor>(
+          seq_length, batch_size, data_size, ToMIOpenDataType(data_type));
   if (!seq_desc->ok()) {
     return seq_desc->Status();
   }
@@ -2595,9 +2585,9 @@ absl::StatusOr<std::unique_ptr<dnn::RnnStateTensorDescriptor>>
 MIOpenSupport::CreateRnnStateTensorDescriptor(int num_layer, int batch_size,
                                               int data_size,
                                               dnn::DataType data_type) {
-  std::unique_ptr<MIOpenRnnStateTensorDescriptor> state_desc(
-      new MIOpenRnnStateTensorDescriptor(num_layer, batch_size, data_size,
-                                         ToMIOpenDataType(data_type)));
+  std::unique_ptr<MIOpenRnnStateTensorDescriptor> state_desc =
+      std::make_unique<MIOpenRnnStateTensorDescriptor>(
+          num_layer, batch_size, data_size, ToMIOpenDataType(data_type));
   if (!state_desc->ok()) {
     return state_desc->Status();
   }
@@ -2971,10 +2961,11 @@ absl::Status MIOpenSupport::GetConvolveRunners(
   }
 
   std::vector<dnn::ProfileResult> profile_results;
-  if (!GetMIOpenConvolveAlgorithms(
+  if (!GetMIOpenConvolveAlgorithmsInternal(
           kind, input_type, output_type, stream, input_descriptor, input_data,
           filter_descriptor, filter_data, output_descriptor, output_data,
-          convolution_descriptor, scratch_allocator, &profile_results))
+          convolution_descriptor, scratch_allocator, &profile_results,
+          use_fallback))
     return absl::InternalError("GetMIOpenConvolveAlgorithms failure");
 
   for (const auto& profile_result : profile_results) {
@@ -3097,13 +3088,33 @@ bool MIOpenSupport::GetMIOpenConvolveAlgorithms(
     const dnn::ConvolutionDescriptor& convolution_descriptor,
     ScratchAllocator* scratch_allocator,
     std::vector<dnn::ProfileResult>* out_algorithms) {
+  return GetMIOpenConvolveAlgorithmsInternal(
+      kind, input_type, output_type, stream, input_descriptor, input_data,
+      filter_descriptor, filter_data, output_descriptor, output_data,
+      convolution_descriptor, scratch_allocator, out_algorithms,
+      /*use_fallback=*/false);
+}
+
+bool MIOpenSupport::GetMIOpenConvolveAlgorithmsInternal(
+    dnn::ConvolutionKind kind, dnn::DataType input_type,
+    dnn::DataType output_type, Stream* stream,
+    const dnn::BatchDescriptor& input_descriptor, DeviceAddressBase input_data,
+    const dnn::FilterDescriptor& filter_descriptor,
+    DeviceAddressBase filter_data,
+    const dnn::BatchDescriptor& output_descriptor,
+    DeviceAddressBase output_data,
+    const dnn::ConvolutionDescriptor& convolution_descriptor,
+    ScratchAllocator* scratch_allocator,
+    std::vector<dnn::ProfileResult>* out_algorithms, bool use_fallback) {
   // TODO(rocm): Create handles only once and reuse them between the methods
-  if (!PopulateMIOpenFindDb(kind, input_type, output_type, stream,
-                            input_descriptor, input_data, filter_descriptor,
-                            filter_data, output_descriptor, output_data,
-                            convolution_descriptor, scratch_allocator)
-           .ok()) {
-    return false;
+  if (!use_fallback) {
+    if (!PopulateMIOpenFindDb(kind, input_type, output_type, stream,
+                              input_descriptor, input_data, filter_descriptor,
+                              filter_data, output_descriptor, output_data,
+                              convolution_descriptor, scratch_allocator)
+             .ok()) {
+      return false;
+    }
   }
   return GetMIOpenConvolveAlgorithmsImmediateMode(
              kind, input_type, output_type, stream, input_descriptor,
@@ -3239,6 +3250,70 @@ absl::Status MIOpenSupport::GetMIOpenConvolveAlgorithmsImmediateMode(
   out_algorithms->reserve(solutionCount);
   for (size_t i = 0; i < solutionCount; i++) {
     miopenConvSolution_t solution = solutions[i];
+
+    // GetSolution can report a workspace of 0 for solutions that still require
+    // one. Query the solution-specific size and use that instead.
+    if (solution.workspace_size == 0) {
+      size_t workspace_size = 0;
+      switch (kind) {
+        case dnn::ConvolutionKind::FORWARD: {
+          auto status = miopenConvolutionForwardGetSolutionWorkspaceSize(
+              miopen.handle(), filter.handle(), input_nd.handle(),
+              conv.handle(), output_nd.handle(), solution.solution_id,
+              &workspace_size);
+          if (status != miopenStatusSuccess) {
+            return absl::InternalError(
+                "call to miopenConvolutionForwardGetSolutionWorkspaceSize "
+                "failed: " +
+                ToString(status));
+          }
+          break;
+        }
+        case dnn::ConvolutionKind::BACKWARD_DATA: {
+          auto status = miopenConvolutionBackwardDataGetSolutionWorkspaceSize(
+              miopen.handle(), output_nd.handle(), filter.handle(),
+              conv.handle(), input_nd.handle(), solution.solution_id,
+              &workspace_size);
+          if (status != miopenStatusSuccess) {
+            return absl::InternalError(
+                "call to "
+                "miopenConvolutionBackwardDataGetSolutionWorkspaceSize "
+                "failed: " +
+                ToString(status));
+          }
+          break;
+        }
+        case dnn::ConvolutionKind::BACKWARD_FILTER: {
+          auto status =
+              miopenConvolutionBackwardWeightsGetSolutionWorkspaceSize(
+                  miopen.handle(), output_nd.handle(), input_nd.handle(),
+                  conv.handle(), filter.handle(), solution.solution_id,
+                  &workspace_size);
+          if (status != miopenStatusSuccess) {
+            return absl::InternalError(
+                "call to "
+                "miopenConvolutionBackwardWeightsGetSolutionWorkspaceSize "
+                "failed: " +
+                ToString(status));
+          }
+          break;
+        }
+        default: {
+          return absl::InternalError("Unexpected convolution kind " +
+                                     std::to_string(static_cast<int>(kind)));
+        }
+      }
+
+      if (solution.workspace_size != workspace_size) {
+        LOG(WARNING) << "Adjusting workspace_size from "
+                     << solution.workspace_size << " to " << workspace_size
+                     << " for solution " << i
+                     << " (time, mem, id, algo) =  " << solution.time << ", "
+                     << solution.workspace_size << ", " << solution.solution_id
+                     << ", " << ToString(solution.algorithm);
+        solution.workspace_size = workspace_size;
+      }
+    }
 
     VLOG(kConvDebugVlogLevel)
         << "solution " << i << " (time, mem, id, algo) =  " << solution.time
@@ -3631,202 +3706,6 @@ absl::Status MIOpenSupport::DoBatchNormalizationBackwardImpl(
   return absl::OkStatus();
 }
 
-template <typename T, typename Tbias>
-void launchInplaceBiasActivation(hipStream_t stream, void* c_data,
-                                 const void* bias_data,
-                                 const void* side_input_data,
-                                 float side_input_scale, int activation_mode,
-                                 uint64_t batch, uint64_t m, uint64_t n,
-                                 int64_t ldc, float param);
-
-class ROCmFusedMatmulRunner : public dnn::FusedMatmulRunner {
-  template <typename T>
-  absl::Status gemm(Stream*, DeviceAddressBase /* a_data */,
-                    DeviceAddressBase /* b_data */,
-                    DeviceAddressBase /* c_data */) const;
-
-  Stream* _stream;
-  dnn::DataType _input_type, _bias_type, _output_type;
-  bool _trans_a, _trans_b;
-  uint64_t _m, _n, _k;
-  int64_t _lda, _ldb, _ldc;
-  dnn::ActivationMode _activation_mode;
-
- public:
-  std::string ToString() const override;
-  size_t GetWorkspaceSize() const override { return 0; }
-  // Convert to an AlgorithmDesc for AoT compilation or autotuning
-  absl::StatusOr<AlgorithmDesc> ToAlgorithmDesc() const override;
-  // Launch the operation, with the signature determined by `Sig`.
-  absl::Status operator()(Stream*, dnn::ProfileResult*,
-                          DeviceAddressBase scratch_memory,
-                          DeviceAddressBase /* a_data */,
-                          DeviceAddressBase /* b_data */,
-                          DeviceAddressBase /* bias_data */,
-                          DeviceAddressBase /* c_data */) const override;
-
-  ROCmFusedMatmulRunner(Stream* stream, dnn::DataType input_type,
-                        dnn::DataType bias_type, dnn::DataType output_type,
-                        bool trans_a, bool trans_b, uint64_t m, uint64_t n,
-                        uint64_t k, int64_t lda, int64_t ldb, int64_t ldc,
-                        dnn::ActivationMode activation_mode);
-};
-
-ROCmFusedMatmulRunner::ROCmFusedMatmulRunner(
-    Stream* stream, dnn::DataType input_type, dnn::DataType bias_type,
-    dnn::DataType output_type, bool trans_a, bool trans_b, uint64_t m,
-    uint64_t n, uint64_t k, int64_t lda, int64_t ldb, int64_t ldc,
-    dnn::ActivationMode activation_mode)
-    : _stream(stream),
-      _input_type(input_type),
-      _bias_type(bias_type),
-      _output_type(output_type),
-      _trans_a(trans_a),
-      _trans_b(trans_b),
-      _m(m),
-      _n(n),
-      _k(k),
-      _lda(lda),
-      _ldb(ldb),
-      _ldc(ldc),
-      _activation_mode(activation_mode) {}
-
-absl::StatusOr<AlgorithmDesc> ROCmFusedMatmulRunner::ToAlgorithmDesc() const {
-  std::vector<std::pair<int64_t, int64_t>> knobs;
-  knobs.emplace_back(0, static_cast<int64_t>(_input_type));
-  knobs.emplace_back(1, static_cast<int64_t>(_bias_type));
-  knobs.emplace_back(2, static_cast<int64_t>(_output_type));
-  knobs.emplace_back(3, static_cast<int64_t>(_trans_a));
-  knobs.emplace_back(4, static_cast<int64_t>(_trans_b));
-  knobs.emplace_back(5, static_cast<int64_t>(_m));
-  knobs.emplace_back(6, static_cast<int64_t>(_n));
-  knobs.emplace_back(7, static_cast<int64_t>(_k));
-  knobs.emplace_back(8, static_cast<int64_t>(_lda));
-  knobs.emplace_back(9, static_cast<int64_t>(_ldb));
-  knobs.emplace_back(10, static_cast<int64_t>(_ldc));
-  return AlgorithmDesc(0, knobs, 0);
-}
-
-std::string ROCmFusedMatmulRunner::ToString() const {
-  return ToAlgorithmDesc().value().ToString();
-}
-
-template <typename T>
-absl::Status ROCmFusedMatmulRunner::gemm(Stream* stream,
-                                         DeviceAddressBase a_data,
-                                         DeviceAddressBase b_data,
-                                         DeviceAddressBase c_data) const {
-  blas::Transpose ta =
-      _trans_a ? blas::Transpose::kTranspose : blas::Transpose::kNoTranspose;
-  blas::Transpose tb =
-      _trans_b ? blas::Transpose::kTranspose : blas::Transpose::kNoTranspose;
-
-  auto* blas = stream->parent()->AsBlas();
-  if (blas == nullptr) {
-    return absl::InternalError("No Blas support for stream");
-  }
-  return blas->BlasGemm<T, T>(stream, tb, ta, _n, _m, _k,
-                              static_cast<DeviceAddress<T>>(b_data), _ldb,
-                              static_cast<DeviceAddress<T>>(a_data), _lda,
-                              static_cast<DeviceAddress<T>*>(&c_data), _ldc,
-                              EngineOptions{}, blas::CallContext::kNone);
-}
-
-template <typename T, typename Tbias = T>
-absl::Status InplaceBiasActivation(
-    Stream* stream, DeviceAddressBase c_data, DeviceAddressBase bias_data,
-    DeviceAddressBase side_input_data, float side_input_scale,
-    dnn::ActivationMode activation_mode, uint64_t batch, uint64_t m, uint64_t n,
-    int64_t ldc, float param, bool transpose = false) {
-  typedef typename std::conditional<
-      std::is_same_v<T, Eigen::half>, __half,
-      typename std::conditional<std::is_same_v<T, Eigen::bfloat16>,
-                                hip_bfloat16, T>::type>::type CT;
-  typedef typename std::conditional<
-      std::is_same_v<Tbias, Eigen::half>, __half,
-      typename std::conditional<std::is_same_v<Tbias, Eigen::bfloat16>,
-                                hip_bfloat16, Tbias>::type>::type CTbias;
-  launchInplaceBiasActivation<CT, CTbias>(
-      static_cast<hipStream_t>(stream->platform_specific_handle().stream),
-      c_data.opaque(), bias_data.opaque(), side_input_data.opaque(),
-      side_input_scale,
-      static_cast<int>(activation_mode) + (transpose ? 10 : 0), batch, m, n,
-      ldc, param);
-  return absl::OkStatus();
-}
-
-template <typename Ta, typename Tb, typename... Args>
-absl::Status InplaceBiasActivation(Stream* stream, DeviceAddress<Ta> c_data,
-                                   DeviceAddress<Tb> bias_data, Args... args) {
-  return InplaceBiasActivation<Ta, Tb>(stream, DeviceAddressBase(c_data),
-                                       DeviceAddressBase(bias_data), args...);
-}
-
-// Launch the operation, with the signature determined by `Sig`.
-absl::Status ROCmFusedMatmulRunner::operator()(
-    Stream* stream, dnn::ProfileResult* prof, DeviceAddressBase scratch_memory,
-    DeviceAddressBase a_data, DeviceAddressBase b_data,
-    DeviceAddressBase bias_data, DeviceAddressBase c_data) const {
-  absl::Status status;
-  if (_input_type == dnn::DataType::kFloat)
-    status = gemm<float>(stream, a_data, b_data, c_data);
-  else if (_input_type == dnn::DataType::kHalf)
-    status = gemm<Eigen::half>(stream, a_data, b_data, c_data);
-  else if (_input_type == dnn::DataType::kBF16)
-    status = gemm<Eigen::bfloat16>(stream, a_data, b_data, c_data);
-  else if (_input_type == dnn::DataType::kDouble)
-    status = gemm<double>(stream, a_data, b_data, c_data);
-  else
-    return absl::InvalidArgumentError("Unsupported input type");
-
-  if (!status.ok()) return status;
-
-  DeviceAddress<uint8_t> side_input;
-  if (_input_type == dnn::DataType::kFloat)
-    return InplaceBiasActivation<float>(stream, c_data, bias_data, side_input,
-                                        0.0f, _activation_mode, 1, _m, _n, _ldc,
-                                        0.0f);
-  else if (_input_type == dnn::DataType::kHalf)
-    return InplaceBiasActivation<Eigen::half>(
-        stream, c_data, bias_data, side_input, 0.0f, _activation_mode, 1, _m,
-        _n, _ldc, 0.0f);
-  else if (_input_type == dnn::DataType::kBF16)
-    return InplaceBiasActivation<Eigen::bfloat16>(
-        stream, c_data, bias_data, side_input, 0.0f, _activation_mode, 1, _m,
-        _n, _ldc, 0.0f);
-  else if (_input_type == dnn::DataType::kDouble)
-    return InplaceBiasActivation<double>(stream, c_data, bias_data, side_input,
-                                         0.0f, _activation_mode, 1, _m, _n,
-                                         _ldc, 0.0f);
-  else
-    return absl::InvalidArgumentError("Unsupported input type");
-}
-
-absl::Status MIOpenSupport::GetFusedMatmulRunners(
-    dnn::DataType input_type, dnn::DataType bias_type,
-    dnn::DataType output_type, Stream* stream, bool trans_a, bool trans_b,
-    uint64_t m, uint64_t n, uint64_t k, int64_t lda, int64_t ldb, int64_t ldc,
-    dnn::ActivationMode activation_mode, bool use_fallback,
-    const EngineOptions& engine_options,
-    std::vector<std::unique_ptr<const dnn::FusedMatmulRunner>>*
-        out_exec_plans) {
-  out_exec_plans->clear();
-  if (input_type != output_type) {
-    return absl::InvalidArgumentError(
-        "ROCm fused matmul does not support input/output type mismatch");
-  }
-  if (input_type != bias_type) {
-    return absl::InvalidArgumentError(
-        "ROCm fused matmul does not support input/bias type mismatch");
-  }
-  auto runner_ptr = new ROCmFusedMatmulRunner(
-      stream, input_type, bias_type, output_type, trans_a, trans_b, m, n, k,
-      lda, ldb, ldc, activation_mode);
-  out_exec_plans->push_back(
-      std::unique_ptr<const dnn::FusedMatmulRunner>(runner_ptr));
-  return absl::OkStatus();
-}
-
 absl::Status MIOpenSupport::DoFusedConvolve(
     Stream* stream, dnn::DataType input_type, dnn::DataType side_input_type,
     dnn::DataType bias_type, dnn::DataType output_type,
@@ -3884,34 +3763,6 @@ absl::Status MIOpenSupport::DoPoolForward(
   bool do_backward = false;
   uint8_t* workspace = nullptr;
   size_t workspace_size = 0;
-  if (m_pooling_cache_enabled && element_type == dnn::DataType::kFloat) {
-    do_backward = true;
-    auto status = miopenPoolingGetWorkSpaceSizeV2(
-        pooling_desc.handle(), dest_desc.handle(), &workspace_size);
-    if (status != miopenStatusSuccess) {
-      return absl::InternalError(absl::StrCat(
-          "Failed to obtain workspace size for backward pooling on stream: ",
-          ToString(status)));
-    }
-    if (workspace_size != 0) {
-      PoolingWorkspaceDescriptor* pdesc = nullptr;
-      bool cache_hit =
-          m_pooling_cache_allowed &&
-          m_pooling_cache.find(input_data.opaque(), input_dimensions,
-                               output_dimensions, pooling_dimensions,
-                               miopenFloat, pdesc);
-      if (cache_hit) {
-        // reusing the same buffer
-        workspace =
-            reinterpret_cast<uint8_t*>(pdesc->workspace.ptr()->opaque());
-      } else {
-        ABSL_ASSIGN_OR_RETURN(auto allocated,
-                         workspace_allocator->AllocateBytes(workspace_size));
-        workspace = reinterpret_cast<uint8_t*>(allocated.opaque());
-      }
-    }
-  }
-
   auto status = miopenPoolingForward(
       miopen.handle(), pooling_desc.handle(), &alpha, src_desc.handle(),
       input_data.opaque(), &beta, dest_desc.handle(), output_data.opaque(),
@@ -3921,93 +3772,6 @@ absl::Status MIOpenSupport::DoPoolForward(
         "Failed to enqueue forward pooling on stream: ", ToString(status)));
   }
   return absl::OkStatus();
-}
-
-bool PoolingWorkspaceDescriptor::IsSame(
-    const dnn::BatchDescriptor& input_dimensions,
-    const dnn::BatchDescriptor& output_dimensions,
-    const dnn::PoolingDescriptor& pooling_dimensions, int _type) {
-  return dtype == _type &&
-         input_dims ==
-             input_dimensions.full_dims(dnn::DataLayout::kBatchDepthYX) &&
-         output_dims ==
-             output_dimensions.full_dims(dnn::DataLayout::kBatchDepthYX) &&
-         op.mode() == pooling_dimensions.mode() &&
-         op.window() == pooling_dimensions.window() &&
-         op.padding() == pooling_dimensions.padding() &&
-         op.strides() == pooling_dimensions.strides();
-}
-
-bool PoolingWorkspaceCache::find(
-    const void* p, const dnn::BatchDescriptor& input_dimensions,
-    const dnn::BatchDescriptor& output_dimensions,
-    const dnn::PoolingDescriptor& pooling_dimensions, int _type,
-    PoolingWorkspaceDescriptor*& pdesc) {
-  pdesc = nullptr;
-  auto it = cache.find(p);
-  if (it == cache.end()) {
-    return false;
-  }
-  if (!it->second.IsSame(input_dimensions, output_dimensions,
-                         pooling_dimensions, _type)) {
-    return false;
-  }
-  pdesc = &it->second;
-  return true;
-}
-
-void PoolingWorkspaceCache::insert(
-    const void* p, const dnn::BatchDescriptor& input_dimensions,
-    const dnn::BatchDescriptor& output_dimensions,
-    const dnn::PoolingDescriptor& pooling_dimensions, int _type,
-    ScopedDeviceAddress<uint8_t>& workspace, size_t wsp_size,
-    hipStream_t hip_stream) {
-  PoolingWorkspaceDescriptor* desc = nullptr;
-  auto it = cache.find(p);
-  if (it != cache.end()) {
-    // replacing an entry with the same pointer but different attributes
-    // (if everything matches, the caller is expected to reuse the entry)
-    desc = &it->second;
-    CHECK_EQ(hipStreamSynchronize(hip_stream), hipSuccess)
-        << "Failed to sync hipStream";
-    memory_used -= desc->workspace_size;
-  } else {
-    cache[p] = PoolingWorkspaceDescriptor();
-    desc = &cache[p];
-  }
-  desc->input_dims = input_dimensions.full_dims(dnn::DataLayout::kBatchDepthYX);
-  desc->output_dims =
-      output_dimensions.full_dims(dnn::DataLayout::kBatchDepthYX);
-  desc->op = pooling_dimensions;
-  desc->dtype = _type;
-  desc->timestamp = timestamp;
-  timestamp++;
-  desc->workspace = std::move(workspace);
-  desc->workspace_size = wsp_size;
-  memory_used += wsp_size;
-  trim(hip_stream);
-}
-
-void PoolingWorkspaceCache::trim(hipStream_t hip_stream) {
-  if (memory_used < memory_budget && cache.size() < trim_size) return;
-  bool must_sync = true;
-  while (true) {
-    int new_size = cache.size() - (cache.size() >> 2);
-    std::vector<const void*> old_entries;
-    for (auto& x : cache)
-      if (x.second.timestamp + new_size < timestamp)
-        old_entries.push_back(x.first);
-    if (old_entries.empty()) break;
-    if (must_sync)
-      CHECK_EQ(hipStreamSynchronize(hip_stream), hipSuccess)
-          << "Failed to sync hipStream";
-    must_sync = true;
-    for (auto x : old_entries) {
-      memory_used -= cache[x].workspace_size;
-      cache.erase(x);
-    }
-    if (memory_used < memory_budget || cache.size() < 10) break;
-  }
 }
 
 absl::Status MIOpenSupport::DoPoolBackward(
@@ -4023,7 +3787,6 @@ absl::Status MIOpenSupport::DoPoolBackward(
   }
 
   auto miopen = miopen_->GetHandle(parent_, stream);
-  if (m_pooling_cache_allowed) m_pooling_cache_enabled = true;
   // Alpha is the scaling factor for input.
   float alpha = 1.0;
   // Beta is the scaling factor for output.
@@ -4038,7 +3801,6 @@ absl::Status MIOpenSupport::DoPoolBackward(
 
   uint8_t* workspace_ptr = nullptr;
   DeviceAddress<uint8_t> workspace;
-  PoolingWorkspaceDescriptor* pdesc = nullptr;
 
   size_t workspace_size_in_bytes = 0;
   auto status = miopenPoolingGetWorkSpaceSizeV2(
@@ -4051,62 +3813,49 @@ absl::Status MIOpenSupport::DoPoolBackward(
 
   // Allocate the workspace.
   if (workspace_size_in_bytes > 0) {
-    bool cache_hit = m_pooling_cache_allowed &&
-                     m_pooling_cache.find(input_data.opaque(), input_dimensions,
-                                          output_dimensions, pooling_dimensions,
-                                          miopen_dtype, pdesc);
-    if (cache_hit) {
-      assert(pdesc != nullptr);
-      workspace_ptr =
-          reinterpret_cast<uint8_t*>(pdesc->workspace.ptr()->opaque());
-      VLOG(1) << "Pooling cache hit";
-    } else {
-      VLOG(1) << "Pooling cache miss";
+    assert(workspace_allocator);
+    auto allocated =
+        workspace_allocator->AllocateBytes(workspace_size_in_bytes);
+    if (!allocated.ok() || (workspace = allocated.value()) == nullptr) {
+      return absl::InternalError(
+          "Failed to allocate backward pooling workspace");
+    }
+    DeviceAddress<uint8_t> dest2;  // duplicated dest from forward:
+    int64_t dest2_size = 0;
+
+    // miopen requires the strides and dims to be ordered as BDYX.
+    std::vector<int64_t> dims64 =
+        output_dimensions.full_dims(dnn::DataLayout::kBatchDepthYX);
+    // miopen does not use strides and must have 4D tensor.
+    // std::vector<int> dims(pooling_dimensions.ndims() + 2);
+
+    dest2_size = (element_type == dnn::DataType::kFloat) ? sizeof(float)
+                                                         : sizeof(Eigen::half);
+    for (auto& x : dims64) dest2_size *= x;
+
+    if (dest2_size > 0) {
       assert(workspace_allocator);
-      auto allocated =
-          workspace_allocator->AllocateBytes(workspace_size_in_bytes);
-      if (!allocated.ok() || (workspace = allocated.value()) == nullptr) {
+      auto allocated = workspace_allocator->AllocateBytes(dest2_size);
+      if (!allocated.ok() || (dest2 = allocated.value()) == nullptr) {
         return absl::InternalError(
             "Failed to allocate backward pooling workspace");
       }
-      DeviceAddress<uint8_t> dest2;  // duplicated dest from forward:
-      int64_t dest2_size = 0;
-
-      // miopen requires the strides and dims to be ordered as BDYX.
-      std::vector<int64_t> dims64 =
-          output_dimensions.full_dims(dnn::DataLayout::kBatchDepthYX);
-      // miopen does not use strides and must have 4D tensor.
-      // std::vector<int> dims(pooling_dimensions.ndims() + 2);
-
-      dest2_size = (element_type == dnn::DataType::kFloat)
-                       ? sizeof(float)
-                       : sizeof(Eigen::half);
-      for (auto& x : dims64) dest2_size *= x;
-
-      if (dest2_size > 0) {
-        assert(workspace_allocator);
-        auto allocated = workspace_allocator->AllocateBytes(dest2_size);
-        if (!allocated.ok() || (dest2 = allocated.value()) == nullptr) {
-          return absl::InternalError(
-              "Failed to allocate backward pooling workspace");
-        }
-      } else {
-        LOG(ERROR) << "Failed to calculate tensor size to chain forward and "
-                      "backward pooling";
-      }
-
-      status = miopenPoolingForward(
-          miopen.handle(), pooling_desc.handle(), &alpha, src_desc.handle(),
-          input_data.opaque(), &beta, dest_desc.handle(), dest2.opaque(), true,
-          workspace.opaque(), workspace_size_in_bytes);
-
-      if (status != miopenStatusSuccess) {
-        return absl::InternalError(absl::StrCat(
-            "Failed to enqueue forward pooling (before backward) on stream: ",
-            ToString(status)));
-      }
-      workspace_ptr = reinterpret_cast<uint8_t*>(workspace.opaque());
+    } else {
+      LOG(ERROR) << "Failed to calculate tensor size to chain forward and "
+                    "backward pooling";
     }
+
+    status = miopenPoolingForward(
+        miopen.handle(), pooling_desc.handle(), &alpha, src_desc.handle(),
+        input_data.opaque(), &beta, dest_desc.handle(), dest2.opaque(), true,
+        workspace.opaque(), workspace_size_in_bytes);
+
+    if (status != miopenStatusSuccess) {
+      return absl::InternalError(absl::StrCat(
+          "Failed to enqueue forward pooling (before backward) on stream: ",
+          ToString(status)));
+    }
+    workspace_ptr = reinterpret_cast<uint8_t*>(workspace.opaque());
   }
 
   status = miopenPoolingBackward(

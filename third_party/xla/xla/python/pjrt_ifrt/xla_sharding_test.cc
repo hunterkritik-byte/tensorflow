@@ -23,8 +23,10 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/hash/hash_testing.h"
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/types/span.h"
+#include "xla/array.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/ir/tile_assignment.h"
 #include "xla/python/ifrt/basic_device_list.h"
@@ -44,8 +46,10 @@ namespace xla {
 namespace ifrt {
 namespace {
 
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
+using ::testing::FieldsAre;
 using ::testing::HasSubstr;
 using ::testing::SizeIs;
 
@@ -63,11 +67,8 @@ class HloShardingTest
 };
 
 TEST_P(HloShardingTest, CreateWithBadDeviceList) {
-  // Nullptr or empty device lists are not allowed regardless of HloSharding.
+  // Empty device lists are not allowed regardless of HloSharding.
   auto replicated_xla_hlo_sharding = xla::HloSharding::Replicate();
-  EXPECT_DEATH(HloSharding::Create(DeviceListRef(), MemoryKind(),
-                                   replicated_xla_hlo_sharding),
-               "");
   EXPECT_DEATH(HloSharding::Create(BasicDeviceList::Create({}), MemoryKind(),
                                    replicated_xla_hlo_sharding),
                "");
@@ -79,7 +80,8 @@ TEST_P(HloShardingTest, CreateWithBadDeviceList) {
   EXPECT_DEATH(
       HloSharding::Create(GetDevices({0}), MemoryKind(),
                           tiled_xla_hlo_sharding),
-      HasSubstr("sharding's tile count and device count does not match"));
+      HasSubstr("`num_shards` and `xla_hlo_sharding`'s `num_devices` does not "
+                "match"));
 }
 
 TEST_P(HloShardingTest, IsFullyReplicated) {
@@ -147,13 +149,85 @@ TEST_P(HloShardingTest, IsFullyReplicated) {
         HloSharding::Create(device_list, MemoryKind(), xla_hlo_sharding);
     EXPECT_FALSE(sharding->IsFullyReplicated());
   }
-  {
-    // Unknown HloSharding is not fully replicated.
-    auto xla_hlo_sharding = xla::HloSharding::Unknown();
-    std::shared_ptr<const HloSharding> sharding =
-        HloSharding::Create(device_list, MemoryKind(), xla_hlo_sharding);
-    EXPECT_FALSE(sharding->IsFullyReplicated());
-  }
+}
+
+TEST_P(HloShardingTest, CreateValidatesDeviceIndices) {
+  DeviceListRef single_device_list = GetDevices({1});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloSharding> portable_single_device,
+                       HloSharding::CreateIfValid(
+                           single_device_list, MemoryKind(),
+                           xla::HloSharding::SingleDevice(/*device_id=*/5)));
+  EXPECT_TRUE(portable_single_device->IsFullyReplicated());
+
+  DeviceListRef device_list = GetDevices({0, 1});
+  EXPECT_THAT(
+      HloSharding::CreateIfValid(
+          device_list, MemoryKind(),
+          xla::HloSharding::SingleDevice(/*device_id=*/-1)),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("SingleDevice index -1 must be non-negative")));
+
+  EXPECT_THAT(HloSharding::CreateIfValid(
+                  device_list, MemoryKind(),
+                  xla::HloSharding::Tile(xla::Array<int64_t>({2}, {0, 5}))),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("device 5 must be in [0, 2)")));
+}
+
+TEST_P(HloShardingTest, CreateRejectsUnsupportedHloShardingKinds) {
+  DeviceListRef device_list = GetDevices({0, 1});
+  EXPECT_THAT(
+      HloSharding::CreateIfValid(
+          device_list, MemoryKind(),
+          xla::HloSharding::FlatTuple({xla::HloSharding::Replicate()})),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr("does not support tuple sharding")));
+  EXPECT_THAT(
+      HloSharding::CreateIfValid(device_list, MemoryKind(),
+                                 xla::HloSharding::Unknown()),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr("does not support unknown sharding")));
+  xla::HloSharding shard_group = xla::HloSharding::Replicate();
+  shard_group.SetShardGroup(xla::HloSharding::ShardAs(/*shard_group_id=*/0));
+  EXPECT_THAT(
+      HloSharding::CreateIfValid(device_list, MemoryKind(), shard_group),
+      absl_testing::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("does not support shard-group sharding")));
+  xla::HloSharding negative_shard_as = xla::HloSharding::Replicate();
+  negative_shard_as.SetShardGroup(
+      xla::HloSharding::ShardAs(/*shard_group_id=*/-1));
+  EXPECT_THAT(
+      HloSharding::CreateIfValid(device_list, MemoryKind(), negative_shard_as),
+      absl_testing::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("does not support shard-group sharding")));
+  EXPECT_THAT(HloSharding::CreateIfValid(device_list, MemoryKind(),
+                                         xla::HloSharding::ToV3Sharding(
+                                             xla::HloSharding::Replicate())),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("does not support XLA HloShardingV3")));
+  EXPECT_THAT(
+      HloSharding::CreateIfValid(
+          device_list, MemoryKind(),
+          xla::HloSharding::ToV3Sharding(xla::HloSharding::IotaTile({2, 1}))),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("does not support XLA HloShardingV3")));
+  xla::HloSharding v3_with_shard_group =
+      xla::HloSharding::ToV3Sharding(xla::HloSharding::Replicate());
+  v3_with_shard_group.SetShardGroup(
+      xla::HloSharding::ShardAs(/*shard_group_id=*/0));
+  EXPECT_THAT(HloSharding::CreateIfValid(device_list, MemoryKind(),
+                                         v3_with_shard_group),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("does not support XLA HloShardingV3")));
+  EXPECT_DEATH((void)HloSharding::Create(device_list, MemoryKind(),
+                                         xla::HloSharding::ToV3Sharding(
+                                             xla::HloSharding::Replicate())),
+               "does not support XLA HloShardingV3");
+  EXPECT_DEATH((void)HloSharding::Create(device_list, MemoryKind(),
+                                         xla::HloSharding::Unknown()),
+               "does not support unknown sharding");
 }
 
 TEST_P(HloShardingTest, GetShardShape) {
@@ -167,7 +241,8 @@ TEST_P(HloShardingTest, GetShardShape) {
               absl_testing::StatusIs(
                   tsl::error::INVALID_ARGUMENT,
                   HasSubstr("Numbers of dimensions don't match. From "
-                            "Shape 3 vs from HloSharding 2")));
+                            "Shape [6,6,6] vs from HloSharding "
+                            "{devices=[2,3]<=[6]}")));
 }
 
 TEST_P(HloShardingTest, HasSamePartitioning) {
@@ -276,6 +351,21 @@ TEST_P(HloShardingTest, IndexDomainsWithReplication) {
   }
 }
 
+TEST_P(HloShardingTest, UniqueIndexDomainsWithReplication) {
+  auto device_list = GetDevices({0, 1, 2, 3, 4, 5});
+  // Fully replicated.
+  auto xla_hlo_sharding = xla::HloSharding::Replicate();
+  std::shared_ptr<const HloSharding> sharding =
+      HloSharding::Create(device_list, MemoryKind(), xla_hlo_sharding);
+
+  Shape shape({10, 20});
+  EXPECT_THAT(sharding->UniqueIndexDomains(shape),
+              absl_testing::IsOkAndHolds(ElementsAre(FieldsAre(
+                  IndexDomain(shape), ElementsAre(0, 1, 2, 3, 4, 5)))));
+  EXPECT_THAT(sharding->ShardToUniqueIndexDomainIndex(),
+              absl_testing::IsOkAndHolds(ElementsAre(0, 0, 0, 0, 0, 0)));
+}
+
 TEST_P(HloShardingTest, DisassembleWithReplication) {
   auto device_list = GetDevices({0, 1, 2, 3, 4, 5});
   // Fully replicated.
@@ -351,6 +441,28 @@ TEST_P(HloShardingTest, IndexDomainsWithTile) {
         ElementsAreArray(TEST_HloShardingIndexDomainsSlowPath(
             *sharding, shape, SingleDeviceShardSemantics::kAddressableShards)));
   }
+}
+
+TEST_P(HloShardingTest, UniqueIndexDomainsWithTile) {
+  auto device_list = GetDevices({0, 1, 2, 3, 4, 5});
+  // 6-way sharded along axis 0, 1-way sharded along axis 1.
+  auto xla_hlo_sharding = xla::HloSharding::Tile(xla::TileAssignment({6, 1}));
+  std::shared_ptr<const HloSharding> sharding =
+      HloSharding::Create(device_list, MemoryKind(), xla_hlo_sharding);
+
+  Shape shape({12, 20});
+  EXPECT_THAT(
+      sharding->UniqueIndexDomains(shape),
+      absl_testing::IsOkAndHolds(ElementsAre(
+          FieldsAre(IndexDomain(Index({0, 0}), Shape({2, 20})), ElementsAre(0)),
+          FieldsAre(IndexDomain(Index({2, 0}), Shape({2, 20})), ElementsAre(1)),
+          FieldsAre(IndexDomain(Index({4, 0}), Shape({2, 20})), ElementsAre(2)),
+          FieldsAre(IndexDomain(Index({6, 0}), Shape({2, 20})), ElementsAre(3)),
+          FieldsAre(IndexDomain(Index({8, 0}), Shape({2, 20})), ElementsAre(4)),
+          FieldsAre(IndexDomain(Index({10, 0}), Shape({2, 20})),
+                    ElementsAre(5)))));
+  EXPECT_THAT(sharding->ShardToUniqueIndexDomainIndex(),
+              absl_testing::IsOkAndHolds(ElementsAre(0, 1, 2, 3, 4, 5)));
 }
 
 TEST_P(HloShardingTest, DisassembleWithTile) {
@@ -473,7 +585,7 @@ TEST_P(HloShardingTest, DisassembleWithUnevenTile) {
 TEST_P(HloShardingTest, IndexDomainsWithPartialTile) {
   auto device_list = GetDevices({0, 1, 2, 3, 4, 5});
   // 2-way sharded along axis 0, 1-way sharded along axis 1, each shard
-  // replicated by 3 times.
+  // replicated 3 times.
   auto xla_hlo_sharding =
       xla::HloSharding::PartialTile(xla::TileAssignment({2, 1, 3}));
   std::shared_ptr<const HloSharding> sharding =
@@ -513,10 +625,30 @@ TEST_P(HloShardingTest, IndexDomainsWithPartialTile) {
   }
 }
 
+TEST_P(HloShardingTest, UniqueIndexDomainsWithPartialTile) {
+  auto device_list = GetDevices({0, 1, 2, 3, 4, 5});
+  // 2-way sharded along axis 0, 1-way sharded along axis 1, each shard
+  // replicated 3 times.
+  auto xla_hlo_sharding =
+      xla::HloSharding::PartialTile(xla::TileAssignment({2, 1, 3}));
+  std::shared_ptr<const HloSharding> sharding =
+      HloSharding::Create(device_list, MemoryKind(), xla_hlo_sharding);
+
+  Shape shape({10, 20});
+  EXPECT_THAT(sharding->UniqueIndexDomains(shape),
+              absl_testing::IsOkAndHolds(ElementsAre(
+                  FieldsAre(IndexDomain(Index({0, 0}), Shape({5, 20})),
+                            ElementsAre(0, 1, 2)),
+                  FieldsAre(IndexDomain(Index({5, 0}), Shape({5, 20})),
+                            ElementsAre(3, 4, 5)))));
+  EXPECT_THAT(sharding->ShardToUniqueIndexDomainIndex(),
+              absl_testing::IsOkAndHolds(ElementsAre(0, 0, 0, 1, 1, 1)));
+}
+
 TEST_P(HloShardingTest, DisassembleWithPartialTile) {
   auto device_list = GetDevices({0, 1, 2, 3, 4, 5});
   // 2-way sharded along axis 0, 1-way sharded along axis 1, each shard
-  // replicated by 3 times.
+  // replicated 3 times.
   auto xla_hlo_sharding =
       xla::HloSharding::PartialTile(xla::TileAssignment({2, 1, 3}));
   std::shared_ptr<const HloSharding> sharding =
@@ -554,7 +686,7 @@ TEST_P(HloShardingTest, DisassembleWithPartialTile) {
 TEST_P(HloShardingTest, IndexDomainsWithSubgroupReplicated) {
   auto device_list = GetDevices({0, 1, 2, 3, 4, 5});
   // 2-way sharded along axis 0, 1-way sharded along axis 1, each shard
-  // replicated by 3 times.
+  // replicated 3 times.
   auto xla_hlo_sharding = xla::HloSharding::Subgroup(
       xla::TileAssignment({2, 1, 3}), {xla::OpSharding::REPLICATED});
   std::shared_ptr<const HloSharding> sharding =
@@ -597,7 +729,7 @@ TEST_P(HloShardingTest, IndexDomainsWithSubgroupReplicated) {
 TEST_P(HloShardingTest, DisassembleWithSubgroupReplicated) {
   auto device_list = GetDevices({0, 1, 2, 3, 4, 5});
   // 2-way sharded along axis 0, 1-way sharded along axis 1, each shard
-  // replicated by 3 times.
+  // replicated 3 times.
   auto xla_hlo_sharding = xla::HloSharding::Subgroup(
       xla::TileAssignment({2, 1, 3}), {xla::OpSharding::REPLICATED});
   std::shared_ptr<const HloSharding> sharding =
@@ -635,7 +767,7 @@ TEST_P(HloShardingTest, DisassembleWithSubgroupReplicated) {
 TEST_P(HloShardingTest, IndexDomainsWithSubgroupMaximalSlowPath) {
   auto device_list = GetDevices({0, 1, 2, 3, 4, 5});
   // 2-way sharded along axis 0, 1-way sharded along axis 1, each shard
-  // maximal-replicated by 3 times, device#0 in each replication is maximal.
+  // maximal-replicated 3 times, device#0 in each replication is maximal.
   auto xla_hlo_sharding = xla::HloSharding::Subgroup(
       xla::TileAssignment({2, 1, 3}), {xla::OpSharding::MAXIMAL});
   std::shared_ptr<const HloSharding> sharding =
@@ -678,7 +810,7 @@ TEST_P(HloShardingTest, IndexDomainsWithSubgroupMaximalSlowPath) {
 TEST_P(HloShardingTest, DisassembleWithSubgroupMaximalSlowPath) {
   auto device_list = GetDevices({0, 1, 2, 3, 4, 5});
   // 2-way sharded along axis 0, 1-way sharded along axis 1, each shard
-  // maximal-replicated by 3 times, device#0 in each replication is maximal.
+  // maximal-replicated 3 times, device#0 in each replication is maximal.
   auto xla_hlo_sharding = xla::HloSharding::Subgroup(
       xla::TileAssignment({2, 1, 3}), {xla::OpSharding::MAXIMAL});
   std::shared_ptr<const HloSharding> sharding =

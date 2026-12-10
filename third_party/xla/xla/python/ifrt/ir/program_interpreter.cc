@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/python/ifrt/ir/program_interpreter.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,15 +26,15 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Casting.h"
@@ -46,21 +47,22 @@ limitations under the License.
 #include "mlir/Support/DebugStringHelper.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/pjrt/host_memory_spaces.h"
+#include "xla/pjrt/pjrt_compiler.h"
 #include "xla/python/ifrt/array.h"
 #include "xla/python/ifrt/array_spec.h"
 #include "xla/python/ifrt/attribute_map.h"
 #include "xla/python/ifrt/device.h"
 #include "xla/python/ifrt/device_list.h"
 #include "xla/python/ifrt/executable.h"
-#include "xla/python/ifrt/ir/atom_program_compiler.h"
+#include "xla/python/ifrt/ir/compilation/atom_program_compiler.h"
 #include "xla/python/ifrt/ir/constants.h"
 #include "xla/python/ifrt/ir/ifrt_dialect.h"
+#include "xla/python/ifrt/ir/ifrt_interfaces.h"
 #include "xla/python/ifrt/ir/ifrt_ir_program.h"
 #include "xla/python/ifrt/ir/ifrt_ops.h"
-#include "xla/python/ifrt/ir/transforms/utils.h"
+#include "xla/python/ifrt/ir/utils.h"
 #include "xla/python/ifrt/memory.h"
 #include "xla/python/ifrt/remap_plan.h"
-#include "xla/python/ifrt/remap_plan.pb.h"
 #include "xla/python/ifrt/sharding.h"
 #include "xla/python/ifrt/user_context.h"
 #include "xla/python/ifrt/value.h"
@@ -103,6 +105,29 @@ std::string PrettyPrintGeneric(mlir::Operation* op) {
                       GetPrettyLocation(op->getLoc()));
 }
 
+void PopulateInputHandlesAndDeadInputs(
+    IfrtArrayOpInterface op, const mlir::Liveness& liveness,
+    std::vector<ArrayHandle>& input_handles,
+    absl::flat_hash_set<ArrayHandle>& dead_inputs) {
+  input_handles.reserve(op.getInputs().size());
+  for (mlir::Value input : op.getInputs()) {
+    ArrayHandle handle = ToArrayHandle(input);
+    input_handles.push_back(handle);
+    if (liveness.isDeadAfter(input, op)) {
+      dead_inputs.insert(handle);
+    }
+  }
+}
+
+void PopulateOutputHandles(IfrtArrayOpInterface op,
+                           std::vector<ArrayHandle>& output_handles) {
+  output_handles.reserve(op.getOutputs().size());
+  for (mlir::Value output : op.getOutputs()) {
+    output_handles.push_back(output.use_empty() ? kArrayNotUsed
+                                                : ToArrayHandle(output));
+  }
+}
+
 }  // namespace
 
 enum class ProgramFillStatus {
@@ -137,6 +162,12 @@ struct Environment {
   // Policy that controls how `ExecuteOptions.fill_status` is passed to
   // `Execute()` calls.
   ProgramFillStatus program_fill_status;
+  // Execution stream ID for the program execution. Propagated to every atom
+  // program so that atom program executions within a program are serialized
+  // in the order the interpreter dispatches them. By contrast, distinct
+  // program executions with different stream IDs can execute concurrently or
+  // interleave.
+  int64_t execution_stream_id = 0;
   // Contains a future for each ifrt.CallOp that is a leaf (i.e., has no outputs
   // or all its outputs are returned from the program).
   std::vector<tsl::Future<>> leaf_call_op_futures;
@@ -200,6 +231,7 @@ struct ProgramInterpreterState {
     Environment env;
     env.set_op_user_contexts = set_op_user_contexts;
     env.client = client;
+    env.execution_stream_id = options.execution_stream_id;
     // TODO(icgog): Set default fill status to kFillLeafOps instead of kFillNone
     // when  options.fill_status is set.
     env.program_fill_status = options.fill_status
@@ -321,7 +353,7 @@ ProgramInterpreter::BuildExecuteFn() {
         });
   }
 
-  return absl::bind_front(&ProgramInterpreterState::Run, std::move(state));
+  return std::bind_front(&ProgramInterpreterState::Run, std::move(state));
 }
 
 namespace {
@@ -331,7 +363,7 @@ struct CallLoadedExecutableOpState {
   std::string atom_program_name;
 
   std::vector<ArrayHandle> input_handles;
-  absl::flat_hash_set<int> donated_arg_idxs;
+  absl::flat_hash_set<int32_t> donated_arg_idxs;
   absl::flat_hash_set<ArrayHandle> dead_inputs;
 
   ExecuteOptions execute_options;
@@ -354,7 +386,7 @@ struct CallLoadedExecutableOpState {
     VLOG(3) << pretty_print;
 
     ifrt::UserContextRef new_context =
-        env.set_op_user_contexts ? ifrt::BasicUserContext::Create("Execute")
+        env.set_op_user_contexts ? ifrt::BasicUserContext::Create(pretty_print)
                                  : ifrt::UserContextScope::current();
     ifrt::UserContextScope context_scope(std::move(new_context));
 
@@ -364,11 +396,12 @@ struct CallLoadedExecutableOpState {
          is_leaf_op)) {
       options.fill_status = true;
     }
+    options.execution_stream_id = env.execution_stream_id;
 
     std::vector<ArrayHandle> arrays_to_remove;
     {
-      std::vector<ArrayRef> non_donatable_pinned_host_inputs;
-      std::vector<ArrayHandle> non_donatable_pinned_host_inputs_handles;
+      std::vector<ArrayRef> to_copy_non_donatable_inputs;
+      std::vector<ArrayHandle> to_copy_non_donatable_inputs_handles;
       for (int idx = 0; idx < input_handles.size(); ++idx) {
         const ArrayHandle handle = input_handles[idx];
 
@@ -390,12 +423,17 @@ struct CallLoadedExecutableOpState {
                      "Input will not be donated. \n"
                   << pretty_print;
           // TODO(b/401105456): Do not special case pinned host arrays once
-          // non-donatable pinned host inputs are supported.
+          // non-donatable pinned host inputs are supported on non-CPU devices.
           if (!is_mpmd_reshard &&
               array_it->second.array->sharding().memory_kind() ==
-                  kPinnedHostMemoryKind) {
-            non_donatable_pinned_host_inputs.push_back(array_it->second.array);
-            non_donatable_pinned_host_inputs_handles.push_back(handle);
+                  kPinnedHostMemoryKind &&
+              array_it->second.array->sharding()
+                      .devices()
+                      ->devices()
+                      .front()
+                      ->PlatformName() != xla::CpuName()) {
+            to_copy_non_donatable_inputs.push_back(array_it->second.array);
+            to_copy_non_donatable_inputs_handles.push_back(handle);
           } else {
             options.non_donatable_input_indices.insert(idx);
           }
@@ -411,15 +449,15 @@ struct CallLoadedExecutableOpState {
 
       // TODO(b/401105456): Remove this CopyArrays call once non-donatable
       // pinned host inputs are supported.
-      if (!non_donatable_pinned_host_inputs.empty()) {
+      if (!to_copy_non_donatable_inputs.empty()) {
         ABSL_ASSIGN_OR_RETURN(
             std::vector<ArrayRef> copied_pinned_host_inputs,
-            env.client->CopyArrays(
-                absl::MakeSpan(non_donatable_pinned_host_inputs),
-                /*devices=*/std::nullopt,
-                /*memory_kind=*/std::nullopt, ArrayCopySemantics::kAlwaysCopy));
+            env.client->CopyArrays(absl::MakeSpan(to_copy_non_donatable_inputs),
+                                   /*devices=*/std::nullopt,
+                                   /*memory_kind=*/std::nullopt,
+                                   ArrayCopySemantics::kAlwaysCopy));
         for (int idx = 0; idx < copied_pinned_host_inputs.size(); ++idx) {
-          env.handle_to_array[non_donatable_pinned_host_inputs_handles[idx]] =
+          env.handle_to_array[to_copy_non_donatable_inputs_handles[idx]] =
               ArrayState{
                   /*array=*/std::move(copied_pinned_host_inputs[idx]),
                   /*can_be_donated=*/false,
@@ -494,19 +532,13 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
       << "Could not find executable. " << state.pretty_print;
   state.executable = exec_it->second;
 
-  state.donated_arg_idxs.insert(call_loaded_op.getDonatedInputIndices().begin(),
-                                call_loaded_op.getDonatedInputIndices().end());
-  for (const auto& io_alias :
-       call_loaded_op.getIoAliases().getAsRange<mlir::DenseI32ArrayAttr>()) {
-    // Insert the aliased input to the set.
-    state.donated_arg_idxs.insert(io_alias.asArrayRef()[0]);
-  }
-  for (const auto input : call_loaded_op.getInputs()) {
-    state.input_handles.push_back(ToArrayHandle(input));
-    if (liveness_.isDeadAfter(input, call_loaded_op)) {
-      state.dead_inputs.insert(ToArrayHandle(input));
-    }
-  }
+  const llvm::SmallDenseSet<int32_t, 8> donated_arg_idxs =
+      GetDonatedOrAliasedInputIndices(call_loaded_op);
+  state.donated_arg_idxs.reserve(donated_arg_idxs.size());
+  state.donated_arg_idxs.insert(donated_arg_idxs.begin(),
+                                donated_arg_idxs.end());
+  PopulateInputHandlesAndDeadInputs(call_loaded_op, liveness_,
+                                    state.input_handles, state.dead_inputs);
 
   if (auto module_type = call_loaded_op->getAttrOfType<mlir::StringAttr>(
           kIfrtModuleTypeAttrName);
@@ -516,12 +548,9 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
     state.is_mpmd_reshard = false;
   }
 
+  PopulateOutputHandles(call_loaded_op, state.output_handles);
   state.is_leaf_op = true;
   for (const auto output : call_loaded_op.getOutputs()) {
-    const ArrayHandle handle =
-        output.use_empty() ? kArrayNotUsed : ToArrayHandle(output);
-    state.output_handles.push_back(handle);
-
     if (state.is_leaf_op) {
       for (mlir::OpOperand& use : output.getUses()) {
         // An ifrt.CallOp is not a leaf if any of its outputs are not returned.
@@ -533,7 +562,7 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
     }
   }
 
-  return absl::bind_front(&CallLoadedExecutableOpState::Run, std::move(state));
+  return std::bind_front(&CallLoadedExecutableOpState::Run, std::move(state));
 }
 
 namespace {
@@ -556,7 +585,7 @@ struct RemapArraysOpState {
     VLOG(3) << pretty_print;
 
     ifrt::UserContextRef new_context =
-        env.set_op_user_contexts ? ifrt::BasicUserContext::Create("RemapArrays")
+        env.set_op_user_contexts ? ifrt::BasicUserContext::Create(pretty_print)
                                  : ifrt::UserContextScope::current();
     ifrt::UserContextScope context_scope(std::move(new_context));
 
@@ -650,63 +679,15 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
   RemapArraysOpState state;
   state.pretty_print = PrettyPrint(remap_op);
 
-  // Construct the mappings of the remap plan.
-  std::vector<RemapPlan::Mapping> mappings;
-  mappings.reserve(remap_op.getMappings().size());
-  for (const auto& array_mapping : remap_op.getMappings()) {
-    const auto array_mapping_attr =
-        llvm::cast<IfrtArrayMappingAttr>(array_mapping);
-    auto& mapping = mappings.emplace_back();
-    mapping.in_array = array_mapping_attr.getInArrayIndex();
-    mapping.out_array = array_mapping_attr.getOutArrayIndex();
-    mapping.from.reserve(array_mapping_attr.getMappings().size());
-    mapping.to.reserve(array_mapping_attr.getMappings().size());
-    for (const auto& m : array_mapping_attr.getMappings()) {
-      const auto mapping_attr = llvm::cast<IfrtMappingAttr>(m);
-      auto from_shards = mapping_attr.getFromShards();
-      auto to_shards = mapping_attr.getToShards();
-      mapping.from.push_back(RemapPlan::Interval{
-          from_shards.getStart(), from_shards.getEnd(), from_shards.getStep()});
-      mapping.to.push_back(RemapPlan::Interval{
-          to_shards.getStart(), to_shards.getEnd(), to_shards.getStep()});
-    }
-  };
-
-  // Get the input specs of the remap plan and the input arrays.
-  std::vector<ArraySpec> input_specs;
-  input_specs.reserve(remap_op.getInputs().size());
-  for (const mlir::Value input : remap_op.getInputs()) {
-    state.input_handles.push_back(ToArrayHandle(input));
-    ABSL_ASSIGN_OR_RETURN(ArraySpec spec,
-                     ArraySpecFromMlirType(input.getType(), client_, devices_));
-    input_specs.push_back(std::move(spec));
-    if (liveness_.isDeadAfter(input, remap_op)) {
-      state.dead_inputs.insert(ToArrayHandle(input));
-    }
-  }
-
-  // Get the output specs of the remap plan.
-  std::vector<ArraySpec> output_specs;
-  output_specs.reserve(remap_op.getOutputs().size());
-  for (const mlir::Value output : remap_op.getOutputs()) {
-    ABSL_ASSIGN_OR_RETURN(ArraySpec spec, ArraySpecFromMlirType(output.getType(),
-                                                           client_, devices_));
-    output_specs.push_back(std::move(spec));
-  }
-
-  ABSL_ASSIGN_OR_RETURN(
-      state.remap_plan,
-      RemapPlan::CreateOptimized(client_, std::move(input_specs),
-                                 std::move(output_specs), std::move(mappings)));
+  PopulateInputHandlesAndDeadInputs(remap_op, liveness_, state.input_handles,
+                                    state.dead_inputs);
+  ABSL_ASSIGN_OR_RETURN(state.remap_plan,
+                   BuildRemapPlan(client_, devices_, remap_op));
   state.remap_is_donated = remap_op.getDonated();
 
-  for (const auto output : remap_op.getOutputs()) {
-    const ArrayHandle handle =
-        output.use_empty() ? kArrayNotUsed : ToArrayHandle(output);
-    state.output_handles.push_back(handle);
-  }
+  PopulateOutputHandles(remap_op, state.output_handles);
 
-  return absl::bind_front(&RemapArraysOpState::Run, std::move(state));
+  return std::bind_front(&RemapArraysOpState::Run, std::move(state));
 }
 
 namespace {
@@ -715,7 +696,6 @@ struct BitcastArraysOpState {
 
   std::vector<ArrayHandle> input_handles;
   absl::flat_hash_set<ArrayHandle> dead_inputs;
-  bool bitcast_is_donated;
 
   std::vector<ArrayHandle> output_handles;
   std::vector<ArraySpec> output_specs;
@@ -728,9 +708,8 @@ struct BitcastArraysOpState {
     VLOG(3) << pretty_print;
 
     ifrt::UserContextRef new_context =
-        env.set_op_user_contexts
-            ? ifrt::BasicUserContext::Create("BitcastArrays")
-            : ifrt::UserContextScope::current();
+        env.set_op_user_contexts ? ifrt::BasicUserContext::Create(pretty_print)
+                                 : ifrt::UserContextScope::current();
     ifrt::UserContextScope context_scope(std::move(new_context));
 
     std::vector<ArrayRef> inputs;
@@ -753,12 +732,10 @@ struct BitcastArraysOpState {
       }
 
       // The default buffer donation semantic is finalized at compilation time.
-      // Users can override the donation semantic at runtime. In the meantime,
-      // the IFRT client BitcastArrays API requires all input arrays have the
-      // same donation semantic. Insert a CopyArrays op if BitcastArrays
-      // requires all input arrays to be donated, but some of the input arrays
-      // have been marked as non-donatable.
-      if (bitcast_is_donated && !array_it->second.can_be_donated) {
+      // Users can override the donation semantic at runtime. Since
+      // `BitcastArraysOp` requires all input arrays to be donated, clone any
+      // input array that has been marked as non-donatable at runtime.
+      if (!array_it->second.can_be_donated) {
         ArrayRef array = array_it->second.array;
         LOG_FIRST_N(WARNING, 5)
             << "Array is cloned because is have been marked as non-donatable "
@@ -772,12 +749,11 @@ struct BitcastArraysOpState {
             env.client->CopyArrays(
                 absl::MakeSpan(&array, 1), /*devices=*/std::nullopt,
                 /*memory_kind=*/std::nullopt, ArrayCopySemantics::kAlwaysCopy));
-        inputs.push_back(std::move(copied_arrays[0]));
+        inputs.push_back(std::move(copied_arrays.front()));
       } else {
         inputs.push_back(array_it->second.array);
       }
-      if ((bitcast_is_donated && array_it->second.can_be_donated) ||
-          dead_inputs.contains(handle)) {
+      if (array_it->second.can_be_donated || dead_inputs.contains(handle)) {
         arrays_to_remove.push_back(handle);
       }
     }
@@ -785,13 +761,11 @@ struct BitcastArraysOpState {
     ABSL_ASSIGN_OR_RETURN(std::vector<ArrayRef> bitcast_arrays,
                      env.client->BitcastArrays(
                          absl::MakeSpan(inputs), absl::MakeSpan(output_specs),
-                         bitcast_is_donated ? ArrayCopySemantics::kDonateInput
-                                            : ArrayCopySemantics::kReuseInput));
+                         ArrayCopySemantics::kDonateInput));
 
-    for (const auto handle : arrays_to_remove) {
-      // Donated bitcast arrays are proactively deleted, and aliased arrays
-      // cannot be deleted later. Thus, remove the arrays from the deletable
-      // program arguments set.
+    for (const ArrayHandle handle : arrays_to_remove) {
+      // Donated bitcast arrays are proactively deleted, so remove them from
+      // the deletable program arguments set.
       env.deletable_program_arguments.erase(handle);
       env.handle_to_array.erase(handle);
     }
@@ -820,24 +794,17 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
   BitcastArraysOpState state;
   state.pretty_print = PrettyPrint(bitcast_op);
 
-  for (const auto [idx, input] : llvm::enumerate(bitcast_op.getInputs())) {
-    state.input_handles.push_back(ToArrayHandle(input));
-    if (liveness_.isDeadAfter(input, bitcast_op)) {
-      state.dead_inputs.insert(ToArrayHandle(input));
-    }
-  }
-  state.bitcast_is_donated = bitcast_op.getDonated();
-
+  PopulateInputHandlesAndDeadInputs(bitcast_op, liveness_, state.input_handles,
+                                    state.dead_inputs);
+  PopulateOutputHandles(bitcast_op, state.output_handles);
+  state.output_specs.reserve(bitcast_op.getOutputs().size());
   for (const auto output : bitcast_op.getOutputs()) {
-    const ArrayHandle handle =
-        output.use_empty() ? kArrayNotUsed : ToArrayHandle(output);
-    state.output_handles.push_back(handle);
     ABSL_ASSIGN_OR_RETURN(ArraySpec spec, ArraySpecFromMlirType(output.getType(),
                                                            client_, devices_));
     state.output_specs.push_back(std::move(spec));
   }
 
-  return absl::bind_front(&BitcastArraysOpState::Run, std::move(state));
+  return std::bind_front(&BitcastArraysOpState::Run, std::move(state));
 }
 
 namespace {
@@ -860,7 +827,7 @@ struct CopyArraysOpState {
     VLOG(3) << pretty_print;
 
     ifrt::UserContextRef new_context =
-        env.set_op_user_contexts ? ifrt::BasicUserContext::Create("CopyArrays")
+        env.set_op_user_contexts ? ifrt::BasicUserContext::Create(pretty_print)
                                  : ifrt::UserContextScope::current();
     ifrt::UserContextScope context_scope(std::move(new_context));
 
@@ -968,12 +935,8 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
   CopyArraysOpState state;
   state.pretty_print = PrettyPrint(copy_arrays_op);
 
-  for (const auto [idx, input] : llvm::enumerate(copy_arrays_op.getInputs())) {
-    state.input_handles.push_back(ToArrayHandle(input));
-    if (liveness_.isDeadAfter(input, copy_arrays_op)) {
-      state.dead_inputs.insert(ToArrayHandle(input));
-    }
-  }
+  PopulateInputHandlesAndDeadInputs(copy_arrays_op, liveness_,
+                                    state.input_handles, state.dead_inputs);
 
   if (copy_arrays_op.getDonated()) {
     state.copy_semantics = ArrayCopySemantics::kDonateInput;
@@ -988,13 +951,9 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
                        GetArrayType(copy_arrays_op.getOutputs().front()),
                        client_, devices_));
 
-  for (const auto output : copy_arrays_op.getOutputs()) {
-    const ArrayHandle handle =
-        output.use_empty() ? kArrayNotUsed : ToArrayHandle(output);
-    state.output_handles.push_back(handle);
-  }
+  PopulateOutputHandles(copy_arrays_op, state.output_handles);
 
-  return absl::bind_front(&CopyArraysOpState::Run, std::move(state));
+  return std::bind_front(&CopyArraysOpState::Run, std::move(state));
 }
 
 namespace {
@@ -1024,14 +983,12 @@ absl::StatusOr<ProgramInterpreter::OpFn> ProgramInterpreter::HandleOp(
   ReturnOpState state;
   state.pretty_print = PrettyPrint(return_op);
 
-  auto func_op = return_op->getParentOfType<mlir::func::FuncOp>();
-  CHECK_EQ(func_op.getSymName().str(), "main");
   state.output_handles.reserve(return_op->getNumOperands());
   for (const auto& [idx, result] : llvm::enumerate(return_op.getOperands())) {
     state.output_handles.push_back(ToArrayHandle(result));
   }
 
-  return absl::bind_front(&ReturnOpState::Run, std::move(state));
+  return std::bind_front(&ReturnOpState::Run, std::move(state));
 }
 
 std::string ProgramInterpreter::PrettyPrint(mlir::Operation* op) {

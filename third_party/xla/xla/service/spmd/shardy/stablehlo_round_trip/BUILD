@@ -29,6 +29,7 @@ cc_library(
         "//xla/hlo/ir:mesh_and_axis",
         "//xla/hlo/ir:named_sharding",
         "//xla/hlo/translate/mhlo_to_hlo:type_to_shape",
+        "//xla/mlir_hlo:unregistered_attributes",
         "//xla/service/spmd/shardy:constants",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
@@ -51,7 +52,9 @@ cc_library(
     deps = [
         "//xla/mlir_hlo",
         "//xla/service/spmd/shardy:constants",
+        "//xla/service/spmd/shardy:utils",
         "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:Support",
@@ -116,23 +119,43 @@ cc_library(
 )
 
 cc_library(
+    name = "sharding_import_utils",
+    srcs = ["sharding_import_utils.cc"],
+    hdrs = ["sharding_import_utils.h"],
+    deps = [
+        "//xla:util",
+        "//xla/hlo/ir:tile_assignment",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+        "@shardy//shardy/dialect/sdy/ir:dialect",
+    ],
+)
+
+cc_library(
     name = "stablehlo_import",
     srcs = ["stablehlo_import.cc"],
     hdrs = ["stablehlo_import.h"],
     deps = [
+        ":sharding_import_utils",
         "//xla:shape_util",
-        "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/ir:mesh_and_axis",
         "//xla/hlo/ir:named_sharding",
         "//xla/hlo/ir:tile_assignment",
         "//xla/hlo/translate/mhlo_to_hlo:attribute_exporter",
+        "//xla/mlir_hlo:stablehlo_extension_passes",
         "//xla/service/spmd/shardy:constants",
         "//xla/service/spmd/shardy/sdy_round_trip:pipelines",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
@@ -170,7 +193,6 @@ cc_library(
     srcs = ["export_manual_reduction_collectives.cc"],
     hdrs = ["export_manual_reduction_collectives.h"],
     deps = [
-        "//xla:array",
         "//xla/mlir_hlo",
         "//xla/service/spmd/shardy:utils",
         "@com_google_absl//absl/log",
@@ -181,6 +203,7 @@ cc_library(
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:Support",
         "@shardy//shardy/dialect/sdy/ir:dialect",
+        "@shardy//shardy/dialect/sdy/transforms/export:utils",
         "@stablehlo//:stablehlo_ops",
     ],
 )

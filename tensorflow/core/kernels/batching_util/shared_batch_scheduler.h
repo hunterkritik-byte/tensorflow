@@ -25,8 +25,8 @@ limitations under the License.
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <list>
-#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -163,9 +163,11 @@ class SharedBatchScheduler
     // will be prioritized based on a (priority, arrival_time) key.
     bool rank_queues = false;
 
-    // If true, Create() will return a global instance of the scheduler. Only
-    // the options provided in the first Create() call will be used to
-    // initialize the global scheduler.
+    // If true, Create() will return a global instance of the scheduler. The
+    // options provided in the first Create() call are used to initialize the
+    // global scheduler, except that subsequent Create() calls grow
+    // `num_batch_threads` and `num_warmup_batch_threads` to the largest values
+    // requested.
     bool use_global_scheduler = false;
 
     // The startup delay for the batch threads. Useful for testing.
@@ -237,6 +239,19 @@ class SharedBatchScheduler
     // 1) All `output_tasks` should be non-empty tasks.
     // 2) Sizes of `output_tasks` add up to size of `input_task`.
     //
+    // ON FAILURE:
+    // The function should leave `input_task` and `output_tasks` as they are,
+    // as BatchResourceBase::SplitInputTask() does. What happens next depends
+    // on when the queue splits the task:
+    // - When the task is scheduled: Schedule() returns the error, and the
+    //   caller keeps the task.
+    // - When a batch is formed (if `enable_priority_aware_batch_scheduler` is
+    //   true, or when a low priority task is merged into the open batch with
+    //   the kPriorityMerge policy): the queue fails the task, i.e. finishes it
+    //   with the error. If the function took the task nevertheless, the queue
+    //   finishes the subtasks that the function left in `output_tasks`
+    //   instead (entries may be null), which must complete the task.
+    //
     // NOTE:
     // Instantiations of `TaskType` may vary, so it's up to caller to define
     // how (e.g., which members to access) to split input tasks.
@@ -259,9 +274,10 @@ class SharedBatchScheduler
     std::vector<int32_t> allowed_batch_sizes;
 
     // If true, the padding will not be appended.
-    // When `enable_priority_aware_batch_scheduler` is true, this option is
-    // ignored by SharedBatchScheduler -- batches are formed with as many
-    // requests as possible up to `max_execution_batch_size`.
+    //
+    // Setting `disable_padding` to true is not supported when
+    // `enable_priority_aware_batch_scheduler` is true; `AddQueue` logs a
+    // warning and overrides it to false.
     bool disable_padding = false;
 
     // The padding policy to use.
@@ -371,6 +387,8 @@ class SharedBatchScheduler
       const QueueOptions& options, ProcessBatchCallback process_batch_callback,
       std::unique_ptr<BatchScheduler<TaskType>>* queue);
 
+  void MaybeGrowThreads(const Options& options);
+
   static bool BatchExists(const BatchTaskUniquePtr& batch_to_process);
 
   const Options options_;
@@ -400,10 +418,12 @@ class SharedBatchScheduler
   condition_variable warmup_scheduler_cv_;
 
   // Threads that process batches obtained from the queues.
-  std::vector<std::unique_ptr<PeriodicFunction>> batch_threads_;
+  std::vector<std::unique_ptr<PeriodicFunction>> batch_threads_
+      TF_GUARDED_BY(mu_);
 
   // Threads that process only warmup batches obtained from the queues.
-  std::vector<std::unique_ptr<PeriodicFunction>> warmup_threads_;
+  std::vector<std::unique_ptr<PeriodicFunction>> warmup_threads_
+      TF_GUARDED_BY(mu_);
 
   SharedBatchScheduler(const SharedBatchScheduler&) = delete;
   void operator=(const SharedBatchScheduler&) = delete;
@@ -413,15 +433,68 @@ class SharedBatchScheduler
 // Implementation details follow. API users need not read.
 
 namespace internal {
+// Fails a task that `split_input_task_func` failed to split with `status`. If
+// the function left the task in `task`, finishes it with the error. Otherwise
+// the function took the task: finishes the subtasks that it made, in
+// `output_tasks`, for the task to complete with the error.
+template <typename TaskType>
+void FinishTaskOfFailedSplit(
+    const absl::Status& status, const std::unique_ptr<TaskType>& task,
+    const std::vector<std::unique_ptr<TaskType>>& output_tasks) {
+  if constexpr (std::is_base_of_v<BatchTask, TaskType>) {
+    if (task != nullptr) {
+      task->FinishTask(status);
+      return;
+    }
+    for (const std::unique_ptr<TaskType>& output_task : output_tasks) {
+      if (output_task != nullptr) {
+        output_task->FinishTask(status);
+      }
+    }
+  }
+}
+
 // A priority queue of tasks, designed to be used with
 // SharedBatchScheduler when `enable_priority_aware_batch_scheduler` is true.
-// Tasks are stored in a priority queue ordered by criticality and arrival time.
-// When forming a batch, tasks are drawn based on their priority. Higher
-// criticality tasks are processed before lower criticality ones. Tasks with the
-// same criticality are processed in FIFO order.
+// Tasks are stored in a priority queue ordered by criticality, latency
+// priority, admission order, and arrival time. When forming a batch, tasks are
+// drawn based on their priority: higher criticality tasks first, then higher
+// latency priority ones, then lower admission order ones. Tasks that tie on
+// all three are processed in FIFO order.
 template <typename TaskType>
 class PriorityTaskQueue {
  public:
+  // Orderable key of a task: the task with the smallest key is processed first.
+  // That is the task with the highest criticality, then the highest latency
+  // priority, then the lowest admission order, then the earliest start time.
+  struct TaskPriorityKey {
+    tsl::criticality::Criticality criticality;
+    int32_t latency_priority;
+    int64_t admission_order;
+    uint64_t start_time_micros;
+
+    // Returns the key of a task with the given criticality and start time,
+    // default latency priority, and unset admission order.
+    static constexpr TaskPriorityKey FromCriticality(
+        tsl::criticality::Criticality criticality, uint64_t start_time_micros) {
+      return {criticality, kDefaultLatencyPriority, kUnsetAdmissionOrder,
+              start_time_micros};
+    }
+
+    constexpr bool operator<(const TaskPriorityKey& other) const {
+      if (criticality != other.criticality) {
+        return criticality > other.criticality;
+      }
+      if (latency_priority != other.latency_priority) {
+        return latency_priority > other.latency_priority;
+      }
+      if (admission_order != other.admission_order) {
+        return admission_order < other.admission_order;
+      }
+      return start_time_micros < other.start_time_micros;
+    }
+  };
+
   explicit PriorityTaskQueue(
       const std::vector<int32_t>& allowed_batch_sizes,
       absl::string_view batch_padding_policy, size_t max_queue_depth,
@@ -450,38 +523,67 @@ class PriorityTaskQueue {
         env_(env) {}
 
   // If queue has capacity, adds task to queue and returns OK.
+  // If task is larger than max_queue_depth_, returns InvalidArgumentError
+  // without evicting any task.
   // If queue doesn't have capacity:
-  // - If task has higher criticality than lowest criticality task in queue,
-  //   evicts lowest criticality tasks until there is capacity, adds task to
-  //   queue and returns OK.
+  // - If task has a strictly higher (criticality, latency_priority) than the
+  //   lowest priority task in queue, evicts lowest priority tasks until there
+  //   is capacity, adds task to queue and returns OK. Within the lowest
+  //   (criticality, latency_priority), the task with the highest (or unset)
+  //   admission order is evicted first. Tasks of the same criticality and
+  //   latency priority never evict each other, regardless of admission order.
   // - Otherwise, returns UnavailableError.
   // The entire task is either accepted or rejected; partial acceptance is not
   // supported.
   absl::Status AddTask(std::unique_ptr<TaskType>* task,
                        uint64_t start_time_micros) {
-    QueueEntry new_task_entry;
-    new_task_entry.criticality = GetCriticality(**task);
-    new_task_entry.start_time_micros = start_time_micros;
+    // A task larger than the whole queue can never be admitted, so reject it
+    // with a permanent error before evicting lower-priority tasks on its
+    // behalf.
+    if ((*task)->size() > max_queue_depth_) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Task size %zu is larger than the max queue depth %zu.",
+          (*task)->size(), max_queue_depth_));
+    }
 
-    while (current_queue_size_ + (*task)->size() > max_queue_depth_ &&
+    const TaskPriorityKey new_task_key{
+        GetCriticality(**task), GetLatencyPriority(**task),
+        GetAdmissionOrder(**task), start_time_micros};
+
+    while ((*task)->size() > max_queue_depth_ - current_queue_size_ &&
            !tasks_.empty()) {
       // Evict if necessary
       auto it = std::prev(tasks_.end());
-      const QueueEntry& lowest_priority_entry = *it;
+      const QueueEntry& eviction_candidate = *it;
 
-      // Would new task be sorted into the queue before the lowest priority
-      // entry?
-      if (new_task_entry < lowest_priority_entry) {
+      // The entry that would be processed last: of the lowest (criticality,
+      // latency_priority), the one with the highest (or unset) admission order.
+      // Only evict across strictly different (criticality, latency_priority)
+      // bands to avoid intra-band eviction cascades under retries.
+      absl::string_view eviction_reason;
+      if (new_task_key.criticality > eviction_candidate.key.criticality) {
+        eviction_reason = kPriorityQueueEvictionReasonCriticality;
+      } else if (new_task_key.criticality ==
+                     eviction_candidate.key.criticality &&
+                 new_task_key.latency_priority >
+                     eviction_candidate.key.latency_priority) {
+        eviction_reason = kPriorityQueueEvictionReasonLatencyPriority;
+      }
+
+      if (!eviction_reason.empty()) {
         // Evict lower-priority tasks to make room for a higher-priority task,
         // even if the higher-priority task may end up being rejected. This is
         // necessary to prevent priority inversion, where a low-priority task
         // could occupy queue space and prevent a high-priority task from being
         // admitted.
         QueueEntry evicted_entry = RemoveEntryInternal(it);
+        RecordPriorityQueueEvictedTaskMetrics(evicted_entry.task->size(),
+                                              eviction_reason);
 
         if constexpr (std::is_base_of_v<BatchTask, TaskType>) {
-          evicted_entry.task->FinishTask(absl::UnavailableError(
-              "Task evicted due to priority queue full."));
+          evicted_entry.task->FinishTask(absl::UnavailableError(absl::StrFormat(
+              "Task evicted due to priority queue full. Reason: %s.",
+              eviction_reason)));
         }
       } else {
         return absl::UnavailableError(
@@ -490,21 +592,17 @@ class PriorityTaskQueue {
       }
     }
 
-    if (current_queue_size_ + (*task)->size() > max_queue_depth_) {
-      return absl::UnavailableError(absl::StrFormat(
-          "The priority queue to which this task was submitted is full; "
-          "task size %zu is larger than the max queue depth %zu.",
-          (*task)->size(), max_queue_depth_));
-    }
-
-    new_task_entry.task = std::move(*task);
-    AddEntryInternal(std::move(new_task_entry));
+    // The task fits at this point: the loop only exits without returning when
+    // there is room for the task or the queue is empty, and an empty queue has
+    // room for any task that passed the size check above.
+    DCHECK_LE((*task)->size(), max_queue_depth_ - current_queue_size_);
+    AddEntryInternal({std::move(*task), new_task_key});
     return absl::OkStatus();
   }
 
   // Returns tasks whose sizes sum up to `size`; highest priority tasks are
-  // considered first. Within a priority, tasks that came first are
-  // considered first.
+  // considered first. Within a priority, tasks with a lower admission order
+  // are considered first, then tasks that came first.
   std::vector<std::unique_ptr<TaskType>> RemoveTask(int size) {
     std::vector<std::unique_ptr<TaskType>> tasks_to_schedule;
     int remaining_size = size;
@@ -523,11 +621,11 @@ class PriorityTaskQueue {
       if constexpr (std::is_base_of_v<BatchTask, TaskType>) {
         if (enable_lazy_cancellation_filtering_) {
           if (it->task->IsDeadlineExceeded(now)) {
-            QueueEntry cancelled_entry = RemoveEntryInternal(it);
+            QueueEntry timed_out_entry = RemoveEntryInternal(it);
             RecordLazyCancelledTaskMetrics(
-                cancelled_entry.task->size(),
+                timed_out_entry.task->size(),
                 kLazyCancellationReasonDeadlineExceeded);
-            cancelled_entry.task->FinishTask(absl::DeadlineExceededError(
+            timed_out_entry.task->FinishTask(absl::DeadlineExceededError(
                 "Task cancelled: RPC deadline exceeded."));
             continue;
           }
@@ -561,10 +659,13 @@ class PriorityTaskQueue {
                                    max_execution_batch_size_, &output_tasks);
 
         if (!status.ok()) {
-          LOG(ERROR) << "Failed to split task: " << status;
-          highest_priority_entry.task = std::move(highest_priority_task_ptr);
-          AddEntryInternal(std::move(highest_priority_entry));
-          break;
+          LOG_EVERY_N_SEC(ERROR, 60) << "Failed to split task: " << status;
+          // Fail the task. It is not put back in the queue: its split would
+          // be tried again for every batch, ahead of the tasks behind it.
+          FinishTaskOfFailedSplit(status, highest_priority_task_ptr,
+                                  output_tasks);
+          // Fill the batch from the tasks behind it, as for a cancelled task.
+          continue;
         }
 
         // First task fits.
@@ -573,12 +674,8 @@ class PriorityTaskQueue {
         tasks_to_schedule.push_back(std::move(output_tasks[0]));
 
         for (size_t i = 1; i < output_tasks.size(); ++i) {
-          QueueEntry new_entry;
-          new_entry.task = std::move(output_tasks[i]);
-          new_entry.start_time_micros =
-              highest_priority_entry.start_time_micros;
-          new_entry.criticality = highest_priority_entry.criticality;
-          AddEntryInternal(std::move(new_entry));
+          AddEntryInternal(
+              {std::move(output_tasks[i]), highest_priority_entry.key});
         }
       }
 
@@ -589,11 +686,13 @@ class PriorityTaskQueue {
     return tasks_to_schedule;
   }
 
-  std::optional<uint64_t> EarliestHighPriorityTaskStartTime() const {
+  // Returns the key of the task that RemoveTask() considers first, or
+  // nullopt if the queue is empty.
+  std::optional<TaskPriorityKey> PeekTaskPriorityKey() const {
     if (tasks_.empty()) {
       return std::nullopt;
     }
-    return tasks_.begin()->start_time_micros;
+    return tasks_.begin()->key;
   }
 
   bool empty() const { return tasks_.empty(); }
@@ -603,13 +702,6 @@ class PriorityTaskQueue {
   size_t size() const { return current_queue_size_; }
 
   size_t max_queue_depth() const { return max_queue_depth_; }
-
-  std::optional<tsl::criticality::Criticality> HighestCriticality() const {
-    if (tasks_.empty()) {
-      return std::nullopt;
-    }
-    return tasks_.begin()->criticality;
-  }
 
   bool IsSchedulable() const {
     if (empty()) return false;
@@ -640,9 +732,23 @@ class PriorityTaskQueue {
     int32_t tasks_to_schedule = ApplyBatchPaddingPolicy(
         candidate_size, allowed_batch_sizes_, disable_padding_,
         batch_padding_policy_, model_batch_stats_);
-    auto batch = std::make_unique<Batch<TaskType>>();
     std::vector<std::unique_ptr<TaskType>> tasks =
         RemoveTask(tasks_to_schedule);
+
+    // If batching down yielded no tasks (e.g. the head task is unsplittable and
+    // larger than tasks_to_schedule), fall back to initial candidate_size to
+    // avoid livelock.
+    if (tasks.empty() && tasks_to_schedule < candidate_size) {
+      tasks = RemoveTask(candidate_size);
+    }
+
+    // If no tasks could be dequeued (e.g. all tasks were filtered out by lazy
+    // cancellation), return nullptr to avoid scheduling an empty batch.
+    if (tasks.empty()) {
+      return nullptr;
+    }
+
+    auto batch = std::make_unique<Batch<TaskType>>();
     for (auto& t : tasks) {
       batch->AddTask(std::move(t), env_->NowMicros());
     }
@@ -651,18 +757,20 @@ class PriorityTaskQueue {
   }
 
  private:
-  struct QueueEntry {
-    mutable std::unique_ptr<TaskType> task;
-    uint64_t start_time_micros;
-    tsl::criticality::Criticality criticality;
+  // Admission order of the tasks that do not have one. These are processed
+  // after the tasks of the same criticality and latency priority that do.
+  static constexpr int64_t kUnsetAdmissionOrder =
+      std::numeric_limits<int64_t>::max();
 
-    // If qe1 < qe2, then q1 is higher priority than q2.
-    bool operator<(const QueueEntry& other) const {
-      if (criticality != other.criticality) {
-        return criticality > other.criticality;
-      }
-      return start_time_micros < other.start_time_micros;
-    }
+  static constexpr int32_t kDefaultLatencyPriority = 0;
+  static constexpr int32_t kNumLatencyPriorities = 2;
+
+  struct QueueEntry {
+    std::unique_ptr<TaskType> task;
+    TaskPriorityKey key;
+
+    // If qe1 < qe2, then qe1 is higher priority than qe2.
+    bool operator<(const QueueEntry& other) const { return key < other.key; }
   };
 
   // Tracks the start times of requests and computes whether any request has
@@ -720,11 +828,28 @@ class PriorityTaskQueue {
     return tsl::criticality::Criticality::kSheddable;
   }
 
+  int32_t GetLatencyPriority(const TaskType& task) const {
+    if constexpr (std::is_base_of_v<BatchTask, TaskType>) {
+      const int32_t latency_priority = task.latency_priority();
+      if (latency_priority >= 0 && latency_priority < kNumLatencyPriorities) {
+        return latency_priority;
+      }
+    }
+    return kDefaultLatencyPriority;
+  }
+
+  int64_t GetAdmissionOrder(const TaskType& task) const {
+    if constexpr (std::is_base_of_v<BatchTask, TaskType>) {
+      return task.admission_order().value_or(kUnsetAdmissionOrder);
+    }
+    return kUnsetAdmissionOrder;
+  }
+
   void AddEntryInternal(QueueEntry entry) {
     current_queue_size_ += entry.task->size();
-    num_tasks_by_criticality_[entry.criticality] += 1;
-    size_by_criticality_[entry.criticality] += entry.task->size();
-    start_times_.Insert(entry.criticality, entry.start_time_micros);
+    num_tasks_by_criticality_[entry.key.criticality] += 1;
+    size_by_criticality_[entry.key.criticality] += entry.task->size();
+    start_times_.Insert(entry.key.criticality, entry.key.start_time_micros);
     tasks_.insert(std::move(entry));
   }
 
@@ -733,9 +858,9 @@ class PriorityTaskQueue {
     auto node = tasks_.extract(it);
     QueueEntry& entry = node.value();
     current_queue_size_ -= entry.task->size();
-    num_tasks_by_criticality_[entry.criticality] -= 1;
-    size_by_criticality_[entry.criticality] -= entry.task->size();
-    start_times_.Erase(entry.criticality, entry.start_time_micros);
+    num_tasks_by_criticality_[entry.key.criticality] -= 1;
+    size_by_criticality_[entry.key.criticality] -= entry.task->size();
+    start_times_.Erase(entry.key.criticality, entry.key.start_time_micros);
     return std::move(entry);
   }
 
@@ -820,9 +945,10 @@ class Queue {
   // batches will be prioritized for execution first (when using
   // rank_queues=true).
   // - A smaller key value is higher priority than a larger one.
-  // - This is a pair formed from <priority, batch_timestamp>. The exact values
+  // - This is the priority of the first task of the batch. The exact values
   //   used are an implementation detail of PeekBatchPriority().
-  using BatchPriorityKey = std::pair<int, int64_t>;
+  using BatchPriorityKey =
+      typename PriorityTaskQueue<TaskType>::TaskPriorityKey;
 
   Queue(const typename SharedBatchScheduler<TaskType>::QueueOptions& options,
         Env* env, bool enable_warmup_queue,
@@ -891,6 +1017,11 @@ class Queue {
 
   bool closed() const TF_NO_THREAD_SAFETY_ANALYSIS { return closed_.load(); }
 
+  void EnableWarmupQueue() {
+    mutex_lock l(mu_);
+    enable_warmup_queue_ = true;
+  }
+
  private:
   PriorityTaskQueue<TaskType> tasks_priority_queue_ TF_GUARDED_BY(mu_);
 
@@ -913,11 +1044,16 @@ class Queue {
   // Same as IsEmpty(), but assumes the caller already holds a lock on 'mu_'.
   bool IsEmptyInternal() const TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
+  // Wakes up CloseAndWaitUntilEmpty(), if it is waiting, once the queue is
+  // empty.
+  void NotifyIfEmpty() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+
   // Returns true iff the task is a low priority task based on the queue option.
   bool IsLowPriorityTask(std::unique_ptr<TaskType>* task);
 
   // Returns true iff the task is a warmup task based on the queue option.
-  bool IsWarmupTask(std::unique_ptr<TaskType>* task);
+  bool IsWarmupTask(std::unique_ptr<TaskType>* task)
+      TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   // Implementation of Schedule above. Enqueues `task` as it
   // is or split it inline (eagerly) to form batches to be processed by
@@ -1001,7 +1137,7 @@ class Queue {
   // If true, queue implementation splits warmup inputs from regular inputs,
   // which will be processed by a separate pool of warmup threads.
   // Requires: `num_warmup_batch_threads` > 0 in the scheduler's options.
-  bool enable_warmup_queue_ = false;
+  bool enable_warmup_queue_ TF_GUARDED_BY(mu_) = false;
 
   // The maximum batch size to be executed by `Queue::ProcessBatch`.
   // See the comment of QueueOptions and helper function
@@ -1064,9 +1200,7 @@ class Queue {
 
   // Used by CloseAndWaitUntilEmpty() to wait until the queue is empty, for
   // the case in which the queue is not empty when CloseAndWaitUntilEmpty()
-  // starts. When ProcessBatch() dequeues the last batch and makes the queue
-  // empty, if 'empty_notification_' is non-null it calls
-  // 'empty_notification_->Notify()'.
+  // starts. NotifyIfEmpty() notifies and resets it once the queue is empty.
   absl::Notification* empty_notification_ TF_GUARDED_BY(mu_) = nullptr;
 
   Queue(const Queue&) = delete;
@@ -1121,6 +1255,7 @@ absl::Status SharedBatchScheduler<TaskType>::Create(
           return new std::shared_ptr<SharedBatchScheduler<TaskType>>(
               new SharedBatchScheduler<TaskType>(options));
         }();
+    (*global_scheduler)->MaybeGrowThreads(options);
     *scheduler = *global_scheduler;
     return absl::OkStatus();
   }
@@ -1145,11 +1280,18 @@ SharedBatchScheduler<TaskType>::~SharedBatchScheduler() {
   }
   // Delete the batch threads before allowing state the threads may access (e.g.
   // 'mu_') to be deleted.
-  batch_threads_.clear();
+  std::vector<std::unique_ptr<PeriodicFunction>> batch_threads;
+  std::vector<std::unique_ptr<PeriodicFunction>> warmup_threads;
+  {
+    mutex_lock l(mu_);
+    batch_threads = std::move(batch_threads_);
+    warmup_threads = std::move(warmup_threads_);
+  }
+  batch_threads.clear();
   // Warmup threads sleep for a long time, so we need to notify them to
   // wake up and exit.
   warmup_scheduler_cv_.notify_all();
-  warmup_threads_.clear();
+  warmup_threads.clear();
 }
 
 template <typename TaskType>
@@ -1166,6 +1308,13 @@ absl::Status SharedBatchScheduler<TaskType>::AddQueue(
     // Note, technically an invalid-argument error should be returned, but
     // that may break such models.
     rewrite_options.max_enqueued_batches = 1;
+  }
+  if (rewrite_options.enable_priority_aware_batch_scheduler &&
+      rewrite_options.disable_padding) {
+    LOG(WARNING) << "disable_padding is not supported when "
+                    "enable_priority_aware_batch_scheduler is true; overriding "
+                    "disable_padding to false.";
+    rewrite_options.disable_padding = false;
   }
   return AddQueueAfterRewritingOptions(rewrite_options, process_batch_callback,
                                        queue);
@@ -1258,11 +1407,15 @@ absl::Status SharedBatchScheduler<TaskType>::AddQueueAfterRewritingOptions(
     mutex_lock l(mu_);
     warmup_scheduler_cv_.notify_one();
   };
+  bool enable_warmup_queue = false;
+  {
+    mutex_lock l(mu_);
+    enable_warmup_queue = !warmup_threads_.empty();
+  }
   auto internal_queue =
       std::unique_ptr<internal::Queue<TaskType>>(new internal::Queue<TaskType>(
-          options, options_.env, options_.num_warmup_batch_threads > 0,
-          process_batch_callback, schedulable_batch_callback,
-          schedulable_warmup_batch_callback));
+          options, options_.env, enable_warmup_queue, process_batch_callback,
+          schedulable_batch_callback, schedulable_warmup_batch_callback));
   auto handle = std::unique_ptr<BatchScheduler<TaskType>>(
       new internal::QueueHandle<TaskType>(this->shared_from_this(),
                                           internal_queue.get()));
@@ -1280,27 +1433,39 @@ absl::Status SharedBatchScheduler<TaskType>::AddQueueAfterRewritingOptions(
 template <typename TaskType>
 SharedBatchScheduler<TaskType>::SharedBatchScheduler(const Options& options)
     : options_(options), next_queue_to_schedule_(queues_.end()) {
-  // Kick off the batch threads.
+  MaybeGrowThreads(options);
+}
+
+template <typename TaskType>
+void SharedBatchScheduler<TaskType>::MaybeGrowThreads(const Options& options) {
+  mutex_lock l(mu_);
   PeriodicFunction::Options periodic_fn_options;
   periodic_fn_options.thread_name_prefix =
-      strings::StrCat(options.thread_pool_name, "_");
+      strings::StrCat(options_.thread_pool_name, "_");
   periodic_fn_options.startup_delay_micros =
-      options.batch_threads_startup_delay_micros;
-  periodic_fn_options.env = options.env;
-  for (int i = 0; i < options.num_batch_threads; ++i) {
-    std::unique_ptr<PeriodicFunction> thread(new PeriodicFunction(
+      options_.batch_threads_startup_delay_micros;
+  periodic_fn_options.env = options_.env;
+  // MaybeGrowThreads() may be called multiple times for the global scheduler;
+  // start from the current pool size so only additional threads are spawned.
+  for (int i = batch_threads_.size(); i < options.num_batch_threads; ++i) {
+    auto thread = std::make_unique<PeriodicFunction>(
         [this] { this->ThreadLogic(); },
-        0 /* function invocation interval time */, periodic_fn_options));
+        0 /* function invocation interval time */, periodic_fn_options);
     batch_threads_.push_back(std::move(thread));
   }
-  // Kick off the warmup threads.
+  const int old_num_warmup_threads = warmup_threads_.size();
   int num_warmup_batch_threads =
       std::min(options.num_warmup_batch_threads, port::MaxParallelism());
-  for (int i = 0; i < num_warmup_batch_threads; ++i) {
+  for (int i = old_num_warmup_threads; i < num_warmup_batch_threads; ++i) {
     auto thread = std::make_unique<PeriodicFunction>(
         [this] { this->WarmupThreadLogic(); },
         0 /* function invocation interval time */, periodic_fn_options);
     warmup_threads_.push_back(std::move(thread));
+  }
+  if (old_num_warmup_threads == 0 && !warmup_threads_.empty()) {
+    for (auto& queue : queues_) {
+      queue->EnableWarmupQueue();
+    }
   }
 }
 
@@ -1555,7 +1720,7 @@ void Queue<TaskType>::PadOpenBatchWithLowPriorityTasks() {
   const bool should_pad = options_.enable_priority_queue &&
                           options_.mixed_priority_batching_policy ==
                               MixedPriorityBatchingPolicy::kPriorityMerge &&
-                          batches.size() == 1 && IsOpenBatchSchedulable();
+                          batches.size() == 1;
   if (!should_pad) {
     return;
   }
@@ -1587,7 +1752,10 @@ void Queue<TaskType>::PadOpenBatchWithLowPriorityTasks() {
     } else {
       absl::Status status = SplitInputBatchIntoSubtasks(&task, &output_tasks);
       if (!status.ok()) {
-        LOG(ERROR) << "Failed to split low priority task: " << status;
+        LOG_EVERY_N_SEC(ERROR, 60)
+            << "Failed to split low priority task: " << status;
+        // Fail the task rather than drop it, for its request to complete.
+        FinishTaskOfFailedSplit(status, task, output_tasks);
         continue;
       }
     }
@@ -1839,11 +2007,11 @@ Queue<TaskType>::ScheduleBatch() {
       batch_to_schedule = tasks_priority_queue_.ScheduleBatch();
     } else {
       std::deque<std::unique_ptr<Batch<TaskType>>>& batches = GetBatches();
-      // Just in time merging of low priority tasks into the open batch.
-      PadOpenBatchWithLowPriorityTasks();
 
       // Consider closing the open batch at this time, to schedule it.
       if (batches.size() == 1 && IsOpenBatchSchedulable()) {
+        // Just in time merging of low priority tasks into the open batch.
+        PadOpenBatchWithLowPriorityTasks();
         // Support BatchPaddingPolicy::kBatchDown and
         // BatchPaddingPolicy::kMinimizeTpuCostPerRequest. We do this before
         // starting a new batch because starting a new batch will close the old
@@ -1908,6 +2076,9 @@ Queue<TaskType>::ScheduleBatch() {
       // There is no batch that can be scheduled,
       // mark the condition false and return the nullptr.
       schedulable_batch_ = false;
+      // The queue may have become empty without a batch: its last tasks were
+      // cancelled or failed to split.
+      NotifyIfEmpty();
       return batch_to_schedule;
     }
 
@@ -1981,9 +2152,7 @@ void Queue<TaskType>::ProcessBatch(
   {
     mutex_lock l(mu_);
     --num_batches_being_processed_;
-    if (empty_notification_ != nullptr && IsEmptyInternal()) {
-      empty_notification_->Notify();
-    }
+    NotifyIfEmpty();
   }
 }
 
@@ -2002,7 +2171,7 @@ void Queue<TaskType>::CloseAndWaitUntilEmpty() {
     if (IsEmptyInternal()) {
       empty.Notify();
     } else {
-      // Arrange for ProcessBatch() to notify when the queue becomes empty.
+      // Arrange for NotifyIfEmpty() to notify when the queue becomes empty.
       empty_notification_ = &empty;
     }
   }
@@ -2019,6 +2188,15 @@ bool Queue<TaskType>::IsEmptyInternal() const {
   return num_batches_being_processed_ == 0 && batches.size() == 1 &&
          batches.back()->empty() && low_priority_tasks_.empty() &&
          warmup_tasks_.empty();
+}
+
+template <typename TaskType>
+void Queue<TaskType>::NotifyIfEmpty() {
+  if (empty_notification_ != nullptr && IsEmptyInternal()) {
+    // Reset: CloseAndWaitUntilEmpty() destroys the notification once it is
+    // notified.
+    std::exchange(empty_notification_, nullptr)->Notify();
+  }
 }
 
 template <typename TaskType>
@@ -2060,27 +2238,20 @@ Queue<TaskType>::PeekBatchPriorityImpl() const {
     if (!tasks_priority_queue_.IsSchedulable()) {
       return std::nullopt;
     }
-    std::optional<tsl::criticality::Criticality> highest_criticality =
-        tasks_priority_queue_.HighestCriticality();
-    // Priority is 4 - criticality, so CRITICAL_PLUS (3) -> 1, CRITICAL (2) ->
-    // 2, etc.
-
-    const int max_priority =
-        static_cast<int>(tsl::criticality::Criticality::kCriticalPlus);
-    return std::make_pair(
-        max_priority - static_cast<int>(highest_criticality.value()),
-        tasks_priority_queue_.EarliestHighPriorityTaskStartTime().value());
+    return tasks_priority_queue_.PeekTaskPriorityKey();
   }
 
-  const int kHighPriority = 1;
-  const int kLowPriority = 2;
+  // Batches of high and low priority tasks have the priority of CRITICAL and
+  // SHEDDABLE_PLUS tasks of priority aware queues, respectively.
+  const auto kHighPriority = tsl::criticality::Criticality::kCritical;
+  const auto kLowPriority = tsl::criticality::Criticality::kSheddablePlus;
 
   const std::deque<std::unique_ptr<Batch<TaskType>>>& batches = GetBatches();
 
   if (batches.size() >= 2) {
     Batch<TaskType>* batch = batches.front().get();
-    return std::make_pair(kHighPriority,
-                          batch->EarliestTaskStartTime().value());
+    return BatchPriorityKey::FromCriticality(
+        kHighPriority, batch->EarliestTaskStartTime().value());
   }
 
   Batch<TaskType>* open_batch = batches.back().get();
@@ -2124,8 +2295,9 @@ Queue<TaskType>::PeekBatchPriorityImpl() const {
     return std::nullopt;
   }
 
-  int priority = open_batch->empty() ? kLowPriority : kHighPriority;
-  return std::make_pair(priority, effective_start_time_micros);
+  const auto priority = open_batch->empty() ? kLowPriority : kHighPriority;
+  return BatchPriorityKey::FromCriticality(priority,
+                                           effective_start_time_micros);
 }
 
 template <typename TaskType>

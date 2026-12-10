@@ -335,22 +335,14 @@ absl::StatusOr<std::vector<xla::AxisRef>> BuildAxisRefs(
     }
     int64_t index = std::distance(axes_names.begin(), it);
 
-    xla::AxisRefProto proto;
-    proto.set_mesh_axis_index(index);
     if (auto sub = axis_ref.getSubAxisInfo()) {
-      if (sub.getPreSize() <= 0) {
-        return InvalidArgument("sub-axis pre-size must be >= 1, got %d",
-                               sub.getPreSize());
-      }
-      if (sub.getSize() <= 1) {
-        return InvalidArgument("sub-axis size must be > 1, got %d",
-                               sub.getSize());
-      }
-      auto* sub_proto = proto.mutable_sub_axis_info();
-      sub_proto->set_pre_size(sub.getPreSize());
-      sub_proto->set_size(sub.getSize());
+      ABSL_RETURN_IF_ERROR(
+          xla::AxisRef::ValidateSubAxis(sub.getPreSize(), sub.getSize()));
+      group_axes.push_back(
+          xla::AxisRef(index, {sub.getPreSize(), sub.getSize()}));
+    } else {
+      group_axes.push_back(xla::AxisRef(index));
     }
-    group_axes.push_back(xla::AxisRef::FromProto(proto));
   }
   return group_axes;
 }
@@ -469,6 +461,10 @@ absl::StatusOr<xla::PrecisionConfig::Algorithm> ConvertDotAlgorithm(
       return xla::PrecisionConfig::ALG_DOT_BF16_BF16_F32;
     case mlir::hlo::detail::KnownDotAlgorithm::BF16_BF16_F32_X3:
       return xla::PrecisionConfig::ALG_DOT_BF16_BF16_F32_X3;
+    case mlir::hlo::detail::KnownDotAlgorithm::F8E4M3FN_F8E4M3FN_F32_X3:
+      return xla::PrecisionConfig::ALG_DOT_BF16_BF16_FP8X3;
+    case mlir::hlo::detail::KnownDotAlgorithm::F8E4M3FN_F8E4M3FN_F32_X4:
+      return xla::PrecisionConfig::ALG_DOT_BF16_BF16_FP8X4;
     case mlir::hlo::detail::KnownDotAlgorithm::BF16_BF16_F32_X6:
       return xla::PrecisionConfig::ALG_DOT_BF16_BF16_F32_X6;
     case mlir::hlo::detail::KnownDotAlgorithm::BF16_BF16_F32_X9:
@@ -511,6 +507,10 @@ absl::StatusOr<xla::PrecisionConfig::Algorithm> ConvertDotAlgorithm(
       return xla::PrecisionConfig::ALG_DOT_BF16_BF16_F32;
     case mlir::hlo::detail::KnownDotAlgorithm::BF16_BF16_F32_X3:
       return xla::PrecisionConfig::ALG_DOT_BF16_BF16_F32_X3;
+    case mlir::hlo::detail::KnownDotAlgorithm::F8E4M3FN_F8E4M3FN_F32_X3:
+      return xla::PrecisionConfig::ALG_DOT_BF16_BF16_FP8X3;
+    case mlir::hlo::detail::KnownDotAlgorithm::F8E4M3FN_F8E4M3FN_F32_X4:
+      return xla::PrecisionConfig::ALG_DOT_BF16_BF16_FP8X4;
     case mlir::hlo::detail::KnownDotAlgorithm::BF16_BF16_F32_X6:
       return xla::PrecisionConfig::ALG_DOT_BF16_BF16_F32_X6;
     case mlir::hlo::detail::KnownDotAlgorithm::BF16_BF16_F32_X9:
@@ -697,11 +697,11 @@ absl::StatusOr<xla::CustomCallApiVersion> ConvertCustomCallApiVersion(
 
 std::optional<xla::OpSharding> ConvertSharding(llvm::StringRef sharding) {
   xla::OpSharding sharding_proto;
-  if (sharding_proto.ParseFromString(sharding.str())) {
+  if (sharding_proto.ParseFromArray(sharding.data(), sharding.size())) {
     return sharding_proto;
   }
   absl::StatusOr<xla::HloSharding> sharding_cpp =
-      xla::ParseSharding(sharding.str());
+      xla::ParseSharding(absl::string_view(sharding.data(), sharding.size()));
   if (sharding_cpp.ok()) {
     return sharding_cpp->ToProto();
   }

@@ -29,6 +29,8 @@ package_group(
     ],
 )
 
+exports_files(["logical_device_id.h"])
+
 cc_library(
     name = "buffer_use",
     srcs = ["buffer_use.cc"],
@@ -63,6 +65,7 @@ cc_library(
         "//xla:xla_data_proto_cc",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
@@ -154,11 +157,11 @@ cc_library(
     name = "object_pool",
     hdrs = ["object_pool.h"],
     deps = [
-        "//xla/tsl/platform:status_macros",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/synchronization",
     ],
@@ -217,6 +220,12 @@ cc_library(
 )
 
 cc_library(
+    name = "logical_device_id",
+    hdrs = ["logical_device_id.h"],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "chip_id",
     hdrs = ["chip_id.h"],
     deps = [
@@ -254,7 +263,6 @@ cc_library(
     name = "work_tile_size",
     hdrs = ["work_tile_size.h"],
     deps = [
-        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",

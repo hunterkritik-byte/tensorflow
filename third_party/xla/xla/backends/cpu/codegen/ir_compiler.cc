@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/backends/cpu/codegen/ir_compiler.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -24,11 +25,13 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/call_once.h"
+#include "absl/base/config.h"  // IWYU pragma: keep
 #include "absl/base/nullability.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
@@ -43,11 +46,21 @@ limitations under the License.
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/ExecutionEngine/ExecutionEngine.h"
 #include "llvm/ExecutionEngine/Orc/Mangling.h"
+#include "llvm/IR/Attributes.h"
+#include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/DataLayout.h"
+#include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Instruction.h"
+#include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCSubtargetInfo.h"
+#include "llvm/MC/TargetRegistry.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -61,23 +74,30 @@ limitations under the License.
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
+#include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
 #include "llvm/Transforms/Instrumentation/DataFlowSanitizer.h"
+#include "llvm/Transforms/Instrumentation/MemorySanitizer.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
-#include "xla/backends/cpu/codegen/polynomial_approximations.h"
+#include "xla/backends/cpu/codegen/object_buffer_identifier.h"
+#include "xla/backends/cpu/codegen/target_machine_features.h"
+#include "xla/backends/cpu/runtime/msan_emulated_tls.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/codegen/intrinsic/intrinsic.h"
 #include "xla/codegen/intrinsic/intrinsic_compiler_lib.h"
 #include "xla/codegen/intrinsic_lib.h"
-#include "xla/service/cpu/backend_config.pb.h"
 #include "xla/service/cpu/cpu_options.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
 #include "xla/xla.pb.h"
+
+#ifdef ABSL_HAVE_MEMORY_SANITIZER
+#include <sanitizer/msan_interface.h>
+#endif
 
 namespace xla::cpu {
 
@@ -89,62 +109,35 @@ static void InitializeTargets() {
   LLVMInitializeARMTarget();
   LLVMInitializeARMTargetInfo();
   LLVMInitializeARMTargetMC();
-  LLVMInitializeARMAsmParser();
   LLVMInitializeARMAsmPrinter();
 #endif
 #if XLA_LLVM_AARCH64_AVAILABLE
   LLVMInitializeAArch64Target();
   LLVMInitializeAArch64TargetInfo();
   LLVMInitializeAArch64TargetMC();
-  LLVMInitializeAArch64AsmParser();
   LLVMInitializeAArch64AsmPrinter();
 #endif
 #if XLA_LLVM_POWERPC_AVAILABLE
   LLVMInitializePowerPCTarget();
   LLVMInitializePowerPCTargetInfo();
   LLVMInitializePowerPCTargetMC();
-  LLVMInitializePowerPCAsmParser();
   LLVMInitializePowerPCAsmPrinter();
 #endif
 #if XLA_LLVM_S390X_AVAILABLE
   LLVMInitializeSystemZTarget();
   LLVMInitializeSystemZTargetInfo();
   LLVMInitializeSystemZTargetMC();
-  LLVMInitializeSystemZAsmParser();
   LLVMInitializeSystemZAsmPrinter();
 #endif
 #if XLA_LLVM_X86_AVAILABLE
   LLVMInitializeX86Target();
   LLVMInitializeX86TargetInfo();
   LLVMInitializeX86TargetMC();
-  LLVMInitializeX86AsmParser();
   LLVMInitializeX86AsmPrinter();
 #endif
 }
 
 }  // namespace internal
-
-void SetXlaCpuBackendOptions(llvm::Module& llvm_module,
-                             const LlvmKernelOptions& options) {
-  std::vector<std::string> llvm_kernel_options;
-  if (options.optimize_for_size()) {
-    llvm_kernel_options.emplace_back(options::kXlaOptimizeForSizeCpuOption);
-  }
-  if (options.disable_loop_unrolling()) {
-    llvm_kernel_options.emplace_back(options::kDisableLoopUnrolling);
-  }
-  if (options.slp_vectorizer_disabled()) {
-    llvm_kernel_options.emplace_back(options::kDisableSlpVectorizer);
-  }
-  if (options.disable_platform_dependent_math()) {
-    llvm_kernel_options.emplace_back(options::kDisablePlatformDependentMath);
-  }
-
-  llvm::MDString* options_mdstring = llvm::MDString::get(
-      llvm_module.getContext(), absl::StrJoin(llvm_kernel_options, ","));
-  llvm_module.addModuleFlag(llvm::Module::Error, "xla_backend_extra_options",
-                            options_mdstring);
-}
 
 static llvm::OptimizationLevel GetOptimizationLevel(
     IrCompiler::Options options) {
@@ -194,8 +187,7 @@ static absl_nullable std::unique_ptr<HloModuleConfig> GetXlaBackendExtraOptions(
 }
 
 static llvm::PipelineTuningOptions GetPipelineTuningOptions(
-    const llvm::Module& module, IrCompiler::Options options,
-    const llvm::TargetMachine* target_machine) {
+    const llvm::Module& module, IrCompiler::Options options) {
   auto pto_from_options = [&](const IrCompiler::Options opts) {
     llvm::PipelineTuningOptions pto;
     pto.LoopVectorization = !opts.optimize_for_size;
@@ -232,13 +224,22 @@ static bool FunctionHasInternalLinkage(const llvm::Function& function) {
   return function.hasInternalLinkage();
 }
 
+static void AddSanitizeMemoryAttribute(llvm::Module& module) {
+  for (auto& function : module) {
+    if (!function.isDeclaration()) {
+      function.addFnAttr(llvm::Attribute::SanitizeMemory);
+    }
+  }
+}
+
 std::unique_ptr<IrCompiler> IrCompiler::Create(
     llvm::TargetOptions target_options, Options options,
     CompilationHooks hooks) {
   TargetMachineBuilder target_machine_builder =
-      IrCompiler::InferTargetMachineBuilder(std::move(target_options),
-                                            options.opt_level,
-                                            options.target_machine_options);
+      IrCompiler::InferTargetMachineBuilder(
+          std::move(target_options), options.opt_level,
+          options.target_machine_options, options.msan_enabled,
+          options.reloc_model, options.code_model);
 
   return std::make_unique<IrCompiler>(target_machine_builder,
                                       std::move(options), std::move(hooks));
@@ -254,20 +255,39 @@ IrCompiler::IrCompiler(TargetMachineBuilder target_machine_builder,
 absl::StatusOr<std::unique_ptr<llvm::TargetMachine>>
 IrCompiler::InferTargetMachine(
     const llvm::TargetOptions& target_options, llvm::CodeGenOptLevel opt_level,
-    const TargetMachineOptions& target_machine_options) {
+    const TargetMachineOptions& target_machine_options, bool msan_enabled,
+    std::optional<llvm::Reloc::Model> reloc_model,
+    std::optional<llvm::CodeModel::Model> code_model) {
   auto attrs_vec = target_machine_options.GetTargetMachineFeaturesVector();
   llvm::SmallVector<std::string> attrs(attrs_vec.begin(), attrs_vec.end());
 
-  absl::call_once(internal::targets_init, &internal::InitializeTargets);
+  InitializeTargets();
+  llvm::Triple triple(target_machine_options.triple());
+  if (msan_enabled) {
+    // Like llvm::EngineBuilder::selectTarget, default to the process triple.
+    std::vector<std::string> overrides = MsanTargetFeatureOverrides(
+        triple.getTriple().empty() ? llvm::Triple(llvm::sys::getProcessTriple())
+                                   : triple,
+        target_machine_options.cpu(), absl::StrJoin(attrs, ","));
+    attrs.append(overrides.begin(), overrides.end());
+  }
+
+  // llvm::EngineBuilder always enables emulated TLS, which msan-instrumented
+  // code needs (see InjectMsanEmulatedTls).
+  llvm::EngineBuilder engine_builder;
+  engine_builder.setTargetOptions(target_options).setOptLevel(opt_level);
+  if (reloc_model.has_value()) {
+    engine_builder.setRelocationModel(*reloc_model);
+  }
+  if (code_model.has_value()) {
+    engine_builder.setCodeModel(*code_model);
+  }
   std::unique_ptr<llvm::TargetMachine> target_machine(
-      llvm::EngineBuilder()
-          .setTargetOptions(target_options)
-          .setOptLevel(opt_level)
-          .selectTarget(
-              /*TargetTriple=*/llvm::Triple(target_machine_options.triple()),
-              /*MArch=*/"",
-              /*MCPU=*/target_machine_options.cpu(),
-              /*MAttrs=*/attrs));
+      engine_builder.selectTarget(
+          /*TargetTriple=*/triple,
+          /*MArch=*/"",
+          /*MCPU=*/target_machine_options.cpu(),
+          /*MAttrs=*/attrs));
 
   if (target_machine == nullptr) {
     return Internal("Failed to create target machine for CPU %s",
@@ -279,11 +299,69 @@ IrCompiler::InferTargetMachine(
 
 IrCompiler::TargetMachineBuilder IrCompiler::InferTargetMachineBuilder(
     const llvm::TargetOptions& target_options, llvm::CodeGenOptLevel opt_level,
-    const TargetMachineOptions& target_machine_options) {
-  return [target_options, opt_level, target_machine_options] {
-    return InferTargetMachine(target_options, opt_level,
-                              target_machine_options);
+    const TargetMachineOptions& target_machine_options, bool msan_enabled,
+    std::optional<llvm::Reloc::Model> reloc_model,
+    std::optional<llvm::CodeModel::Model> code_model) {
+  return [target_options, opt_level, target_machine_options, msan_enabled,
+          reloc_model, code_model] {
+    return InferTargetMachine(target_options, opt_level, target_machine_options,
+                              msan_enabled, reloc_model, code_model);
   };
+}
+
+void IrCompiler::InitializeTargets() {
+  absl::call_once(internal::targets_init, &internal::InitializeTargets);
+}
+
+#ifdef ABSL_HAVE_MEMORY_SANITIZER
+bool IrCompiler::HostMsanEnabled() { return true; }
+int IrCompiler::HostMsanTrackOrigins() { return __msan_get_track_origins(); }
+#else
+bool IrCompiler::HostMsanEnabled() { return false; }
+int IrCompiler::HostMsanTrackOrigins() { return 0; }
+#endif
+
+void IrCompiler::AdjustTargetOptionsForMsan(
+    llvm::TargetOptions& target_options) {
+  // The msan TLS variables are accessed via emulated TLS; see
+  // InjectMsanEmulatedTls.
+  target_options.EmulatedTLS = true;
+}
+
+std::vector<std::string> IrCompiler::MsanTargetFeatureOverrides(
+    const llvm::Triple& triple, absl::string_view cpu,
+    absl::string_view features) {
+  InitializeTargets();
+  std::string error;
+  const llvm::Target* target =
+      llvm::TargetRegistry::lookupTarget(triple, error);
+  if (target == nullptr) {
+    // Creating the target machine fails too, and reports the error.
+    return {};
+  }
+  std::unique_ptr<llvm::MCSubtargetInfo> subtarget_info(
+      target->createMCSubtargetInfo(triple, cpu, features));
+  if (subtarget_info == nullptr) {
+    return {};
+  }
+
+  std::vector<std::string> overrides;
+  // TODO(ecg): Stop disabling SVE once LLVM's MemorySanitizer handles
+  // scalable vectors (https://github.com/llvm/llvm-project/pull/242090,
+  // https://github.com/llvm/llvm-project/pull/242091 and
+  // https://github.com/llvm/llvm-project/pull/242092).
+  if (triple.isAArch64() && subtarget_info->checkFeatures("+sve")) {
+    overrides.push_back("-sve");
+  }
+  // TODO(ecg): Stop disabling AVX2 once the X86 backend can select bf16
+  // broadcasts without AVX512BW+VLX
+  // (https://github.com/llvm/llvm-project/pull/241456). Until then, the
+  // msan-instrumented code hits "Cannot select" errors on such targets.
+  if (triple.isX86() && subtarget_info->checkFeatures("+avx2") &&
+      !subtarget_info->checkFeatures("+avx512bw,+avx512vl")) {
+    overrides.push_back("-avx2");
+  }
+  return overrides;
 }
 
 llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>> IrCompiler::operator()(
@@ -353,12 +431,17 @@ llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>> IrCompiler::operator()(
 
 llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
                                     llvm::TargetMachine* target_machine) const {
+  // Some passes check for the msan attribute to avoid certain transformations
+  // under msan, so add it before any pass runs.
+  if (options_.msan_enabled) {
+    AddSanitizeMemoryAttribute(module);
+  }
+
   if (absl::c_any_of(module.getFunctionList(), FunctionHasInternalLinkage)) {
     codegen::intrinsic::RunInlineAndOptPasses(module);
   }
 
-  llvm::PipelineTuningOptions pto =
-      GetPipelineTuningOptions(module, options_, target_machine);
+  llvm::PipelineTuningOptions pto = GetPipelineTuningOptions(module, options_);
   llvm::LoopAnalysisManager lam;
   llvm::FunctionAnalysisManager fam;
   llvm::CGSCCAnalysisManager cgam;
@@ -368,35 +451,13 @@ llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
   llvm::StandardInstrumentations si(module.getContext(), false);
   si.registerCallbacks(pic, &mam);
 
-  llvm::PassBuilder pb(target_machine, pto, {}, &pic);
+  llvm::PassBuilder pb(module.getContext(), target_machine, pto, {}, &pic);
 
   // Add the appropriate TargetLibraryInfo.
   llvm::Triple target_triple(target_machine->getTargetTriple());
   auto target_library_info_impl =
       std::make_unique<llvm::TargetLibraryInfoImpl>(target_triple);
-  target_library_info_impl->addVectorizableFunctions(
-      PolynomialApproximationsVectorization());
 
-  xla::codegen::intrinsics::DeviceType device_type;
-  if (target_triple.isX86()) {
-    // As a heuristic, we check for SSE4a to determine if we are on AMD.
-    // This feature was added in 2007 and is set on all AMD CPUs since then, and
-    // no intel cpus. This is a bit of a hack though, as there is no strict link
-    // between increased precision and SSE4a; Intel could decide to add it in
-    // the future but they are very unlikely to do so as they haven't in the
-    // past 18 years.
-    if (target_machine->getTargetFeatureString().contains("+sse4a")) {
-      device_type = xla::codegen::intrinsics::DeviceType::kAmdCpu;
-    } else {
-      device_type = xla::codegen::intrinsics::DeviceType::kIntelCpu;
-    }
-  } else if (target_triple.isAArch64() || target_triple.isARM()) {
-    device_type = xla::codegen::intrinsics::DeviceType::kArmCpu;
-  } else if (target_triple.isSystemZ()) {
-    device_type = xla::codegen::intrinsics::DeviceType::kSystemZCpu;
-  } else {
-    LOG(FATAL) << "Unsupported CPU type: " << target_triple.str();
-  }
   int prefer_vector_width = 0;
   for (const auto& func : module) {
     if (func.hasFnAttribute("prefer-vector-width")) {
@@ -410,12 +471,34 @@ llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
     }
   }
 
+  // The explicit feature string lacks features implied by the target CPU.
+  std::string features = GetEnabledTargetFeatures(*target_machine);
+
+  xla::codegen::intrinsics::DeviceType device_type;
+  if (target_triple.isX86()) {
+    // As a heuristic, we check for SSE4a to determine if we are on AMD.
+    // This feature was added in 2007 and is set on all AMD CPUs since then, and
+    // no intel cpus. This is a bit of a hack though, as there is no strict link
+    // between increased precision and SSE4a; Intel could decide to add it in
+    // the future but they are very unlikely to do so as they haven't in the
+    // past 18 years.
+    if (absl::StrContains(features, "+sse4a")) {
+      device_type = xla::codegen::intrinsics::DeviceType::kAmdCpu;
+    } else {
+      device_type = xla::codegen::intrinsics::DeviceType::kIntelCpu;
+    }
+  } else if (target_triple.isAArch64() || target_triple.isARM()) {
+    device_type = xla::codegen::intrinsics::DeviceType::kArmCpu;
+  } else if (target_triple.isSystemZ()) {
+    device_type = xla::codegen::intrinsics::DeviceType::kSystemZCpu;
+  } else {
+    LOG(FATAL) << "Unsupported CPU type: " << target_triple.str();
+  }
   codegen::IntrinsicFunctionLib intrinsic_lib(
-      {target_machine->getTargetFeatureString().str(), device_type,
+      {std::move(features), device_type,
        /*disable_platform_dependent_math=*/
        options_.disable_platform_dependent_math, prefer_vector_width});
-  target_library_info_impl->addVectorizableFunctions(
-      intrinsic_lib.Vectorizations());
+  intrinsic_lib.AddVectorizableFunctions(*target_library_info_impl, module);
 
   fam.registerPass(
       [&] { return llvm::TargetLibraryAnalysis(*target_library_info_impl); });
@@ -427,10 +510,6 @@ llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
   pb.crossRegisterProxies(lam, fam, cgam, mam);
 
   llvm::ModulePassManager pm;
-
-  if (options_.dfsan_enabled) {
-    pm.addPass(llvm::DataFlowSanitizerPass(options_.dfsan_abi_list_files));
-  }
 
   llvm::OptimizationLevel opt_level = GetOptimizationLevel(options_);
   if (opt_level == llvm::OptimizationLevel::O0) {
@@ -464,14 +543,85 @@ llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
   }
 
   auto replaced_functions = intrinsic_lib.DefineIntrinsicFunctions(module);
-  RewriteToPolynomialApproximations(&module, options_.fast_math_flags);
+  if (options_.msan_enabled) {
+    // Mark the functions defined above, in case any of them is not inlined.
+    AddSanitizeMemoryAttribute(module);
+  }
+
+  // Must run after the main optimization pipeline (middle-end passes behave
+  // differently on instructions carrying `contract`) and before inlining
+  // CppGen bitcode, so that CppGen functions tagged with `kNoFpContractAttr`
+  // keep their exact rounding boundaries (e.g. `two_prod`).
+  llvm_ir::SetAllowContractOnFpArithmetic(module);
+
   if (!replaced_functions.empty()) {
     codegen::intrinsic::RemoveFromCompilerUsed(
         module, [&](auto n) { return intrinsic_lib.IsIntrinsicFunction(n); });
     codegen::intrinsic::RunInlineAndOptPasses(module);
   }
 
+  // Must run after post-inline passes and before sanitizer instrumentation, so
+  // that neither can split contractable fmul/fadd pairs into separate blocks.
+  llvm_ir::SinkContractableFMulToFAddFSub(module);
+
+  // Sanitizer instrumentation must be the last IR transformation.
+  if (options_.dfsan_enabled || options_.msan_enabled) {
+    // The transformations immediately above are not visible to the analysis
+    // manager; clear its cache.
+    mam.clear();
+
+    RunSanitizerPasses(module, mam);
+  }
+
   return llvm::Error::success();
+}
+
+void IrCompiler::RunSanitizerPasses(llvm::Module& module,
+                                    llvm::ModuleAnalysisManager& mam) const {
+  llvm::ModulePassManager pm;
+
+  if (options_.dfsan_enabled) {
+    pm.addPass(llvm::DataFlowSanitizerPass(options_.dfsan_abi_list_files));
+  }
+
+  if (options_.msan_enabled) {
+    // Enable eager checks, as Clang does by default
+    // (-fsanitize-memory-param-retval). With eager checks, the caller neither
+    // passes the shadow of noundef arguments nor reads the shadow of noundef
+    // return values. Kernels and comparators mark their arguments noundef, as
+    // Clang does for the host side of the calls, so the compiled code doesn't
+    // read the arguments' shadow, which the host doesn't write. Comparators
+    // also mark their return values noundef, so they check them rather than
+    // write their shadow, which the host would ignore. If the host is built
+    // without eager checks, things still work: the host writes shadow that the
+    // compiled code ignores, and reads return value shadow that it cleared
+    // before the call or that the compiled code wrote.
+    llvm::MemorySanitizerOptions msan_options(
+        options_.msan_track_origins, /*Recover=*/false, /*Kernel=*/false,
+        /*EagerChecks=*/true);
+    pm.addPass(llvm::MemorySanitizerPass(msan_options));
+  }
+
+  // LLVM's MemorySanitizer aborts on an unknown OS (e.g. for a bare "x86_64"
+  // triple), since the OS determines the shadow layout. Assume the host's if
+  // MemorySanitizer supports it, and Linux otherwise (e.g. on macOS hosts).
+  const llvm::Triple target_triple = module.getTargetTriple();
+  if (options_.msan_enabled &&
+      target_triple.getOS() == llvm::Triple::UnknownOS) {
+    const llvm::Triple host_triple(llvm::sys::getProcessTriple());
+    llvm::Triple msan_triple = target_triple;
+    msan_triple.setOS(host_triple.isOSLinux() || host_triple.isOSFreeBSD() ||
+                              host_triple.isOSNetBSD()
+                          ? host_triple.getOS()
+                          : llvm::Triple::Linux);
+    module.setTargetTriple(msan_triple);
+  }
+  pm.run(module, mam);
+  module.setTargetTriple(target_triple);
+
+  if (options_.msan_enabled) {
+    InjectMsanEmulatedTls(module);
+  }
 }
 
 std::unique_ptr<llvm::MemoryBuffer> IrCompiler::EmitMachineCode(
@@ -484,8 +634,6 @@ std::unique_ptr<llvm::MemoryBuffer> IrCompiler::EmitMachineCode(
   llvm::MCContext* mc_context;
   llvm::legacy::PassManager codegen_passes;
   codegen_passes.add(new llvm::RuntimeLibraryInfoWrapper(
-      module.getTargetTriple(), target_machine->Options.ExceptionModel,
-      target_machine->Options.FloatABIType, target_machine->Options.EABIVersion,
       target_machine->Options.MCOptions.ABIName,
       target_machine->Options.VecLib));
   target_machine->addPassesToEmitMC(codegen_passes, mc_context, ostream);
@@ -503,8 +651,17 @@ std::unique_ptr<llvm::MemoryBuffer> IrCompiler::EmitMachineCode(
   CHECK(md_str != nullptr);
   llvm::StringRef mem_region_name_str = md_str->getString();
 
+  // Each module gets assigned two names encoded into the buffer identifier:
+  // - Memory region name: human-friendly name shared among related kernels,
+  //   so that profilers can aggregate results per kernel.
+  // - Buffer identifier: to refer to each module uniquely. Necessary for
+  //   sanitizers.
+  std::string buffer_identifier = EncodeBufferIdentifier(
+      absl::string_view(mem_region_name_str.data(), mem_region_name_str.size()),
+      module.getModuleIdentifier());
+
   return std::make_unique<llvm::SmallVectorMemoryBuffer>(
-      std::move(mc_stream_buffer), mem_region_name_str);
+      std::move(mc_stream_buffer), buffer_identifier);
 }
 
 llvm::CodeGenOptLevel IrCompiler::GetCodeGenOptLevel(
@@ -524,6 +681,55 @@ llvm::CodeGenOptLevel IrCompiler::GetCodeGenOptLevel(
 absl::StatusOr<std::unique_ptr<llvm::TargetMachine>>
 IrCompiler::build_target_machine() const {
   return target_machine_builder_();
+}
+
+void IrCompiler::InjectMsanEmulatedTls(llvm::Module& module) const {
+  llvm::LLVMContext& ctx = module.getContext();
+  const llvm::DataLayout& dl = module.getDataLayout();
+  llvm::Type* void_ptr_ty = llvm::PointerType::get(ctx, 0);
+
+  auto inject_selector = [&](llvm::StringRef name, MsanTlsSelector selector) {
+    new llvm::GlobalVariable(
+        module, void_ptr_ty, /*isConstant=*/true,
+        llvm::GlobalValue::InternalLinkage,
+        llvm::Constant::getIntegerValue(
+            void_ptr_ty, llvm::APInt(dl.getPointerSizeInBits(),
+                                     static_cast<uintptr_t>(selector))),
+        name);
+  };
+
+  inject_selector("__emutls_v.__msan_param_tls", MsanTlsSelector::kParamTls);
+  inject_selector("__emutls_v.__msan_retval_tls", MsanTlsSelector::kRetvalTls);
+  inject_selector("__emutls_v.__msan_va_arg_tls", MsanTlsSelector::kVaArgTls);
+  inject_selector("__emutls_v.__msan_va_arg_overflow_size_tls",
+                  MsanTlsSelector::kVaArgOverflowSizeTls);
+  inject_selector("__emutls_v.__msan_param_origin_tls",
+                  MsanTlsSelector::kParamOriginTls);
+  inject_selector("__emutls_v.__msan_retval_origin_tls",
+                  MsanTlsSelector::kRetvalOriginTls);
+  inject_selector("__emutls_v.__msan_va_arg_origin_tls",
+                  MsanTlsSelector::kVaArgOriginTls);
+  inject_selector("__emutls_v.__msan_origin_tls", MsanTlsSelector::kOriginTls);
+
+  llvm::FunctionType* emutls_get_addr_type =
+      llvm::FunctionType::get(void_ptr_ty, void_ptr_ty, /*isVarArg=*/false);
+  llvm::Function* emutls_get_addr_fn = llvm::cast<llvm::Function>(
+      module.getOrInsertFunction("__emutls_get_address", emutls_get_addr_type)
+          .getCallee());
+  emutls_get_addr_fn->setLinkage(llvm::GlobalValue::InternalLinkage);
+
+  llvm::FunctionCallee bridge_fn = module.getOrInsertFunction(
+      kMsanEmutlsGetAddressBridgeSymbolName, emutls_get_addr_type);
+
+  llvm::BasicBlock* entry =
+      llvm::BasicBlock::Create(ctx, "entry", emutls_get_addr_fn);
+  llvm::IRBuilder<> builder(entry);
+  // LLVM's emutls calls __emutls_get_address with the *address* of the control
+  // variable. We need to dereference it to get the selector value.
+  auto* control_val =
+      builder.CreateLoad(void_ptr_ty, emutls_get_addr_fn->getArg(0));
+  auto* call = builder.CreateCall(bridge_fn, {control_val});
+  builder.CreateRet(call);
 }
 
 }  // namespace xla::cpu

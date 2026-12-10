@@ -22,6 +22,10 @@ limitations under the License.
 #define EIGEN_USE_GPU
 #endif
 
+#include <cstdint>
+
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/tensor.h"
@@ -31,6 +35,7 @@ limitations under the License.
 #include "tensorflow/core/framework/variant_encode_decode.h"
 #include "tensorflow/core/framework/variant_op_registry.h"
 #include "tensorflow/core/platform/errors.h"
+#include "tensorflow/core/platform/logging.h"
 
 namespace tensorflow {
 
@@ -163,6 +168,15 @@ class CSRSparseMatrix {
                                   batch_pointers_, row_pointers_, col_indices_,
                                   values_);
   }
+
+  // Validates that `dense_shape` describes a (batched) CSR matrix whose
+  // components can be indexed with int32: it must be an int64 vector of size
+  // 2 or 3 with non-negative dimensions, each less than Int32Max, and the
+  // implied row_pointers size batch_size * (num_rows + 1) must be at most
+  // Int32Max. Each dimension is bounded before multiplying, so the check itself
+  // cannot overflow. Ops should call this before allocating batch or row
+  // pointers from a dense shape.
+  static absl::Status ValidateDenseShape(const Tensor& dense_shape);
 
   void Clear() {
     metadata_ = {false, DT_INVALID};
@@ -347,10 +361,44 @@ class CSRSparseMatrix {
     Tensor col_indices(p.tensors_[3]);
     Tensor values(p.tensors_[4]);
 
+    // ValidateTypesAndShapes and the value checks below read dense_shape and
+    // the index arrays directly on the host (e.g. dense_shape.vec<int64_t>(),
+    // col_indices.flat<int32_t>().data()). A crafted or custom-pipeline variant
+    // could hand us device-resident tensors, or uninitialized ones whose buffer
+    // pointer is null, so reject both up front rather than dereference them
+    // from host.
+    auto is_invalid_for_host_check = [](const Tensor& t) {
+      if (!t.IsInitialized()) return true;
+      return t.NumElements() > 0 &&
+             t.GetMemoryType() == AllocatorMemoryType::kDevice;
+    };
+    if (is_invalid_for_host_check(dense_shape) ||
+        is_invalid_for_host_check(batch_pointers) ||
+        is_invalid_for_host_check(row_pointers) ||
+        is_invalid_for_host_check(col_indices)) {
+      return false;
+    }
+
     // Check that the validated bool is consistent with the data.
     absl::Status s = ValidateTypesAndShapes(dtype, dense_shape, batch_pointers,
                                             row_pointers, col_indices, values);
     if (s.ok() != validated) return false;
+
+    // ValidateTypesAndShapes only checks the dtypes and sizes of the index
+    // arrays, not their contents. A matrix decoded from an untrusted variant
+    // can therefore carry out-of-range col_indices or non-monotonic
+    // batch/row pointers while still reporting validated == true, which the
+    // consuming ops use directly as read/write offsets. The tensors here are
+    // always host-resident, so validate the CSR structure before accepting it.
+    if (validated) {
+      absl::Status values_status = ValidateComponentValues(
+          dense_shape, batch_pointers, row_pointers, col_indices);
+      if (!values_status.ok()) {
+        VLOG(2) << "CSRSparseMatrix::Decode component validation failed: "
+                << values_status;
+        return false;
+      }
+    }
 
     // Save to this object.
     metadata_ = metadata;
@@ -424,6 +472,16 @@ class CSRSparseMatrix {
     col_indices_vec_.reset();
   }
 
+  // Validates the contents (not just the shapes) of the host-resident CSR
+  // index arrays: batch_pointers and per-batch row_pointers must start at 0,
+  // be non-decreasing, and end at the batch's non-zero count, and every
+  // col_indices entry must fall in [0, num_cols). Used by Decode() to reject
+  // structurally invalid matrices coming from untrusted variants.
+  static absl::Status ValidateComponentValues(const Tensor& dense_shape,
+                                              const Tensor& batch_pointers,
+                                              const Tensor& row_pointers,
+                                              const Tensor& col_indices);
+
   static absl::Status ValidateTypesAndShapes(DataType dtype,
                                              const Tensor& dense_shape,
                                              const Tensor& batch_pointers,
@@ -438,25 +496,8 @@ class CSRSparseMatrix {
           "CSRSparseMatrix::Validate: dtype = ", DataTypeString(dtype),
           " not in {float32, float64, complex64, complex128}"));
     }
-    // dense_shape checks
-    if (dense_shape.dtype() != DT_INT64) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("CSRSparseMatrix::Validate: dense_shape.dtype() = ",
-                       DataTypeString(dense_shape.dtype()), " != int64"));
-    }
-    if (dense_shape.dims() != 1) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "CSRSparseMatrix::Validate: dense_shape should be a vector, but saw "
-          "tensor: ",
-          dense_shape.DebugString()));
-    }
-    int rank = dense_shape.dim_size(0);
-    if (rank < 2 || rank > 3) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "CSRSparseMatrix::Validate: dense_shape should be a 2- or 3- vector, "
-          "but saw: ",
-          dense_shape.SummarizeValue(5)));
-    }
+    TF_RETURN_IF_ERROR(ValidateDenseShape(dense_shape));
+    const int rank = dense_shape.dim_size(0);
     auto dense_shape_t = dense_shape.vec<int64_t>();
     const int64_t batch_size = (rank == 2) ? 1 : dense_shape_t(0);
     const int64_t num_rows = (rank == 2) ? dense_shape_t(0) : dense_shape_t(1);

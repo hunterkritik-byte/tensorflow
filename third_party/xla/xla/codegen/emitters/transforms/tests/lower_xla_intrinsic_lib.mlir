@@ -13,6 +13,9 @@
 // limitations under the License.
 // ==============================================================================
 // RUN: emitters_opt %s -split-input-file -xla-lower-xla-intrinsic-lib | FileCheck %s
+// RUN: emitters_opt %s -split-input-file \
+// RUN:   -xla-lower-xla-intrinsic-lib="cpu_features=+avx,+avx2,+avx512f" \
+// RUN:   | FileCheck %s --check-prefix=AVX512
 
 module {
   func.func @exp_f64(%arg0: f64) -> f64 {
@@ -35,9 +38,9 @@ module {
 }
 
 // CHECK: func @exp_f32
-// CHECK-NOT: @xla.exp.f64
-// CHECK: math.exp %arg0 : f32
-// CHECK: return
+// CHECK-NOT: math.exp
+// CHECK: %[[RESULT:.*]] = call @xla.exp.f32(%arg0) : (f32) -> f32
+// CHECK: return %[[RESULT]] : f32
 
 // -----
 
@@ -117,7 +120,7 @@ module {
 
 // CHECK-LABEL: @erf64
 // CHECK-NOT: math.erf
-// CHECK: %[[ERF_CALL:.*]] = call @erf
+// CHECK: %[[ERF_CALL:.*]] = call @xla.erf.f64
 // CHECK: return %[[ERF_CALL]]
 
 
@@ -132,7 +135,7 @@ module {
 
 // CHECK-LABEL: @erf64_vector
 // CHECK-NOT: math.erf
-// CHECK-COUNT-4: call @erf
+// CHECK-COUNT-4: call @xla.erf.f64
 
 // -----
 
@@ -184,8 +187,11 @@ func.func @exp_f16(%arg0: f16) -> f16 {
   return %ret : f16
 }
 // CHECK-LABEL: @exp_f16
-// CHECK: math.exp %arg0 : f16
-// CHECK: return
+// CHECK-NOT: math.exp
+// CHECK: %[[EXT:.*]] = arith.extf %arg0 : f16 to f32
+// CHECK: %[[CALL:.*]] = call @xla.exp.f32(%[[EXT]])
+// CHECK: %[[TRUNC:.*]] = arith.truncf %[[CALL]] : f32 to f16
+// CHECK: return %[[TRUNC]]
 
 
 // -----
@@ -214,7 +220,7 @@ func.func @rsqrt_unsupported_f16_vector(%arg0: vector<3xf16>) -> vector<3xf16> {
 // CHECK: %[[C1:.*]] = call @xla.rsqrt.f32(%[[EX1]])
 // CHECK: %[[EX2:.*]] = vector.extract %[[EXT]][2]
 // CHECK: %[[C2:.*]] = call @xla.rsqrt.f32(%[[EX2]])
-// CHECK: %[[FROM:.*]] = vector.from_elements %[[C0]], %[[C1]], %[[C2]]
+// CHECK: %[[FROM:.*]] = vector.from_elements %[[C0]], %[[C1]], %[[C2]] : vector<3xf32>
 // CHECK: %[[TRUNC:.*]] = arith.truncf %[[FROM]] : vector<3xf32> to vector<3xf16>
 // CHECK: return %[[TRUNC]]
 
@@ -267,4 +273,465 @@ module {
 // CHECK: %[[RESULT:.*]] = call @xla.atan.f32(%arg0) : (f32) -> f32
 // CHECK: return %[[RESULT]] : f32
 
+// -----
 
+module {
+  func.func @tanh_f32_vector_64(%arg0: vector<64xf32>) -> vector<64xf32> {
+    %ret = math.tanh %arg0 : vector<64xf32>
+    return %ret : vector<64xf32>
+  }
+}
+
+// CHECK-LABEL: @tanh_f32_vector_64
+// CHECK-NOT: math.tanh
+// CHECK: %[[INIT:.*]] = arith.constant dense<0.000000e+00> : vector<64xf32>
+// CHECK: %[[S0:.*]] = vector.extract_strided_slice %arg0 offsets = [0], sizes = [16], strides = [1] : vector<64xf32> to vector<16xf32>
+// CHECK: %[[C0:.*]] = call @xla.tanh.v16f32(%[[S0]])
+// CHECK: %[[I0:.*]] = vector.insert_strided_slice %[[C0]], %[[INIT]] offsets = [0], strides = [1] : vector<16xf32> into vector<64xf32>
+// CHECK: %[[S1:.*]] = vector.extract_strided_slice %arg0 offsets = [16], sizes = [16], strides = [1] : vector<64xf32> to vector<16xf32>
+// CHECK: %[[C1:.*]] = call @xla.tanh.v16f32(%[[S1]])
+// CHECK: %[[I1:.*]] = vector.insert_strided_slice %[[C1]], %[[I0]] offsets = [16], strides = [1] : vector<16xf32> into vector<64xf32>
+// CHECK: %[[S2:.*]] = vector.extract_strided_slice %arg0 offsets = [32], sizes = [16], strides = [1] : vector<64xf32> to vector<16xf32>
+// CHECK: %[[C2:.*]] = call @xla.tanh.v16f32(%[[S2]])
+// CHECK: %[[I2:.*]] = vector.insert_strided_slice %[[C2]], %[[I1]] offsets = [32], strides = [1] : vector<16xf32> into vector<64xf32>
+// CHECK: %[[S3:.*]] = vector.extract_strided_slice %arg0 offsets = [48], sizes = [16], strides = [1] : vector<64xf32> to vector<16xf32>
+// CHECK: %[[C3:.*]] = call @xla.tanh.v16f32(%[[S3]])
+// CHECK: %[[I3:.*]] = vector.insert_strided_slice %[[C3]], %[[I2]] offsets = [48], strides = [1] : vector<16xf32> into vector<64xf32>
+// CHECK: return %[[I3]] : vector<64xf32>
+
+// -----
+
+module {
+  func.func @tanh_bf16_vector_32(%arg0: vector<32xbf16>) -> vector<32xbf16> {
+    %ret = math.tanh %arg0 : vector<32xbf16>
+    return %ret : vector<32xbf16>
+  }
+}
+
+// CHECK-LABEL: @tanh_bf16_vector_32
+// CHECK-NOT: math.tanh
+// CHECK: %[[S0:.*]] = vector.extract_strided_slice %arg0 offsets = [0], sizes = [16], strides = [1] : vector<32xbf16> to vector<16xbf16>
+// CHECK: %[[EXT0:.*]] = arith.extf %[[S0]] : vector<16xbf16> to vector<16xf32>
+// CHECK: %[[C0:.*]] = call @xla.tanh.v16f32(%[[EXT0]])
+// CHECK: %[[TR0:.*]] = call @xla.fptrunc.v16f32.to.v16bf16(%[[C0]])
+// CHECK: %[[S1:.*]] = vector.extract_strided_slice %arg0 offsets = [16], sizes = [16], strides = [1] : vector<32xbf16> to vector<16xbf16>
+// CHECK: %[[EXT1:.*]] = arith.extf %[[S1]] : vector<16xbf16> to vector<16xf32>
+// CHECK: %[[C1:.*]] = call @xla.tanh.v16f32(%[[EXT1]])
+// CHECK: %[[TR1:.*]] = call @xla.fptrunc.v16f32.to.v16bf16(%[[C1]])
+// CHECK: return
+
+// -----
+
+func.func @log1p_f32_vector_16(%arg0: vector<16xf32>) -> vector<16xf32> {
+  %ret = math.log1p %arg0 : vector<16xf32>
+  return %ret : vector<16xf32>
+}
+// CHECK-LABEL: @log1p_f32_vector_16
+// CHECK-NOT: vector.extract_strided_slice
+// CHECK: %[[CALL:.*]] = call @xla.log1p.v16f32(%arg0) : (vector<16xf32>) -> vector<16xf32>
+// CHECK: return %[[CALL]]
+
+// -----
+
+func.func @exp_f32_vector_16(%arg0: vector<16xf32>) -> vector<16xf32> {
+  %ret = math.exp %arg0 : vector<16xf32>
+  return %ret : vector<16xf32>
+}
+// CHECK-LABEL: @exp_f32_vector_16
+// CHECK-NOT: vector.extract_strided_slice
+// CHECK: %[[CALL:.*]] = call @xla.exp.v16f32(%arg0) : (vector<16xf32>) -> vector<16xf32>
+// CHECK: return %[[CALL]]
+
+// -----
+
+func.func @log_f32_vector_16(%arg0: vector<16xf32>) -> vector<16xf32> {
+  %ret = math.log %arg0 : vector<16xf32>
+  return %ret : vector<16xf32>
+}
+// CHECK-LABEL: @log_f32_vector_16
+// CHECK-NOT: vector.extract_strided_slice
+// CHECK: %[[CALL:.*]] = call @xla.log.v16f32(%arg0) : (vector<16xf32>) -> vector<16xf32>
+// CHECK: return %[[CALL]]
+
+// -----
+
+func.func @erf_f32_vector_16(%arg0: vector<16xf32>) -> vector<16xf32> {
+  %ret = math.erf %arg0 : vector<16xf32>
+  return %ret : vector<16xf32>
+}
+// CHECK-LABEL: @erf_f32_vector_16
+// CHECK-NOT: vector.extract_strided_slice
+// CHECK: %[[CALL:.*]] = call @xla.erf.v16f32(%arg0) : (vector<16xf32>) -> vector<16xf32>
+// CHECK: return %[[CALL]]
+
+// -----
+
+func.func @trunc_vector_16(%arg0: vector<16xf32>) -> vector<16xbf16> {
+  %ret = arith.truncf %arg0 : vector<16xf32> to vector<16xbf16>
+  return %ret : vector<16xbf16>
+}
+// CHECK-LABEL: @trunc_vector_16
+// CHECK-NOT: vector.extract_strided_slice
+// CHECK: %[[CALL:.*]] = call @xla.fptrunc.v16f32.to.v16bf16(%arg0) : (vector<16xf32>) -> vector<16xbf16>
+// CHECK: return %[[CALL]]
+
+// -----
+
+// rsqrt vector variants are gated on CPU features.
+func.func @rsqrt_f32_vector_16(%arg0: vector<16xf32>) -> vector<16xf32> {
+  %ret = math.rsqrt %arg0 : vector<16xf32>
+  return %ret : vector<16xf32>
+}
+// CHECK-LABEL: @rsqrt_f32_vector_16
+// CHECK-NOT: @xla.rsqrt.v
+// CHECK-COUNT-16: call @xla.rsqrt.f32
+
+// AVX512-LABEL: @rsqrt_f32_vector_16
+// AVX512: %[[CALL:.*]] = call @xla.rsqrt.v16f32(%arg0) : (vector<16xf32>) -> vector<16xf32>
+// AVX512: return %[[CALL]]
+
+// -----
+
+module {
+  func.func @expm1_f32(%arg0: f32) -> f32 {
+    %ret = math.expm1 %arg0 : f32
+    return %ret : f32
+  }
+}
+
+// CHECK-LABEL: @expm1_f32
+// CHECK-NOT: math.expm1
+// CHECK: %[[RESULT:.*]] = call @xla.expm1.f32(%arg0) : (f32) -> f32
+// CHECK: return %[[RESULT]] : f32
+
+// -----
+
+module {
+  func.func @expm1_f32_vector(%arg0: vector<4xf32>) -> vector<4xf32> {
+    %ret = math.expm1 %arg0 : vector<4xf32>
+    return %ret : vector<4xf32>
+  }
+}
+
+// CHECK-LABEL: @expm1_f32_vector
+// CHECK-NOT: math.expm1
+// CHECK: %[[RESULT:.*]] = call @xla.expm1.v4f32(%arg0) : (vector<4xf32>) -> vector<4xf32>
+// CHECK: return %[[RESULT]] : vector<4xf32>
+
+// -----
+
+module {
+  func.func @expm1_f64(%arg0: f64) -> f64 {
+    %ret = math.expm1 %arg0 : f64
+    return %ret : f64
+  }
+}
+
+// CHECK-LABEL: @expm1_f64
+// CHECK-NOT: math.expm1
+// CHECK: %[[RESULT:.*]] = call @xla.expm1.f64(%arg0) : (f64) -> f64
+// CHECK: return %[[RESULT]] : f64
+
+// -----
+
+module {
+  func.func @expm1_f64_vector(%arg0: vector<4xf64>) -> vector<4xf64> {
+    %ret = math.expm1 %arg0 : vector<4xf64>
+    return %ret : vector<4xf64>
+  }
+}
+
+// CHECK-LABEL: @expm1_f64_vector
+// CHECK-NOT: math.expm1
+// CHECK: %[[RESULT:.*]] = call @xla.expm1.v4f64(%arg0) : (vector<4xf64>) -> vector<4xf64>
+// CHECK: return %[[RESULT]] : vector<4xf64>
+
+// -----
+
+// expm1 vector_16 variant is gated on CPU features (AVX512).
+func.func @expm1_f32_vector_16(%arg0: vector<16xf32>) -> vector<16xf32> {
+  %ret = math.expm1 %arg0 : vector<16xf32>
+  return %ret : vector<16xf32>
+}
+// CHECK-LABEL: @expm1_f32_vector_16
+// CHECK: %[[S0:.*]] = vector.extract_strided_slice %arg0 offsets = [0], sizes = [8], strides = [1] : vector<16xf32> to vector<8xf32>
+// CHECK: %[[C0:.*]] = call @xla.expm1.v8f32(%[[S0]])
+// CHECK: %[[S1:.*]] = vector.extract_strided_slice %arg0 offsets = [8], sizes = [8], strides = [1] : vector<16xf32> to vector<8xf32>
+// CHECK: %[[C1:.*]] = call @xla.expm1.v8f32(%[[S1]])
+// CHECK: return
+
+// AVX512-LABEL: @expm1_f32_vector_16
+// AVX512: %[[CALL:.*]] = call @xla.expm1.v16f32(%arg0) : (vector<16xf32>) -> vector<16xf32>
+// AVX512: return %[[CALL]]
+
+// -----
+
+func.func @sin_cos_vector(%arg0: vector<8xf32>, %arg1: vector<4xf64>) -> (vector<8xf32>, vector<4xf64>) {
+  %s = math.sin %arg0 : vector<8xf32>
+  %c = math.cos %arg1 : vector<4xf64>
+  return %s, %c : vector<8xf32>, vector<4xf64>
+}
+// CHECK-LABEL: @sin_cos_vector
+// CHECK-NOT: math.sin
+// CHECK-NOT: math.cos
+// CHECK: %[[SIN:.*]] = call @xla.sin.v8f32(%arg0) : (vector<8xf32>) -> vector<8xf32>
+// CHECK: %[[COS:.*]] = call @xla.cos.v4f64(%arg1) : (vector<4xf64>) -> vector<4xf64>
+// CHECK: return %[[SIN]], %[[COS]]
+
+// -----
+
+module {
+  func.func @sinh_f32(%arg0: f32) -> f32 {
+    %ret = math.sinh %arg0 : f32
+    return %ret : f32
+  }
+}
+
+// CHECK-LABEL: @sinh_f32
+// CHECK-NOT: math.sinh
+// CHECK: %[[RESULT:.*]] = call @xla.sinh.f32(%arg0) : (f32) -> f32
+// CHECK: return %[[RESULT]] : f32
+
+// -----
+
+module {
+  func.func @sinh_vector(%arg0: vector<8xf32>) -> vector<8xf32> {
+    %ret = math.sinh %arg0 : vector<8xf32>
+    return %ret : vector<8xf32>
+  }
+}
+
+// CHECK-LABEL: @sinh_vector
+// CHECK-NOT: math.sinh
+// CHECK: %[[SINH_CALL:.*]] = call @xla.sinh.v8f32(%arg0) : (vector<8xf32>) -> vector<8xf32>
+// CHECK: return %[[SINH_CALL]]
+// -----
+
+func.func @sin_cos_of_neg(%arg0: f32) -> (f32, f32) {
+  %n = arith.negf %arg0 : f32
+  %s = math.sin %n : f32
+  %c = math.cos %n : f32
+  return %s, %c : f32, f32
+}
+// CHECK-LABEL: @sin_cos_of_neg
+// CHECK-DAG: %[[SIN:.*]] = call @xla.sin.f32(%arg0) : (f32) -> f32
+// CHECK-DAG: %[[NEG_SIN:.*]] = arith.negf %[[SIN]] : f32
+// CHECK-DAG: %[[COS:.*]] = call @xla.cos.f32(%arg0) : (f32) -> f32
+// CHECK: return %[[NEG_SIN]], %[[COS]]
+
+// -----
+
+module {
+  func.func @cosh_f32(%arg0: f32) -> f32 {
+    %ret = math.cosh %arg0 : f32
+    return %ret : f32
+  }
+}
+
+// CHECK-LABEL: @cosh_f32
+// CHECK-NOT: math.cosh
+// CHECK: %[[RESULT:.*]] = call @xla.cosh.f32(%arg0) : (f32) -> f32
+// CHECK: return %[[RESULT]] : f32
+
+// -----
+
+module {
+  func.func @cosh_vector(%arg0: vector<8xf32>) -> vector<8xf32> {
+    %ret = math.cosh %arg0 : vector<8xf32>
+    return %ret : vector<8xf32>
+  }
+}
+
+// CHECK-LABEL: @cosh_vector
+// CHECK-NOT: math.cosh
+// CHECK: %[[COSH_CALL:.*]] = call @xla.cosh.v8f32(%arg0) : (vector<8xf32>) -> vector<8xf32>
+// CHECK: return %[[COSH_CALL]]
+
+// -----
+
+module {
+  func.func @asin_f32(%arg0: f32) -> f32 {
+    %ret = math.asin %arg0 : f32
+    return %ret : f32
+  }
+}
+
+// CHECK-LABEL: @asin_f32
+// CHECK-NOT: math.asin
+// CHECK: %[[RESULT:.*]] = call @xla.asin.f32(%arg0) : (f32) -> f32
+// CHECK: return %[[RESULT]] : f32
+
+// -----
+
+module {
+  func.func @asin_vector(%arg0: vector<8xf32>) -> vector<8xf32> {
+    %ret = math.asin %arg0 : vector<8xf32>
+    return %ret : vector<8xf32>
+  }
+}
+
+// CHECK-LABEL: @asin_vector
+// CHECK-NOT: math.asin
+// CHECK: %[[ASIN_CALL:.*]] = call @xla.asin.v8f32(%arg0) : (vector<8xf32>) -> vector<8xf32>
+// CHECK: return %[[ASIN_CALL]]
+
+// -----
+
+module {
+  func.func @acos_f32(%arg0: f32) -> f32 {
+    %ret = math.acos %arg0 : f32
+    return %ret : f32
+  }
+}
+
+// CHECK-LABEL: @acos_f32
+// CHECK-NOT: math.acos
+// CHECK: %[[RESULT:.*]] = call @xla.acos.f32(%arg0) : (f32) -> f32
+// CHECK: return %[[RESULT]] : f32
+
+// -----
+
+module {
+  func.func @acos_vector(%arg0: vector<8xf32>) -> vector<8xf32> {
+    %ret = math.acos %arg0 : vector<8xf32>
+    return %ret : vector<8xf32>
+  }
+}
+
+// CHECK-LABEL: @acos_vector
+// CHECK-NOT: math.acos
+// CHECK: %[[ACOS_CALL:.*]] = call @xla.acos.v8f32(%arg0) : (vector<8xf32>) -> vector<8xf32>
+// CHECK: return %[[ACOS_CALL]]
+
+// -----
+
+module {
+  func.func @exp2_bf16_vector(%arg0: vector<8xbf16>) -> vector<8xbf16> {
+    %ret = math.exp2 %arg0 : vector<8xbf16>
+    return %ret : vector<8xbf16>
+  }
+}
+// CHECK-LABEL: @exp2_bf16_vector
+// CHECK-NOT: math.exp2
+// CHECK: %[[EXT:.*]] = arith.extf %arg0 : vector<8xbf16> to vector<8xf32>
+// CHECK: %[[CALL:.*]] = call @xla.exp2.v8f32(%[[EXT]]) : (vector<8xf32>) -> vector<8xf32>
+// CHECK: %[[TRUNC:.*]] = call @xla.fptrunc.v8f32.to.v8bf16(%[[CALL]]) : (vector<8xf32>) -> vector<8xbf16>
+// CHECK: return %[[TRUNC]] : vector<8xbf16>
+
+// -----
+
+module {
+  func.func @exp2_f32_vector(%arg0: vector<4xf32>) -> vector<4xf32> {
+    %ret = math.exp2 %arg0 : vector<4xf32>
+    return %ret : vector<4xf32>
+  }
+}
+// CHECK-LABEL: @exp2_f32_vector
+// CHECK-NOT: math.exp2
+// CHECK: %[[CALL:.*]] = call @xla.exp2.v4f32(%arg0) : (vector<4xf32>) -> vector<4xf32>
+// CHECK: return %[[CALL]] : vector<4xf32>
+
+// -----
+
+module {
+  func.func @exp2_f64_vector(%arg0: vector<4xf64>) -> vector<4xf64> {
+    %ret = math.exp2 %arg0 : vector<4xf64>
+    return %ret : vector<4xf64>
+  }
+}
+// CHECK-LABEL: @exp2_f64_vector
+// CHECK-NOT: math.exp2
+// CHECK: %[[CALL:.*]] = call @xla.exp2.v4f64(%arg0) : (vector<4xf64>) -> vector<4xf64>
+// CHECK: return %[[CALL]] : vector<4xf64>
+
+// -----
+
+func.func @fptrunc_f8_scalar(%a: f32, %b: f16, %c: bf16, %d: f64)
+    -> (f8E4M3FN, f8E5M2, f8E4M3FN, f8E8M0FNU) {
+  %0 = arith.truncf %a : f32 to f8E4M3FN
+  %1 = arith.truncf %b : f16 to f8E5M2
+  %2 = arith.truncf %c : bf16 to f8E4M3FN
+  %3 = arith.truncf %d : f64 to f8E8M0FNU
+  return %0, %1, %2, %3 : f8E4M3FN, f8E5M2, f8E4M3FN, f8E8M0FNU
+}
+// CHECK-LABEL: @fptrunc_f8_scalar
+// CHECK-NOT: arith.truncf
+// CHECK: call @xla.fptrunc.f32.to.f8e4m3fn(%arg0) : (f32) -> f8E4M3FN
+// CHECK: call @xla.fptrunc.f16.to.f8e5m2(%arg1) : (f16) -> f8E5M2
+// CHECK: call @xla.fptrunc.bf16.to.f8e4m3fn(%arg2) : (bf16) -> f8E4M3FN
+// CHECK: call @xla.fptrunc.f64.to.f8e8m0fnu(%arg3) : (f64) -> f8E8M0FNU
+
+// -----
+
+func.func @fptrunc_f8_vector_16(%arg0: vector<16xf32>) -> vector<16xf8E4M3FN> {
+  %ret = arith.truncf %arg0 : vector<16xf32> to vector<16xf8E4M3FN>
+  return %ret : vector<16xf8E4M3FN>
+}
+// CHECK-LABEL: @fptrunc_f8_vector_16
+// CHECK-NOT: arith.truncf
+// CHECK: %[[CALL:.*]] = call @xla.fptrunc.v16f32.to.v16f8e4m3fn(%arg0) : (vector<16xf32>) -> vector<16xf8E4M3FN>
+// CHECK: return %[[CALL]] : vector<16xf8E4M3FN>
+
+// -----
+
+func.func @fpext_f8_scalar(%a: f8E4M3FN, %b: f8E5M2, %c: f8E4M3FN, %d: f8E8M0FNU)
+    -> (f32, f16, bf16, f64) {
+  %0 = arith.extf %a : f8E4M3FN to f32
+  %1 = arith.extf %b : f8E5M2 to f16
+  %2 = arith.extf %c : f8E4M3FN to bf16
+  %3 = arith.extf %d : f8E8M0FNU to f64
+  return %0, %1, %2, %3 : f32, f16, bf16, f64
+}
+// CHECK-LABEL: @fpext_f8_scalar
+// CHECK-NOT: arith.extf
+// CHECK: call @xla.fpext.f8e4m3fn.to.f32(%arg0) : (f8E4M3FN) -> f32
+// CHECK: call @xla.fpext.f8e5m2.to.f16(%arg1) : (f8E5M2) -> f16
+// CHECK: call @xla.fpext.f8e4m3fn.to.bf16(%arg2) : (f8E4M3FN) -> bf16
+// CHECK: call @xla.fpext.f8e8m0fnu.to.f64(%arg3) : (f8E8M0FNU) -> f64
+
+// -----
+
+func.func @fpext_f8_vector_16(%arg0: vector<16xf8E4M3FN>) -> vector<16xf32> {
+  %ret = arith.extf %arg0 : vector<16xf8E4M3FN> to vector<16xf32>
+  return %ret : vector<16xf32>
+}
+// CHECK-LABEL: @fpext_f8_vector_16
+// CHECK-NOT: arith.extf
+// CHECK: %[[CALL:.*]] = call @xla.fpext.v16f8e4m3fn.to.v16f32(%arg0) : (vector<16xf8E4M3FN>) -> vector<16xf32>
+// CHECK: return %[[CALL]] : vector<16xf32>
+
+// -----
+
+func.func @fpext_f8_vector_32(%arg0: vector<32xf8E4M3FN>) -> vector<32xf32> {
+  %ret = arith.extf %arg0 : vector<32xf8E4M3FN> to vector<32xf32>
+  return %ret : vector<32xf32>
+}
+// CHECK-LABEL: @fpext_f8_vector_32
+// CHECK-NOT: arith.extf
+// CHECK: %[[S0:.*]] = vector.extract_strided_slice %arg0 offsets = [0], sizes = [16], strides = [1] : vector<32xf8E4M3FN> to vector<16xf8E4M3FN>
+// CHECK: %[[C0:.*]] = call @xla.fpext.v16f8e4m3fn.to.v16f32(%[[S0]])
+// CHECK: %[[S1:.*]] = vector.extract_strided_slice %arg0 offsets = [16], sizes = [16], strides = [1] : vector<32xf8E4M3FN> to vector<16xf8E4M3FN>
+// CHECK: %[[C1:.*]] = call @xla.fpext.v16f8e4m3fn.to.v16f32(%[[S1]])
+// CHECK: return
+
+// -----
+
+func.func @fpext_f8_vector_3(%arg0: vector<3xf8E4M3FN>) -> vector<3xf32> {
+  %ret = arith.extf %arg0 : vector<3xf8E4M3FN> to vector<3xf32>
+  return %ret : vector<3xf32>
+}
+// CHECK-LABEL: @fpext_f8_vector_3
+// CHECK-NOT: arith.extf
+// CHECK-COUNT-3: call @xla.fpext.f8e4m3fn.to.f32
+// CHECK: return
+
+// -----
+
+func.func @non_f8_casts_untouched(%a: bf16, %b: f32) -> (f32, f16) {
+  %0 = arith.extf %a : bf16 to f32
+  %1 = arith.truncf %b : f32 to f16
+  return %0, %1 : f32, f16
+}
+// CHECK-LABEL: @non_f8_casts_untouched
+// CHECK: arith.extf %arg0 : bf16 to f32
+// CHECK: arith.truncf %arg1 : f32 to f16

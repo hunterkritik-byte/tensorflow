@@ -19,7 +19,9 @@ limitations under the License.
 #include <cstdint>
 #include <variant>
 
+#include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
 #include "xla/tsl/lib/gtl/int_type.h"
 
 namespace xla::gpu {
@@ -64,11 +66,23 @@ TSL_LIB_GTL_DEFINE_INT_TYPE(ComputationStreamId, uint64_t);
 // Additional streams for launching communication operations.
 TSL_LIB_GTL_DEFINE_INT_TYPE(CommunicationStreamId, uint64_t);
 
+// Dedicated streams for host↔device memory copies. There is exactly one D2H
+// stream (id value 0) and one H2D stream (id value 1), matching the
+// `device_to_host_stream` and `host_to_device_stream` in `ExecuteParams`.
+TSL_LIB_GTL_DEFINE_INT_TYPE(MemcpyStreamId, uint64_t);
+inline constexpr MemcpyStreamId kMemcpyD2HStreamId(0);
+inline constexpr MemcpyStreamId kMemcpyH2DStreamId(1);
+
+// Executor-owned stream associated with a CUDA locality domain.
+TSL_LIB_GTL_DEFINE_INT_TYPE(LocalityDomainStreamId, uint64_t);
+
 // Identifies an additional execution stream used by a thunk. This is either a
-// computation stream (for async fusions/calls) or a communication stream (for
-// collective operations). Default execution stream is not a computation or
-// communication stream, and it's always implicitly available. ExecutionStreamId
-// always identifies one of the additional streams used at run time.
+// computation stream (for async fusions/calls), a communication stream (for
+// collective operations), a dedicated memcpy stream (for host↔device copies),
+// or a locality-domain stream (for localized operations). Default execution
+// stream is not one of these streams, and it's always implicitly available.
+// ExecutionStreamId always identifies one of the additional streams used at
+// run time.
 class ExecutionStreamId {
  public:
   // Implicit conversions from strongly-typed stream ids for convenience.
@@ -76,6 +90,10 @@ class ExecutionStreamId {
   ExecutionStreamId(ComputationStreamId id) : id_(id) {}
   // NOLINTNEXTLINE(google-explicit-constructor)
   ExecutionStreamId(CommunicationStreamId id) : id_(id) {}
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  ExecutionStreamId(MemcpyStreamId id) : id_(id) {}
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  ExecutionStreamId(LocalityDomainStreamId id) : id_(id) {}
 
   bool is_computation() const {
     return std::holds_alternative<ComputationStreamId>(id_);
@@ -83,6 +101,12 @@ class ExecutionStreamId {
 
   bool is_communication() const {
     return std::holds_alternative<CommunicationStreamId>(id_);
+  }
+
+  bool is_memcpy() const { return std::holds_alternative<MemcpyStreamId>(id_); }
+
+  bool is_locality_domain() const {
+    return std::holds_alternative<LocalityDomainStreamId>(id_);
   }
 
   ComputationStreamId computation_id() const {
@@ -93,15 +117,14 @@ class ExecutionStreamId {
     return std::get<CommunicationStreamId>(id_);
   }
 
-  friend bool operator==(const ExecutionStreamId& a,
-                         const ExecutionStreamId& b) {
-    return a.id_ == b.id_;
+  MemcpyStreamId memcpy_id() const { return std::get<MemcpyStreamId>(id_); }
+
+  LocalityDomainStreamId locality_domain_id() const {
+    return std::get<LocalityDomainStreamId>(id_);
   }
 
-  friend bool operator!=(const ExecutionStreamId& a,
-                         const ExecutionStreamId& b) {
-    return !(a == b);
-  }
+  friend bool operator==(const ExecutionStreamId& a,
+                         const ExecutionStreamId& b) = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const ExecutionStreamId& id) {
@@ -109,7 +132,9 @@ class ExecutionStreamId {
   }
 
  private:
-  std::variant<ComputationStreamId, CommunicationStreamId> id_;
+  std::variant<ComputationStreamId, CommunicationStreamId, MemcpyStreamId,
+               LocalityDomainStreamId>
+      id_;
 };
 
 template <typename Sink>
@@ -123,13 +148,33 @@ void AbslStringify(Sink& sink, CommunicationStreamId id) {
 }
 
 template <typename Sink>
+void AbslStringify(Sink& sink, MemcpyStreamId id) {
+  sink.Append(id == kMemcpyD2HStreamId ? "memcpy_d2h_stream"
+                                       : "memcpy_h2d_stream");
+}
+
+template <typename Sink>
+void AbslStringify(Sink& sink, LocalityDomainStreamId id) {
+  absl::Format(&sink, "locality_domain_stream[%v]", id.value());
+}
+
+template <typename Sink>
 void AbslStringify(Sink& sink, const ExecutionStreamId& id) {
   if (id.is_computation()) {
     absl::Format(&sink, "%v", id.computation_id());
-  } else {
+  } else if (id.is_communication()) {
     absl::Format(&sink, "%v", id.communication_id());
+  } else if (id.is_memcpy()) {
+    absl::Format(&sink, "%v", id.memcpy_id());
+  } else {
+    absl::Format(&sink, "%v", id.locality_domain_id());
   }
 }
+
+// Parses a "locality_domain:<id>" stream annotation. Returns InvalidArgument
+// unless <id> is a non-empty unsigned decimal integer that fits in uint64_t.
+absl::StatusOr<LocalityDomainStreamId> ParseLocalityDomainStreamAnnotation(
+    absl::string_view annotation);
 
 // Number of async compute execution streams.
 inline constexpr int kDefaultNumComputeStreams = 4;

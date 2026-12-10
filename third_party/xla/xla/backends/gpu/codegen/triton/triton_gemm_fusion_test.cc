@@ -13,7 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <cstdlib>
 #include <memory>
 #include <string>
 #include <utility>
@@ -26,7 +25,6 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "llvm/IR/LLVMContext.h"
@@ -36,11 +34,10 @@ limitations under the License.
 #include "xla/autotuning.pb.h"
 #include "xla/backends/gpu/codegen/triton/test_utils.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
-#include "xla/backends/gpu/transforms/convert_triton_gemm_config.h"
-#include "xla/backends/gpu/transforms/hoist_fused_bitcasts.h"
+#include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/error_spec.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -50,15 +47,16 @@ limitations under the License.
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/hlo/utils/hlo_query.h"
+#include "xla/layout_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/model/block_level_parameters.h"
 #include "xla/service/gpu/target_constants.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
-#include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
+#include "xla/tests/hlo_interpreter_reference_mixin.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/xla.pb.h"
@@ -69,6 +67,7 @@ namespace xla::gpu {
 namespace {
 
 namespace m = ::xla::match;
+using ::xla::xtile::BlockLevelParameters;
 
 struct ModuleAndNestedFusionMetadata {
   std::unique_ptr<VerifiedHloModule> module;
@@ -85,6 +84,18 @@ HloInstruction* GetNonBitcastRoot(const HloComputation* computation) {
     root = root->mutable_operand(0);
   }
   return root;
+}
+
+// Returns the first kCustom fusion of the computation, or nullptr if there is
+// none.
+const HloInstruction* FindCustomFusion(const HloComputation& computation) {
+  for (const HloInstruction* instr : computation.instructions()) {
+    if (instr->opcode() == HloOpcode::kFusion &&
+        instr->fusion_kind() == HloInstruction::FusionKind::kCustom) {
+      return instr;
+    }
+  }
+  return nullptr;
 }
 
 class TritonTest : public HloInterpreterReferenceMixin<GpuPjRtCodegenTest> {
@@ -111,7 +122,6 @@ class TritonTest : public HloInterpreterReferenceMixin<GpuPjRtCodegenTest> {
   GetModuleAndNestedFusionMetadata(absl::string_view hlo_text) {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
                      ParseAndReturnVerifiedModule(hlo_text));
-    ABSL_RETURN_IF_ERROR(HoistFusedBitcasts().Run(module.get()).status());
     ABSL_ASSIGN_OR_RETURN(bool converted, ConvertTritonGemmConfig(
                                          device_description(), &mlir_context_)
                                          .Run(module.get()));
@@ -270,60 +280,40 @@ CHECK: tt.dot {{.*}} : tensor<16x32xf32> * tensor<32x64xf32> -> tensor<16x64xf32
 )"));
 }
 
-// TODO(b/417172838): enable after enabling dynamic slice in support.cc.
-TEST_F(TritonTest, DISABLED_CodegenDynamicSliceWithCorrectOffsets) {
-  // TODO(b/417172838): we now should support non-majormost dimensions, port
-  // this test to fusion_emitter_device_test with that support.
-
-  // The start index(es) for the non-majormost dimension(s) are constant zero(s)
-  // because we don't support dynamic slice on those dimensions.
+TEST_F(TritonTest, CodegenDynamicSliceUsedByAllConcatenateOperands) {
+  // The dynamic slice is emitted in both branches of the concatenate, but its
+  // offset must be computed where it dominates both of them.
   constexpr absl::string_view kHloText = R"(
 HloModule t
 
 triton_gemm {
-  dot_lhs = f32[2,4] parameter(0)
-  dynamic_slice_input = f32[4,5,2] parameter(1)
-  start_index0 = s32[] parameter(2)
-  start_index1 = s32[] parameter(3)
-  start_index2 = s32[] parameter(4)
-  dynamic_slice = f32[1,5,2] dynamic-slice(dynamic_slice_input, start_index0, start_index1, start_index2), dynamic_slice_sizes={1,5,2}
-  bitcast = f32[5,2] bitcast(dynamic_slice)
-  ROOT dot = f32[4,5] dot(dot_lhs, bitcast), lhs_contracting_dims={0}, rhs_contracting_dims={1}
+  lhs = f32[16,32] parameter(0)
+  rhs_input = f32[64,64] parameter(1)
+  offset = s32[] parameter(2)
+  c0 = s32[] constant(0)
+  ds = f32[32,64] dynamic-slice(rhs_input, offset, c0),
+    dynamic_slice_sizes={32,64}
+  rhs = f32[32,128] concatenate(ds, ds), dimensions={1}
+  ROOT dot = f32[16,128] dot(lhs, rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
 }
 
 ENTRY e {
-  dot_lhs = f32[2,4] parameter(0)
-  dynamic_slice_input = f32[4,5,2] parameter(1)
-  start_index0 = s32[] parameter(2)
-  start_index1 = s32[] constant(0)
-  start_index2 = s32[] constant(0)
-  ROOT fusion = f32[4,5] fusion(dot_lhs, dynamic_slice_input, start_index0, start_index1, start_index2),
-       kind=kCustom, calls=triton_gemm,
-       backend_config={
-         "fusion_backend_config":{
-           "kind":"__triton_gemm","triton_gemm_config":{
-             "block_m":"32","block_n":"32","block_k":"32",
-             "num_stages":"1","num_warps":"1","num_ctas":"1"}}}
+  lhs = f32[16,32] parameter(0)
+  rhs_input = f32[64,64] parameter(1)
+  offset = s32[] constant(5)
+  ROOT fusion = f32[16,128] fusion(lhs, rhs_input, offset),
+    kind=kCustom, calls=triton_gemm,
+    backend_config={"fusion_backend_config": {kind: "__triton_gemm",
+    triton_gemm_config: {"block_m":16,"block_n":64,"block_k":32,
+                         "num_stages":1,"num_warps":2,
+                         "num_ctas":1}}}
 })";
   ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
                        GetModuleAndNestedFusionMetadata(kHloText));
   EXPECT_TRUE(
       RunAndCompareNoHloPasses(module_and_metadata.module->ToString(),
                                ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
-  EXPECT_OK(
-      CreateTritonIrAndFileCheck(*module_and_metadata.computation,
-                                 module_and_metadata.block_level_parameters, R"(
-    CHECK: func.func @triton_fn(%[[ARG0:.*]]: tensor<2x4xf32>, %[[ARG1:.*]]: tensor<4x5x2xf32>, %[[ARG2:.*]]: tensor<i32>, %[[ARG3:.*]]: tensor<i32>, %[[ARG4:.*]]: tensor<i32>, %[[ARG5:.*]]: tensor<4x5xf32>) -> tensor<4x5xf32> {
-    CHECK-DAG: %[[c3:.*]] = arith.constant 3 : i32
-    CHECK-DAG: %[[c0:.*]] = arith.constant 0 : i32
-    CHECK-DAG: triton_xla.extract from  %[[ARG0]] {{.*}} [0, 0] [32, 32] [1, 1]
-    CHECK: %[[V2:.*]] = tensor.extract %[[ARG2]][] : tensor<i32>
-    CHECK: %[[CLAMP0:.*]] = arith.maxsi %[[V2]], %[[c0]] : i32
-    CHECK: %[[CLAMP1:.*]] = arith.minsi %[[CLAMP0]], %[[c3]] : i32
-    CHECK: %[[OFFSET:.*]] = arith.index_cast %[[CLAMP1]] : i32 to index
-    CHECK: triton_xla.extract from %[[ARG1]] {{.*}} [%[[OFFSET]], 0, 0] [1, 32, 32] [0, 1, 1]
-    CHECK: tt.dot
-  )"));
 }
 
 TEST_F(TritonGemmTest, DoNotUseTensorCoresWithHighestPrecision) {
@@ -521,14 +511,14 @@ ENTRY entry {
           tsl::error::RESOURCE_EXHAUSTED,
           ::testing::HasSubstr("Shared memory size limit exceeded")));
 
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module2_and_metadata,
-                          GetModuleAndNestedFusionMetadata(absl::Substitute(
-                              kHloTextTemplate, 64, 128, 128, 1)));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module2_and_metadata,
+                       GetModuleAndNestedFusionMetadata(absl::Substitute(
+                           kHloTextTemplate, 64, 128, 128, 1)));
 
   const HloFusionInstruction* fusion2 = Cast<HloFusionInstruction>(
       module2_and_metadata.computation->FusionInstruction());
 
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       const auto result,
       TritonWrapper("test_fn", *fusion2, se::GpuComputeCapability{cc},
                     device_info, module2_and_metadata.block_level_parameters,
@@ -576,19 +566,96 @@ ENTRY e {
   DebugOptions debug_options = config.debug_options();
   debug_options.clear_xla_disable_hlo_passes();
   config.set_debug_options(debug_options);
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText, config));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText, config));
   const HloInstruction* instr = module->entry_computation()->root_instruction();
   EXPECT_THAT(
       instr,
       GmockMatch(
           // Root should be a reduction fusion (from splitk) of a GEMM fusion.
-          m::Fusion(
-              m::Fusion()
-                  // Check shape to confirm it didn't merge batch dimensions.
-                  .WithShape(match::Shape().WithRank(4))
-                  .WithFusionKind(HloInstruction::FusionKind::kCustom))
+          m::Fusion(m::Bitcast(m::Fusion()
+                                   // Check shape to confirm it didn't merge
+                                   // batch dimensions.
+                                   .WithShape(match::Shape().WithRank(4))
+                                   .WithFusionKind(
+                                       HloInstruction::FusionKind::kCustom))
+                        .WithShape(match::Shape().WithRank(4)))
               .WithFusionKind(HloInstruction::FusionKind::kLoop)));
+
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      std::move(module), ErrorSpec{/*aabs=*/2e-2, /*arel=*/2e-2}));
+}
+
+// Two quantized projections (q and kv) of the same activations, as emitted
+// for a quantized attention block: the dequantized weights are the LHS of the
+// dots, the results are transposed and scaled per output channel. The weight
+// layouts are chosen such that no physical transpose of the weights is needed.
+// DotMerger merges the two dots, SplitkRewriter splits the merged dot and the
+// scaled, transposed results are consumed after the split-K reduction.
+constexpr absl::string_view kQuantizedQkvProjectionHlo = R"(
+HloModule m, entry_computation_layout={(bf16[32,8,1024]{2,1,0}, s8[4,1024,64]{2,0,1}, bf16[4,64]{1,0}, s8[2,1,1024,64]{3,1,0,2}, bf16[2,64]{1,0})->(bf16[32,8,4,64]{3,2,1,0}, bf16[2,32,8,1,64]{4,3,2,1,0})}
+
+ENTRY e {
+  x = bf16[32,8,1024] parameter(0)
+  qw_q = s8[4,1024,64] parameter(1)
+  w_q = bf16[4,1024,64] convert(qw_q)
+  dot_q = bf16[4,64,32,8] dot(w_q, x),
+    lhs_contracting_dims={1}, rhs_contracting_dims={2}
+  t_q = bf16[32,8,4,64] transpose(dot_q), dimensions={2,3,0,1}
+  qws_q = bf16[4,64] parameter(2)
+  bq = bf16[32,8,4,64] broadcast(qws_q), dimensions={2,3}
+  q = bf16[32,8,4,64] multiply(t_q, bq)
+  qw_kv = s8[2,1,1024,64] parameter(3)
+  w_kv = bf16[2,1,1024,64] convert(qw_kv)
+  dot_kv = bf16[2,1,64,32,8] dot(w_kv, x),
+    lhs_contracting_dims={2}, rhs_contracting_dims={2}
+  t_kv = bf16[2,32,8,1,64] transpose(dot_kv), dimensions={0,3,4,1,2}
+  qws_kv = bf16[2,64] parameter(4)
+  bkv = bf16[2,32,8,1,64] broadcast(qws_kv), dimensions={0,4}
+  kv = bf16[2,32,8,1,64] multiply(t_kv, bkv)
+  ROOT t = (bf16[32,8,4,64], bf16[2,32,8,1,64]) tuple(q, kv)
+})";
+
+TEST_F(TritonGemmTest, SplitKReductionDoesNotTransposeDotResult) {
+  if (!SupportsBF16(GpuComputeCapability())) {
+    GTEST_SKIP() << "BF16 not supported.";
+  }
+  // Layout assignment gives the merged dot a result layout with the
+  // non-contracting dimension of the weights as the minor one. The split-K dot
+  // must keep this physical layout (with the split-K dimension as the most
+  // major one), so that the reductions over the split-K dimension read and
+  // write their operands in the same (default) layout instead of transposing.
+  HloModuleConfig config = GetModuleConfigForTest();
+  DebugOptions debug_options = config.debug_options();
+  debug_options.clear_xla_disable_hlo_passes();
+  debug_options.set_xla_gpu_experimental_force_split_k(4);
+  config.set_debug_options(debug_options);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kQuantizedQkvProjectionHlo, config));
+  const HloInstruction* gemm_fusion =
+      FindCustomFusion(*module->entry_computation());
+  ASSERT_NE(gemm_fusion, nullptr);
+  int num_reduces = 0;
+  for (const HloComputation* computation : module->computations()) {
+    for (const HloInstruction* instr : computation->instructions()) {
+      if (instr->opcode() != HloOpcode::kReduce) {
+        continue;
+      }
+      ++num_reduces;
+      EXPECT_TRUE(LayoutUtil::IsMonotonicWithDim0Major(
+          instr->operand(0)->shape().layout()))
+          << instr->ToString();
+      EXPECT_TRUE(LayoutUtil::IsMonotonicWithDim0Major(instr->shape().layout()))
+          << instr->ToString();
+      // Each branch (q and kv) should slice the merged (4 + 2) * 64 = 384
+      // dimension before reducing, rather than reducing the full merged dot
+      // output twice.
+      EXPECT_THAT(instr->shape().dimensions(),
+                  ::testing::Not(::testing::Contains((4 + 2) * 64)))
+          << instr->ToString();
+    }
+  }
+  EXPECT_GT(num_reduces, 0);
 
   EXPECT_TRUE(RunAndCompareNoHloPasses(
       std::move(module), ErrorSpec{/*aabs=*/2e-2, /*arel=*/2e-2}));
@@ -613,16 +680,17 @@ ENTRY e {
       "num_ctas":1}}}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloText));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloText));
   EXPECT_TRUE(
       RunAndCompareNoHloPasses(module_and_metadata.module->ToString(),
                                ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
-// TODO: b/422676780 - Enable the tests once the indexing maps-based tiling is
-// deprecated. The test is disabled after we remove TransposeDimensionGrouper
-// pass, because the infra currently requires grouping of adjacent dimensions.
+// TODO: b/538473370 - Re-enable once GemmFusion / reshape tile propagation can
+// handle ungrouped transpose dimensions (without TransposeDimensionGrouper,
+// expanding 3456 -> [3,96,12] cannot be tiled with power-of-2 Triton tile
+// sizes >= 8, so the transpose is not fused into the GEMM).
 TEST_F(TritonGemmTest, DISABLED_SplitLhsNoncontractingTransposeRhs) {
   constexpr absl::string_view kHloText = R"(
 HloModule t
@@ -648,9 +716,10 @@ ENTRY e {
   EXPECT_TRUE(RunAndCompare(kHloText, ErrorSpec{/*aabs=*/0, /*arel=*/0}));
 }
 
-// TODO: b/422676780 - Enable the tests once the indexing maps-based tiling is
-// deprecated. The test is disabled after we remove TransposeDimensionGrouper
-// pass, because the infra currently requires grouping of adjacent dimensions.
+// TODO: b/538473370 - Re-enable once GemmFusion / reshape tile propagation can
+// handle ungrouped transpose dimensions (without TransposeDimensionGrouper,
+// expanding 144 -> [4,3,3,2,2] cannot be tiled with power-of-2 Triton tile
+// sizes >= 8, so the transpose is not fused into the GEMM).
 TEST_F(TritonGemmTest, DISABLED_SplitLhsNoncontracting) {
   constexpr absl::string_view kHloText = R"(
 ENTRY e {
@@ -724,13 +793,48 @@ ENTRY r {
 })";
 
   MatchOptimizedHlo(kHloText, R"(
-; CHECK: %[[p0:.*]] = f16[10,3,128]{2,0,1} parameter(0)
-; CHECK: %[[cv:.*]] = f32[10,3,128]{2,0,1} convert(%[[p0]])
-; CHECK: %[[tr:.*]] = f32[3,10,128]{2,0,1} transpose(%[[cv]]), dimensions={1,0,2}
-; CHECK: %[[p1:.*]] = f32[3,10,123]{2,1,0} parameter(1)
-; CHECK: f32[3,128,123]{2,1,0} dot(%[[tr]], %[[p1]])
+; CHECK-NOT: transpose
+; CHECK: %[[p0:.*]] = f16[3,10,128]{2,1,0} parameter
+; CHECK: %[[cv:.*]] = f32[3,10,128]{2,1,0} convert(%[[p0]])
+; CHECK: %[[p1:.*]] = f32[3,10,123]{2,1,0} parameter
+; CHECK: f32[3,128,123]{2,1,0} dot(%[[cv]], %[[p1]])
+; CHECK-NOT: transpose
 )");
 
+  EXPECT_TRUE(RunAndCompare(kHloText, ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
+}
+
+TEST_F(TritonGemmTest, TransposeReductionReshapeBeforeDot) {
+  // Layout assignment inserts a layout-changing copy between the reduction
+  // and the bitcast feeding the dot. Hoisting that bitcast across the copy
+  // must preserve the permutation of the reduction's output.
+  constexpr absl::string_view kHloText = R"(
+HloModule m
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+ENTRY e {
+  p0 = f32[16,16,3]{2,1,0} parameter(0)
+  p1 = f32[16,32]{1,0} parameter(1)
+  transpose = f32[3,16,16]{0,2,1} transpose(p0), dimensions={2,0,1}
+  reshape = f32[3,4,4,4,4]{4,3,2,1,0} reshape(transpose)
+  zero = f32[] constant(0)
+  reduce = f32[3,4,4]{2,1,0} reduce(reshape, zero),
+    dimensions={2,4}, to_apply=add
+  lhs = f32[3,16]{1,0} reshape(reduce)
+  ROOT dot = f32[3,32]{1,0} dot(lhs, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+})";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
+  EXPECT_THAT(GetNonBitcastRoot(module->entry_computation()),
+              GmockMatch(m::Fusion().WithFusionKind(
+                  HloInstruction::FusionKind::kCustom)));
   EXPECT_TRUE(RunAndCompare(kHloText, ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
@@ -839,93 +943,6 @@ ENTRY e {
 )");
 }
 
-TEST_F(TritonGemmTest, MultipleBatchRequireSeparateTranspose) {
-  constexpr absl::string_view kHloText = R"(
-HloModule m
-
-ENTRY e {
-  Arg_0 = f16[3,4,2,5,4] parameter(0)
-  c = f32[3,4,2,5,4] convert(Arg_0)
-  Arg_1 = f32[5,3,4,3,2] parameter(1)
-  ROOT dot.3 = f32[5,3,4,4,3] dot(c, Arg_1),
-    lhs_batch_dims={3,0,1}, lhs_contracting_dims={2},
-    rhs_batch_dims={0,1,2}, rhs_contracting_dims={4}
-})";
-
-  MatchOptimizedHlo(kHloText, R"(
-; CHECK: ROOT
-; CHECK: transpose(
-; CHECK: bitcast(
-; CHECK: kCustom
-; CHECK-SAME: backend_config={{.*}}"kind":"__triton_nested_gemm_fusion"
-)");
-
-  EXPECT_TRUE(RunAndCompare(kHloText, ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-4}));
-}
-
-// This tests the complexity heuristics in TritonWrapper.
-// TODO(b/393299275): this is not worth keeping as a codegen test. Really, we
-// should not reject tilings that are slow/spill in codegen. If this has use in
-// autotuning, then this should be tested/called in the autotuner.
-// The generic Triton emitter does not want to deal with this.
-TEST_F(TritonGemmTest, DISABLED_FailForTooComplexTiling) {
-  auto cc = se::CudaComputeCapability::Ampere();
-  const se::DeviceDescription device_info =
-      TestGpuDeviceInfo::RTXA6000DeviceInfo();
-  llvm::LLVMContext llvm_ctx;
-  llvm::Triple target_triple(nvptx::TargetTriple());
-  std::string data_layout(nvptx::DataLayout());
-
-  constexpr absl::string_view kHloTextTemplate = R"(
-HloModule module
-
-triton_gemm_dot {
-  p0 = s8[1024,1024] parameter(0)
-  p1 = f32[1024,1024] parameter(1)
-  c0 = f32[1024,1024] convert(p0)
-  ROOT dot.0 = f32[1024,1024] dot(c0, p1),
-    lhs_contracting_dims={1}, rhs_contracting_dims={0}
-}
-
-ENTRY entry {
-  p0 = s8[1024,1024] parameter(0)
-  p1 = f32[1024,1024] parameter(1)
-  ROOT r = f32[1024,1024] fusion(p0, p1),
-    kind=kCustom, calls=triton_gemm_dot,
-    backend_config={"fusion_backend_config": {kind: "__triton_gemm",
-      triton_gemm_config: {"block_m":$0,"block_n":$1,"block_k":$2,
-      "num_stages":1,"num_warps":2,
-      "num_ctas":1}}}
-})";
-
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module1_and_metadata,
-                          GetModuleAndNestedFusionMetadata(absl::Substitute(
-                              kHloTextTemplate, 512, 512, 32)));
-
-  const HloFusionInstruction* fusion1 = Cast<HloFusionInstruction>(
-      module1_and_metadata.computation->FusionInstruction());
-  EXPECT_THAT(
-      TritonWrapper("test_fn", *fusion1, se::GpuComputeCapability{cc},
-                    device_info, module1_and_metadata.block_level_parameters,
-                    target_triple, data_layout, mlir_context_),
-      absl_testing::StatusIs(tsl::error::RESOURCE_EXHAUSTED,
-                             "Tiling complexity heuristic exceeded"));
-
-  // Succeeds if the tiling is not too complex.
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module2_and_metadata,
-                          GetModuleAndNestedFusionMetadata(
-                              absl::Substitute(kHloTextTemplate, 32, 32, 32)));
-
-  const HloFusionInstruction* fusion2 = Cast<HloFusionInstruction>(
-      module1_and_metadata.computation->FusionInstruction());
-
-  TF_EXPECT_OK(TritonWrapper("test_fn", *fusion2, se::GpuComputeCapability{cc},
-                             device_info,
-                             module2_and_metadata.block_level_parameters,
-                             target_triple, data_layout, mlir_context_)
-                   .status());
-}
-
 // TODO(b/393299275): this test may have some value while Triton tiling
 // propagation is being replaced, but has little worth as a codegen test.
 // Consider moving this.
@@ -953,8 +970,8 @@ e {
     "triton_gemm_config": {"block_m":"16","block_n":"16","block_k":"64",
           "num_stages":"1","num_warps":"4","num_ctas":"1"}}}
 })";
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloText));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloText));
 
   EXPECT_TRUE(
       RunAndCompareNoHloPasses(std::move(module_and_metadata.module),
@@ -986,21 +1003,18 @@ e {
           "num_stages":"1","num_warps":"1","num_ctas":"1"}}}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloText));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloText));
 
   EXPECT_TRUE(
       RunAndCompareNoHloPasses(std::move(module_and_metadata.module),
                                ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
-// TODO(b/417172838): enable after enabling dynamic slice in support.cc.
-TEST_F(TritonGemmTest, DISABLED_DynamicSliceIsSupportedInLhsEndToEnd) {
+TEST_F(TritonGemmTest, DynamicSliceIsSupportedInLhsEndToEnd) {
   // The select is used to restrict the start index to values that make sense.
   // If it was constant, then the dynamic-slice would be optimized to slice. It
   // is not strictly needed, because we also support clamping the indices.
-  // The start index(es) for the non-majormost dimension(s) are constant zero(s)
-  // because we don't support dynamic slice on those dimensions.
   constexpr absl::string_view kHloText = R"(
 HloModule m
 
@@ -1017,22 +1031,18 @@ ENTRY e {
   ROOT dot = f32[4,5] dot(dot_lhs, dynamic_slice),
           lhs_contracting_dims={0}, rhs_contracting_dims={1}
 })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
+  // The dynamic slice and the computation of its start index are fused into
+  // the GEMM fusion.
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
-      GmockMatch(m::Fusion(m::Parameter(), m::Parameter(),
-                           m::Fusion(m::Parameter()), m::Constant())
+      GmockMatch(m::Fusion(m::Parameter(), m::Parameter(), m::Parameter())
                      .WithFusionKind(HloInstruction::FusionKind::kCustom)));
-  // Check that it's not optimized away.
-  MatchHloModule(*module, "; CHECK: dynamic-slice(");
   EXPECT_TRUE(RunAndCompare(kHloText, ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
 }
 
-// TODO(b/417172838): enable after enabling dynamic slice in support.cc.
-TEST_F(TritonGemmTest, DISABLED_DynamicSliceIsSupportedInRhs) {
-  // The start index(es) for the non-majormost dimension(s) are constant zero(s)
-  // because we don't support dynamic slice on those dimensions.
+TEST_F(TritonGemmTest, DynamicSliceIsSupportedInRhs) {
   constexpr absl::string_view kHloText = R"(
 HloModule m
 
@@ -1060,75 +1070,16 @@ ENTRY e {
              "block_m":"32","block_n":"32","block_k":"32",
              "num_stages":"1","num_warps":"4","num_ctas":"1"}}}
 })";
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloText));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloText));
   EXPECT_TRUE(
       RunAndCompareNoHloPasses(module_and_metadata.module->ToString(),
                                ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
 }
 
-class TritonGemmDynamicSliceClampingTest
-    : public TritonTest,
-      public ::testing::WithParamInterface<int> {};
-
-// TODO(b/417172838): enable after enabling dynamic slice in support.cc.
-TEST_P(TritonGemmDynamicSliceClampingTest,
-       DISABLED_DynamicSliceIsSupportedWhenTheStartIndexNeedsClamping) {
-  // The start index(es) for the non-majormost dimension(s) are constant zero(s)
-  // because we don't support dynamic slice on those dimensions.
-  // TODO(b/417172838): we now should support non-majormost dimensions, port
-  // this test to fusion_emitter_device_test with that support.
-
-  const std::string hlo_text = absl::Substitute(R"(
-HloModule m
-
-triton_gemm {
-  dynamic_slice_input = f32[7,2] parameter(0)
-  dot_rhs = f32[2,4] parameter(1)
-  start_index0 = s32[] parameter(2)
-  start_index1 = s32[] parameter(3)
-  dynamic_slice = f32[5,2] dynamic-slice(dynamic_slice_input, start_index0, start_index1),
-                  dynamic_slice_sizes={5,2}
-  ROOT dot = f32[5, 4] dot(dynamic_slice, dot_rhs),
-          lhs_contracting_dims={1}, rhs_contracting_dims={0}
-}
-
-ENTRY e {
-  dynamic_slice_input = f32[7,2] parameter(0)
-  dot_rhs = f32[2,4] parameter(1)
-  start_index0 = s32[] constant($0)
-  start_index1 = s32[] constant(0)
-  ROOT fusion = f32[5,4] fusion(dynamic_slice_input, dot_rhs, start_index0, start_index1),
-       kind=kCustom, calls=triton_gemm,
-       backend_config={
-         "fusion_backend_config":{
-           "kind":"__triton_gemm","triton_gemm_config":{
-             "block_m":"32","block_n":"32","block_k":"32",
-             "num_stages":"1","num_warps":"4","num_ctas":"1"}}}
-})",
-                                                GetParam());
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(hlo_text));
-  EXPECT_TRUE(
-      RunAndCompareNoHloPasses(module_and_metadata.module->ToString(),
-                               ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
-}
-
-std::string OffsetParamToString(const ::testing::TestParamInfo<int>& data) {
-  return absl::StrCat("WithOffsetEq", data.param < 0 ? "Negative" : "",
-                      std::abs(data.param));
-}
-
-INSTANTIATE_TEST_SUITE_P(All, TritonGemmDynamicSliceClampingTest,
-                         ::testing::Values(-100, 3, 999), OffsetParamToString);
-
-// TODO(b/417172838): enable after enabling dynamic slice in support.cc.
-TEST_F(TritonGemmTest,
-       DISABLED_DynamicSliceOfMajormostContractingDimIsSupported) {
+TEST_F(TritonGemmTest, DynamicSliceOfMajormostContractingDimIsSupported) {
   // Tests that dynamic-slice works on the majormost dimension even if that
   // dimension is contracted.
-  // The start index(es) for the non-majormost dimension(s) are constant zero(s)
-  // because we don't support dynamic slice on those dimensions.
   constexpr absl::string_view kHloText = R"(
 HloModule m
 
@@ -1156,65 +1107,16 @@ ENTRY e {
              "block_m":"32","block_n":"32","block_k":"32",
              "num_stages":"1","num_warps":"4","num_ctas":"1"}}}
 })";
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloText));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloText));
   EXPECT_TRUE(
       RunAndCompareNoHloPasses(module_and_metadata.module->ToString(),
                                ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
 }
 
-// TODO(b/417172838): enable after enabling dynamic slice in support.cc.
-TEST_F(TritonGemmTest, DISABLED_DynamicSliceOfMajormostBatchDimIsSupported) {
-  // Tests that dynamic-slice works on the majormost dimension even if that
-  // dimension is a batch.
-  // The start index(es) for the non-majormost dimension(s) are constant zero(s)
-  // because we don't support dynamic slice on those dimensions.
-  // TODO(b/417172838): we now should support non-majormost dimensions, port
-  // this test to fusion_emitter_device_test with that support.
-  constexpr absl::string_view kHloText = R"(
-HloModule m
-
-triton_gemm {
-  dot_lhs = f32[2,2,4] parameter(0)
-  dynamic_slice_input = f32[7,2,4] parameter(1)
-  start_index0 = s32[] parameter(2)
-  start_index1 = s32[] parameter(3)
-  start_index2 = s32[] parameter(4)
-  dynamic_slice = f32[2,2,4] dynamic-slice(dynamic_slice_input, start_index0, start_index1, start_index2),
-                  dynamic_slice_sizes={2,2,4}
-  ROOT dot = f32[2,4,4] dot(dot_lhs, dynamic_slice),
-             lhs_batch_dims={0}, rhs_batch_dims={0}, lhs_contracting_dims={1}, rhs_contracting_dims={1}
-}
-
-ENTRY e {
-  dot_lhs = f32[2,2,4] parameter(0)
-  dynamic_slice_input = f32[7,2,4] parameter(1)
-  start_index0 = s32[] constant(2)
-  start_index1 = s32[] constant(0)
-  start_index2 = s32[] constant(0)
-  ROOT fusion = f32[2,4,4] fusion(dot_lhs, dynamic_slice_input, start_index0, start_index1, start_index2),
-       kind=kCustom, calls=triton_gemm,
-       backend_config={
-         "fusion_backend_config":{
-           "kind":"__triton_gemm","triton_gemm_config":{
-             "block_m":"32","block_n":"32","block_k":"32",
-             "num_stages":"1","num_warps":"4","num_ctas":"1"}}}
-})";
-
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloText));
-  EXPECT_TRUE(
-      RunAndCompareNoHloPasses(module_and_metadata.module->ToString(),
-                               ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
-}
-
-// TODO(b/417172838): enable after enabling dynamic slice in support.cc.
-TEST_F(TritonGemmTest,
-       DISABLED_DynamicSliceSingleDimensionIntoReshapeIsSupported) {
+TEST_F(TritonGemmTest, DynamicSliceSingleDimensionIntoReshapeIsSupported) {
   // This directly tests the targeted use case (b/307922364) of iterating over
   // layer weights and extracting them with dynamic slice.
-  // The start index(es) for the non-majormost dimension(s) are constant zero(s)
-  // because we don't support dynamic slice on those dimensions.
   constexpr absl::string_view kHloText = R"(
 HloModule m
 
@@ -1245,11 +1147,44 @@ ENTRY e {
              "block_m":"32","block_n":"32","block_k":"32",
              "num_stages":"1","num_warps":"4","num_ctas":"1"}}}
 })";
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloText));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloText));
   EXPECT_TRUE(
       RunAndCompareNoHloPasses(module_and_metadata.module->ToString(),
                                ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
+}
+
+TEST_F(TritonGemmTest, DynamicSliceOfNonMajormostDimIsFusedAndCorrect) {
+  // The select is used to prevent the dynamic-slice from being simplified to
+  // a slice. Both the majormost and a non-majormost dimension use a dynamic
+  // offset.
+  constexpr absl::string_view kHloText = R"(
+HloModule m
+
+ENTRY e {
+  dot_lhs = f32[32,64] parameter(0)
+  dynamic_slice_input = f32[16,40,64] parameter(1)
+  pred0 = pred[] parameter(2)
+  c3 = s32[] constant(3)
+  c5 = s32[] constant(5)
+  c0 = s32[] constant(0)
+  start_index0 = s32[] select(pred0, c3, c5)
+  start_index1 = s32[] select(pred0, c5, c3)
+  dynamic_slice = f32[1,32,64] dynamic-slice(dynamic_slice_input, start_index0, start_index1, c0),
+                  dynamic_slice_sizes={1,32,64}
+  reshape = f32[32,64] reshape(dynamic_slice)
+  ROOT dot = f32[32,32] dot(dot_lhs, reshape),
+             lhs_contracting_dims={1}, rhs_contracting_dims={1}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
+  // The dynamic slice is fused: its full input is an operand of the fusion.
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Fusion(m::Parameter(), m::Parameter(), m::Fusion(), m::Parameter())
+              .WithFusionKind(HloInstruction::FusionKind::kCustom)));
+  EXPECT_TRUE(RunAndCompare(kHloText, ErrorSpec{/*aabs=*/1e-4, /*arel=*/1e-6}));
 }
 
 // TODO(b/393299275): this should just be a fusion test and does not need to be
@@ -1299,8 +1234,8 @@ ENTRY e {
     lhs_contracting_dims={1}, rhs_contracting_dims={0}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
 
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
@@ -1350,8 +1285,8 @@ ENTRY e {
     lhs_contracting_dims={0}, rhs_contracting_dims={0}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
       GmockMatch(m::Fusion(m::Parameter(), m::Parameter(), m::Parameter())
@@ -1372,8 +1307,8 @@ ENTRY e {
     lhs_contracting_dims={0}, rhs_contracting_dims={1}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
 
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
@@ -1382,39 +1317,49 @@ ENTRY e {
 }
 
 TEST_F(TritonGemmTest, LinkingLibdeviceTwiceWorks) {
-  // TODO(b/393299275): This test looks weird. It's testing the whole
-  // optimization pipeline end-to-end to check that linking libdevice twice
-  // works? rewrite this to just use post-optimization HLO
   constexpr absl::string_view kHloText = R"(
+HloModule m
+
+triton_dot_0 {
+  p0 = s8[7,3]{1,0} parameter(0)
+  c0 = f32[7,3]{1,0} convert(p0)
+  p1 = f32[3,16]{1,0} parameter(1)
+  e1 = f32[3,16]{1,0} exponential(p1)
+  ROOT d0 = f32[7,16]{1,0} dot(c0, e1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+
+triton_dot_1 {
+  p0 = s8[7,3]{1,0} parameter(0)
+  c0 = f32[7,3]{1,0} convert(p0)
+  e0 = f32[7,3]{1,0} exponential(c0)
+  p1 = f32[3,16]{1,0} parameter(1)
+  ROOT d1 = f32[7,16]{1,0} dot(e0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+
 ENTRY e {
-  p0 = s8[7,3] parameter(0)
-  c0 = f32[7,3] convert(p0)
-  p1 = f32[3,16] parameter(1)
-  e1 = f32[3,16] exponential(p1)
-  d0 = f32[7,16] dot(c0, e1),
-    lhs_contracting_dims={1}, rhs_contracting_dims={0}
-  p2 = s8[7,3] parameter(2)
-  c2 = f32[7,3] convert(p2)
-  e2 = f32[7,3] exponential(c2)
-  p3 = f32[3,16] parameter(3)
-  d1 = f32[7,16] dot(e2, p3),
-    lhs_contracting_dims={1}, rhs_contracting_dims={0}
-  ROOT a = f32[7,16] add(d0, d1)
+  p0 = s8[7,3]{1,0} parameter(0)
+  p1 = f32[3,16]{1,0} parameter(1)
+  p2 = s8[7,3]{1,0} parameter(2)
+  p3 = f32[3,16]{1,0} parameter(3)
+  f0 = f32[7,16]{1,0} fusion(p0, p1), kind=kCustom, calls=triton_dot_0,
+    backend_config={"fusion_backend_config": {kind: "__triton_gemm",
+      triton_gemm_config: {"block_m":16,"block_n":16,"block_k":16,"num_stages":1,"num_warps":2,"num_ctas":1}}}
+  f1 = f32[7,16]{1,0} fusion(p2, p3), kind=kCustom, calls=triton_dot_1,
+    backend_config={"fusion_backend_config": {kind: "__triton_gemm",
+      triton_gemm_config: {"block_m":16,"block_n":16,"block_k":16,"num_stages":1,"num_warps":2,"num_ctas":1}}}
+  ROOT a = f32[7,16]{1,0} add(f0, f1)
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
-
-  EXPECT_THAT(
-      module->entry_computation()->root_instruction(),
-      GmockMatch(
-          m::Fusion(m::Fusion(m::Parameter(), m::Parameter())
-                        .WithFusionKind(HloInstruction::FusionKind::kCustom),
-                    m::Fusion(m::Parameter(), m::Parameter())
-                        .WithFusionKind(HloInstruction::FusionKind::kCustom))
-              .WithFusionKind(HloInstruction::FusionKind::kLoop)));
-
-  EXPECT_TRUE(RunAndCompare(kHloText, ErrorSpec{/*aabs=*/1e-2, /*arel=*/1e-2}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(bool converted, ConvertTritonGemmConfig(
+                                           device_description(), &mlir_context_)
+                                           .Run(module.get()));
+  EXPECT_TRUE(converted);
+  EXPECT_TRUE(RunAndCompareNoHloPasses(
+      std::move(module), ErrorSpec{/*aabs=*/1e-2, /*arel=*/1e-2}));
 }
 
 // TODO(b/393299275): this should just be a fusion test and does not need to be
@@ -1430,8 +1375,8 @@ ENTRY e {
     lhs_contracting_dims={1}, rhs_contracting_dims={0}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
       GmockMatch(m::Fusion(m::Parameter(), m::Parameter())
@@ -1453,8 +1398,8 @@ ENTRY e {
     lhs_contracting_dims={1}, rhs_contracting_dims={0}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
       GmockMatch(m::Fusion(m::Parameter())
@@ -1477,8 +1422,8 @@ ENTRY e {
     lhs_contracting_dims={1}, rhs_contracting_dims={0}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   EXPECT_THAT(
       GetNonBitcastRoot(module->entry_computation()),
       GmockMatch(m::Fusion(m::Parameter(), m::Parameter())
@@ -1499,8 +1444,8 @@ ENTRY e {
   ROOT d = f16[60,120] dot(c0, r1),
     lhs_contracting_dims={1}, rhs_contracting_dims={0}
 })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   EXPECT_THAT(
       GetNonBitcastRoot(module->entry_computation()),
       GmockMatch(m::Fusion(m::Parameter(), m::Constant())
@@ -1525,7 +1470,7 @@ ENTRY e {
 })";
 
   MatchOptimizedHlo(kHloText, R"(
-; CHECK: gemm_fusion_dot
+; CHECK: gemm_fusion_d
 ; CHECK: dot(
 ; CHECK: bf16[] constant(0.123)
 ; CHECK: ROOT
@@ -1553,8 +1498,8 @@ e {
     lhs_contracting_dims={1}, rhs_contracting_dims={0}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   EXPECT_THAT(
       GetNonBitcastRoot(module->entry_computation()),
       GmockMatch(m::Fusion(m::Parameter(), m::Parameter(), m::Parameter(),
@@ -1580,8 +1525,8 @@ ENTRY e {
   ROOT r = f32[7,16] sine(d)
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
       GmockMatch(m::Fusion(m::Parameter(), m::Parameter())
@@ -1601,8 +1546,8 @@ ENTRY e {
     lhs_contracting_dims={0}, rhs_contracting_dims={1}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
       GmockMatch(m::Fusion(m::Parameter(), m::Parameter())
@@ -1623,8 +1568,8 @@ ENTRY e {
     lhs_contracting_dims={1}, rhs_contracting_dims={0}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   EXPECT_THAT(
       GetNonBitcastRoot(module->entry_computation()),
       GmockMatch(m::Fusion(m::Parameter(), m::Parameter())
@@ -1648,8 +1593,8 @@ ENTRY e {
     lhs_contracting_dims={1}, rhs_contracting_dims={0}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
       GmockMatch(m::Fusion(m::Parameter(), m::Parameter())
@@ -1672,8 +1617,8 @@ ENTRY e {
     rhs_batch_dims={2}, rhs_contracting_dims={1}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
       GmockMatch(m::Fusion(m::Parameter(), m::Parameter())
@@ -1723,8 +1668,8 @@ ENTRY e {
   ROOT r = f16[54,22] convert(d)
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
       GmockMatch(m::Fusion(m::Parameter(), m::Parameter())
@@ -1750,17 +1695,19 @@ ENTRY e {
   ROOT r = bf16[350,690]{1,0} multiply(p2, dot.21)
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   const HloInstruction* instr = module->entry_computation()->root_instruction();
   if (!instr->IsCustomFusion()) {
     instr = instr->operand(0);
     ASSERT_TRUE(instr->IsCustomFusion());
   }
-  EXPECT_THAT(
-      instr,
-      GmockMatch(m::Fusion(m::Parameter(), m::Parameter(), m::Parameter())
-                     .WithFusionKind(HloInstruction::FusionKind::kCustom)));
+  EXPECT_THAT(instr, GmockMatch(m::Fusion().WithNumOperands(3).WithFusionKind(
+                         HloInstruction::FusionKind::kCustom)));
+  // Layout-only bitcasts of parameters may be hoisted out of the fusion.
+  EXPECT_THAT(instr->operands(), ::testing::Each(::testing::AnyOf(
+                                     GmockMatch(m::Parameter()),
+                                     GmockMatch(m::Bitcast(m::Parameter())))));
 
   EXPECT_TRUE(RunAndCompare(kHloText, ErrorSpec{/*aabs=*/2e-2, /*arel=*/2e-2}));
 }
@@ -1786,8 +1733,8 @@ ENTRY e {
   ROOT multiply.8808 = bf16[350,690]{1,0} multiply(neg.484, p2)
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   const HloInstruction* instr = module->entry_computation()->root_instruction();
   if (!instr->IsCustomFusion()) {
     instr = instr->operand(0);
@@ -1821,14 +1768,15 @@ ENTRY e {
   ROOT t1 = bf16[5,42,200,15] transpose(r1), dimensions={0,3,1,2}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   const HloInstruction* root = module->entry_computation()->root_instruction();
   EXPECT_THAT(
       root,
       GmockMatch(
-          m::Fusion(m::Fusion(m::Parameter(), m::Parameter())
-                        .WithFusionKind(HloInstruction::FusionKind::kCustom))
+          m::Fusion(m::Bitcast(m::Fusion(m::Parameter(), m::Parameter())
+                                   .WithFusionKind(
+                                       HloInstruction::FusionKind::kCustom)))
               .WithFusionKind(HloInstruction::FusionKind::kInput)));
 
   const HloFusionInstruction* root_fusion = Cast<HloFusionInstruction>(root);
@@ -1865,8 +1813,8 @@ ENTRY e {
   ROOT t1 = bf16[5,42,20,150] transpose(r1), dimensions={0,3,1,2}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
       GmockMatch(m::Fusion(m::Parameter(), m::Parameter())
@@ -1890,8 +1838,8 @@ ENTRY e {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
 
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
@@ -1900,9 +1848,7 @@ ENTRY e {
                      .WithFusionKind(HloInstruction::FusionKind::kCustom)));
 }
 
-// TODO(b/393299275): This test name might be a bit misleading, since the dot is
-// given a non-contracting dimension by the time it gets passed down to the
-// Triton emitter. This should probably be a fusion test.
+// TODO(b/393299275): This should probably be a fusion test.
 // TODO(b/353484968): Tests that don't run RunAndCompareNoHloPasses should be
 // moved to deviceless test file.
 TEST_F(TritonGemmTest, LowerDotWithLhsWithoutNonContractingDimThroughTriton) {
@@ -1913,8 +1859,8 @@ ENTRY e {
   ROOT dot = f32[1,250000] dot(parameter_0, parameter_1), lhs_batch_dims={0},
     lhs_contracting_dims={1}, rhs_batch_dims={0}, rhs_contracting_dims={1}
 })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
 
   EXPECT_THAT(
       GetNonBitcastRoot(module->entry_computation()),
@@ -1923,9 +1869,7 @@ ENTRY e {
               .WithFusionKind(HloInstruction::FusionKind::kCustom)));
 }
 
-// TODO(b/393299275): This test name might be a bit misleading, since the dot is
-// given a non-contracting dimension by the time it gets passed down to the
-// Triton emitter. This should probably be a fusion test.
+// TODO(b/393299275): This should probably be a fusion test.
 // TODO(b/353484968): Tests that don't run RunAndCompareNoHloPasses should be
 // moved to deviceless test file.
 TEST_F(TritonGemmTest, LowerDotWithRhsWithoutNonContractingDimThroughTriton) {
@@ -1936,8 +1880,8 @@ ENTRY e {
   ROOT dot = f32[1,250000] dot(parameter_0, parameter_1), lhs_batch_dims={0},
     lhs_contracting_dims={1}, rhs_batch_dims={0}, rhs_contracting_dims={1}
 })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                          GetOptimizedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       GetOptimizedModule(kHloText));
 
   EXPECT_THAT(
       GetNonBitcastRoot(module->entry_computation()),
@@ -1984,17 +1928,64 @@ ENTRY e {
                          "num_ctas":1}}}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(
-      ModuleAndNestedFusionMetadata test_module_and_metadata,
-      GetModuleAndNestedFusionMetadata(kHloText));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata test_module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloText));
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
-                          ParseAndReturnVerifiedModule(kHloTextRef));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
+                       ParseAndReturnVerifiedModule(kHloTextRef));
 
   EXPECT_TRUE(RunAndCompareTwoModules(
       std::move(ref_module), std::move(test_module_and_metadata.module),
       ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3},
       /*run_hlo_passes=*/false));
+}
+
+TEST_F(CompareTest, LhsWithoutNonContractingDimension) {
+  constexpr absl::string_view kHloText = R"(
+triton_dot {
+  p0 = f32[200] parameter(0)
+  p1 = f32[200,300] parameter(1)
+  ROOT dot = f32[300] dot(p0, p1),
+    lhs_contracting_dims={0}, rhs_contracting_dims={0}
+}
+
+ENTRY e {
+  p0 = f32[200] parameter(0)
+  p1 = f32[200,300] parameter(1)
+  ROOT _ = f32[300] fusion(p0, p1), kind=kCustom, calls=triton_dot,
+    backend_config={"fusion_backend_config": {kind: "__triton_gemm",
+    triton_gemm_config: {"block_m":16,"block_n":64,"block_k":32,
+                         "num_stages":1,"num_warps":4,"num_ctas":1}}}
+})";
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloText));
+  EXPECT_TRUE(
+      RunAndCompareNoHloPasses(std::move(module_and_metadata.module),
+                               ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
+}
+
+TEST_F(CompareTest, RhsWithoutNonContractingDimension) {
+  constexpr absl::string_view kHloText = R"(
+triton_dot {
+  p0 = f32[300,200] parameter(0)
+  p1 = f32[200] parameter(1)
+  ROOT dot = f32[300] dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+
+ENTRY e {
+  p0 = f32[300,200] parameter(0)
+  p1 = f32[200] parameter(1)
+  ROOT _ = f32[300] fusion(p0, p1), kind=kCustom, calls=triton_dot,
+    backend_config={"fusion_backend_config": {kind: "__triton_gemm",
+    triton_gemm_config: {"block_m":64,"block_n":16,"block_k":32,
+                         "num_stages":1,"num_warps":4,"num_ctas":1}}}
+})";
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloText));
+  EXPECT_TRUE(
+      RunAndCompareNoHloPasses(std::move(module_and_metadata.module),
+                               ErrorSpec{/*aabs=*/1e-3, /*arel=*/1e-3}));
 }
 
 // TODO(b/353484968, b/393299275): the e2e test path was never really testing
@@ -2044,7 +2035,7 @@ ENTRY e {
                          "num_ctas":1}}}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       ModuleAndNestedFusionMetadata optin_shmem_module_and_metadata,
       GetModuleAndNestedFusionMetadata(kHloTextOptinShmem));
   const HloFusionInstruction* triton_dot_fusion = Cast<HloFusionInstruction>(
@@ -2053,7 +2044,7 @@ ENTRY e {
   llvm::Triple target_triple(nvptx::TargetTriple());
   std::string data_layout(nvptx::DataLayout());
 
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       const auto result,
       TritonWrapper("test_fn", *triton_dot_fusion, GpuComputeCapability(),
                     dev_info,
@@ -2090,7 +2081,7 @@ ENTRY e {
                          "num_ctas":1}}}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       ModuleAndNestedFusionMetadata low_shmem_module_and_metadata,
       GetModuleAndNestedFusionMetadata(kHloTextLowShmem));
 
@@ -2156,12 +2147,11 @@ ENTRY e {
     calls=loop_fusion
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(
-      ModuleAndNestedFusionMetadata test_module_and_metadata,
-      GetModuleAndNestedFusionMetadata(kHloTextTest));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata test_module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloTextTest));
 
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata ref_module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloTextRef));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata ref_module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloTextRef));
 
   EXPECT_TRUE(
       RunAndCompareTwoModules(std::move(ref_module_and_metadata.module),
@@ -2206,11 +2196,11 @@ ENTRY e {
     backend_config={"gemm_backend_config": {"alpha_real":1,"beta":0,"dot_dimension_numbers":{"lhs_contracting_dimensions":["0"],"rhs_contracting_dimensions":["1"],"lhs_batch_dimensions":[],"rhs_batch_dimensions":[]},"alpha_imag":0,"precision_config":{"operand_precision":["DEFAULT","DEFAULT"]},"epilogue":"DEFAULT"}}
   ROOT get-tuple-element = f32[63,92]{1,0} get-tuple-element((f32[63,92]{1,0}, s8[0]{0}) gemm), index=0
 })";
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloTextTest));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloTextTest));
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
-                          ParseAndReturnVerifiedModule(kHloTextRef));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
+                       ParseAndReturnVerifiedModule(kHloTextRef));
 
   EXPECT_TRUE(RunAndCompareTwoModules(std::move(ref_module),
                                       std::move(module_and_metadata.module),
@@ -2255,11 +2245,11 @@ ENTRY triton_gemm___computation {
   ROOT get-tuple-element = f32[11,45]{1,0} get-tuple-element((f32[11,45]{1,0}, s8[0]{0}) gemm), index=0
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloTextTest));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloTextTest));
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
-                          ParseAndReturnVerifiedModule(kHloTextRef));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
+                       ParseAndReturnVerifiedModule(kHloTextRef));
 
   EXPECT_TRUE(RunAndCompareTwoModules(std::move(ref_module),
                                       std::move(module_and_metadata.module),
@@ -2379,11 +2369,11 @@ ENTRY e {
   ROOT get-tuple-element = f32[32,57]{0,1} get-tuple-element((f32[32,57]{0,1}, s8[0]{0}) gemm), index=0
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloTextTest));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloTextTest));
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
-                          ParseAndReturnVerifiedModule(kHloTextRef));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
+                       ParseAndReturnVerifiedModule(kHloTextRef));
 
   EXPECT_TRUE(RunAndCompareTwoModules(std::move(ref_module),
                                       std::move(module_and_metadata.module),
@@ -2421,8 +2411,8 @@ ENTRY e {
                                           "num_ctas":"1"}}}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloTextTest));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloTextTest));
 
   const std::string kHloTextRef = R"(
 HloModule m, is_scheduled=true
@@ -2449,8 +2439,8 @@ ENTRY e {
   ROOT get-tuple-element = bf16[92,63]{1,0} get-tuple-element((bf16[92,63]{1,0}, s8[0]{0}) gemm), index=0
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
-                          ParseAndReturnVerifiedModule(kHloTextRef));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
+                       ParseAndReturnVerifiedModule(kHloTextRef));
 
   EXPECT_TRUE(RunAndCompareTwoModules(std::move(ref_module),
                                       std::move(module_and_metadata.module),
@@ -2495,8 +2485,8 @@ ENTRY e {
                          "num_ctas":"1"}}}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloTextTest));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloTextTest));
 
   const std::string kHloTextRef = R"(
 ENTRY e {
@@ -2518,8 +2508,8 @@ ENTRY e {
     lhs_contracting_dims={1}, rhs_contracting_dims={0}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
-                          ParseAndReturnVerifiedModule(kHloTextRef));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
+                       ParseAndReturnVerifiedModule(kHloTextRef));
 
   EXPECT_TRUE(RunAndCompareTwoModules(std::move(ref_module),
                                       std::move(module_and_metadata.module),
@@ -2532,22 +2522,19 @@ TEST_F(TritonTest, UseTF32For8BitOrLessWithF32) {
 HloModule t
 
 triton_dot {
-  parameter_0 = s32[11,24]{1,0} parameter(0)
-  broadcast = s32[11,24,128]{2,1,0} broadcast(parameter_0),
-  dimensions={0,1}
-  parameter_1 = s32[11,24,128]{2,1,0} parameter(1)
-  compare = pred[11,24,128]{2,1,0} compare(broadcast, parameter_1),
-      direction=EQ
-  bitcast = pred[264,128]{1,0} bitcast(compare)
-  convert = f32[264,128]{1,0} convert(bitcast)
+  parameter_0 = s32[264]{0} parameter(0)
+  broadcast = s32[264,128]{1,0} broadcast(parameter_0), dimensions={0}
+  parameter_1 = s32[264,128]{1,0} parameter(1)
+  compare = pred[264,128]{1,0} compare(broadcast, parameter_1), direction=EQ
+  convert = f32[264,128]{1,0} convert(compare)
   parameter_2 = f32[128,8]{1,0} parameter(2)
   ROOT dot = f32[264,8]{1,0} dot(convert, parameter_2),
       lhs_contracting_dims={1}, rhs_contracting_dims={0}
 }
 
 ENTRY e {
-  p0 = s32[11,24]{1,0} parameter(0)
-  p1 = s32[11,24,128]{2,1,0} parameter(1)
+  p0 = s32[264]{0} parameter(0)
+  p1 = s32[264,128]{1,0} parameter(1)
   p2 = f32[128,8]{1,0} parameter(2)
   ROOT _ = f32[264,8] fusion(p0, p1, p2), kind=kCustom, calls=triton_dot,
     backend_config={"fusion_backend_config": {kind: "__triton_gemm",
@@ -2556,9 +2543,9 @@ ENTRY e {
          "num_stages":1,"num_warps":4,
          "num_ctas":1}}}
 })";
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloText));
-  TF_ASSERT_OK(
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloText));
+  ASSERT_OK(
       CreateTritonIrAndFileCheck(*module_and_metadata.computation,
                                  module_and_metadata.block_level_parameters,
                                  R"(
@@ -2593,8 +2580,8 @@ ENTRY e {
                          "num_ctas":1}}}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloText));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloText));
   EXPECT_TRUE(Run(std::move(module_and_metadata.module),
                   /*run_hlo_passes=*/false));
 }
@@ -2621,8 +2608,8 @@ ENTRY e {
                          "num_ctas":1}}}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloText));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloText));
   EXPECT_TRUE(Run(std::move(module_and_metadata.module),
                   /*run_hlo_passes=*/false));
 }
@@ -2652,8 +2639,8 @@ ENTRY e {
                          "num_ctas":1}}}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloText));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloText));
   EXPECT_TRUE(Run(std::move(module_and_metadata.module),
                   /*run_hlo_passes=*/false));
 }
@@ -2663,8 +2650,8 @@ TEST_F(TritonGemmTest, MixedF8DotExecutesCorrectly) {
     GTEST_SKIP() << "Requires a Hopper+ GPU";
   }
 
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(R"(
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(R"(
 triton_dot {
   p0 = f8e5m2[32,32] parameter(0)
   p1 = f8e4m3fn[32,32] parameter(1)
@@ -2682,8 +2669,8 @@ e {
                          "num_ctas":1}}}
 })"));
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
-                          ParseAndReturnVerifiedModule(R"(
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> ref_module,
+                       ParseAndReturnVerifiedModule(R"(
 e {
   p0 = f8e5m2[32,32] parameter(0)
   p0c = f16[32,32] convert(p0)
@@ -2724,8 +2711,8 @@ ENTRY e {
                          "num_ctas":1}}}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloText));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloText));
   EXPECT_TRUE(Run(std::move(module_and_metadata.module),
                   /*run_hlo_passes=*/false));
 }
@@ -2756,8 +2743,8 @@ ENTRY e {
          "num_ctas":1}}}
 })";
 
-  TF_ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
-                          GetModuleAndNestedFusionMetadata(kHloText));
+  ASSERT_OK_AND_ASSIGN(ModuleAndNestedFusionMetadata module_and_metadata,
+                       GetModuleAndNestedFusionMetadata(kHloText));
 
   CompileAndOptionallyVerifyPtx(std::move(module_and_metadata.module), R"(
 CHECK: wgmma.mma_async.sync.aligned.m64n16k16.f32.bf16.bf16
@@ -2779,8 +2766,8 @@ ENTRY e {
   ROOT _ = f16[30,30] dot(p0, cp1),
     lhs_contracting_dims={0}, rhs_contracting_dims={1}
 })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> verified_module,
-                          ParseAndReturnVerifiedModule(kHloText));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> verified_module,
+                       ParseAndReturnVerifiedModule(kHloText));
   DebugOptions debug_options = verified_module->config().debug_options();
   debug_options.set_xla_gpu_autotune_level(0);
   verified_module->mutable_config().set_debug_options(debug_options);

@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/pjrt/distributed/coordination/key_value_store.h"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
@@ -227,6 +228,110 @@ TEST(KeyValueStore, IncrementByWithInvalidValueFails) {
   ASSERT_OK(store.Put("foo", "invalid", /*allow_overwrite=*/true));
   EXPECT_THAT(store.IncrementBy("foo", 2),
               StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST(KeyValueStore, IncrementByInt64Succeeds) {
+  KeyValueStore store;
+  EXPECT_THAT(store.IncrementBy("foo", int64_t{1} << 32),
+              IsOkAndHolds("4294967296"));
+  EXPECT_THAT(store.IncrementBy("foo", 1), IsOkAndHolds("4294967297"));
+}
+
+TEST(KeyValueStore, IncrementByOverflowFails) {
+  KeyValueStore store;
+  ASSERT_OK(store.Put("pos", "9223372036854775807", /*allow_overwrite=*/true));
+  EXPECT_THAT(store.IncrementBy("pos", 1),
+              StatusIs(absl::StatusCode::kOutOfRange));
+  ASSERT_OK(store.Put("neg", "-9223372036854775808", /*allow_overwrite=*/true));
+  EXPECT_THAT(store.IncrementBy("neg", -1),
+              StatusIs(absl::StatusCode::kOutOfRange));
+}
+
+TEST(KeyValueStore, NormalizeKey) {
+  EXPECT_EQ(KeyValueStore::NormalizeKey("foo"), "foo");
+  EXPECT_EQ(KeyValueStore::NormalizeKey("/foo/bar/"), "foo/bar");
+  EXPECT_EQ(KeyValueStore::NormalizeKey("/a/b/c/"), "a/b/c");
+  EXPECT_EQ(KeyValueStore::NormalizeKey("/"), "");
+}
+
+TEST(KeyValueStore, CallbackInvokedWithoutMutexOnAddCallbackForKey) {
+  KeyValueStore store;
+  ASSERT_OK(store.Put("foo", "bar", /*allow_overwrite=*/true));
+
+  bool nested_callback_called = false;
+  store.AddCallbackForKey(
+      "foo", [&](const absl::StatusOr<absl::string_view>& s) {
+        ASSERT_THAT(s, IsOkAndHolds("bar"));
+        // Re-entrant calls should not deadlock.
+        EXPECT_THAT(store.Get("foo"), Optional(Eq("bar")));
+        ASSERT_OK(store.Put("nested", "value", /*allow_overwrite=*/true));
+        store.Delete("foo");
+        store.AddCallbackForKey(
+            "nested", [&](const absl::StatusOr<absl::string_view>& s2) {
+              ASSERT_THAT(s2, IsOkAndHolds("value"));
+              nested_callback_called = true;
+            });
+      });
+
+  EXPECT_TRUE(nested_callback_called);
+  EXPECT_EQ(store.Get("foo"), std::nullopt);
+  EXPECT_THAT(store.Get("nested"), Optional(Eq("value")));
+}
+
+TEST(KeyValueStore, CallbackInvokedWithoutMutexOnPut) {
+  KeyValueStore store;
+  bool callback_called = false;
+
+  store.AddCallbackForKey(
+      "foo", [&](const absl::StatusOr<absl::string_view>& s) {
+        ASSERT_THAT(s, IsOkAndHolds("bar"));
+        // Re-entrant calls inside callback triggered by Put should not
+        // deadlock.
+        EXPECT_THAT(store.Get("foo"), Optional(Eq("bar")));
+        ASSERT_OK(store.Put("nested", "val", /*allow_overwrite=*/true));
+        store.Delete("foo");
+        callback_called = true;
+      });
+
+  ASSERT_OK(store.Put("foo", "bar", /*allow_overwrite=*/true));
+  EXPECT_TRUE(callback_called);
+  EXPECT_EQ(store.Get("foo"), std::nullopt);
+  EXPECT_THAT(store.Get("nested"), Optional(Eq("val")));
+}
+
+TEST(KeyValueStore, CallbackInvokedWithoutMutexOnIncrementBy) {
+  KeyValueStore store;
+  bool callback_called = false;
+
+  store.AddCallbackForKey(
+      "counter", [&](const absl::StatusOr<absl::string_view>& s) {
+        ASSERT_THAT(s, IsOkAndHolds("15"));
+        // Re-entrant calls inside callback triggered by IncrementBy should not
+        // deadlock.
+        EXPECT_THAT(store.Get("counter"), Optional(Eq("15")));
+        ASSERT_OK(store.Put("other", "done", /*allow_overwrite=*/true));
+        callback_called = true;
+      });
+
+  EXPECT_THAT(store.IncrementBy("counter", 15), IsOkAndHolds("15"));
+  EXPECT_TRUE(callback_called);
+  EXPECT_THAT(store.Get("other"), Optional(Eq("done")));
+}
+
+TEST(KeyValueStore, CallbackCanDeleteKeyWithoutDeadlock) {
+  KeyValueStore store;
+  ASSERT_OK(store.Put("foo", "bar", /*allow_overwrite=*/true));
+
+  bool callback_called = false;
+  store.AddCallbackForKey("foo",
+                          [&](const absl::StatusOr<absl::string_view>& s) {
+                            ASSERT_THAT(s, IsOkAndHolds("bar"));
+                            store.Delete("foo");
+                            callback_called = true;
+                          });
+
+  EXPECT_TRUE(callback_called);
+  EXPECT_EQ(store.Get("foo"), std::nullopt);
 }
 
 }  // namespace

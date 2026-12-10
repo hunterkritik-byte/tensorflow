@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
@@ -30,12 +31,12 @@
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/pjrt_device_description.h"
 #include "xla/pjrt/pjrt_layout.h"
@@ -45,9 +46,11 @@
 #include "xla/python/ifrt/attribute_map.h"
 #include "xla/python/ifrt/basic_device_list.h"
 #include "xla/python/ifrt/client.h"
+#include "xla/python/ifrt/client_impl_util.h"
 #include "xla/python/ifrt/device.h"
 #include "xla/python/ifrt/device_list.h"
 #include "xla/python/ifrt/dtype.h"
+#include "xla/python/ifrt/executable.h"
 #include "xla/python/ifrt/layout.h"
 #include "xla/python/ifrt/memory.h"
 #include "xla/python/ifrt/remap_plan.h"
@@ -57,6 +60,7 @@
 #include "xla/python/ifrt/value.h"
 #include "xla/python/ifrt_proxy/client/array.h"
 #include "xla/python/ifrt_proxy/client/device.h"
+#include "xla/python/ifrt_proxy/client/executable.h"
 #include "xla/python/ifrt_proxy/client/memory.h"
 #include "xla/python/ifrt_proxy/client/rpc_helper.h"
 #include "xla/python/ifrt_proxy/common/ifrt_service.pb.h"
@@ -67,6 +71,7 @@
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/errors.h"
+#include "xla/tsl/platform/status_to_from_proto.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
 #include "tsl/platform/casts.h"
@@ -238,11 +243,11 @@ absl::StatusOr<xla::ifrt::ArrayRef> Client::MakeArrayFromHostBuffer(
     const void* data, DType dtype, Shape shape,
     std::optional<absl::Span<const int64_t>> byte_strides, ShardingRef sharding,
     LayoutRef layout, xla::ifrt::Client::HostBufferSemantics semantics,
-    std::function<void()> on_done_with_host_buffer) {
+    std::shared_ptr<const void> host_buffer_hold) {
   return Array::MakeArrayFromHostBuffer(
       this, rpc_helper_, data, dtype, std::move(shape), std::move(byte_strides),
       std::move(sharding), std::move(layout), semantics,
-      std::move(on_done_with_host_buffer));
+      std::move(host_buffer_hold));
 }
 
 absl::StatusOr<std::vector<xla::ifrt::ArrayRef>>
@@ -257,6 +262,12 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> Client::MakeErrorArrays(
     const absl::Status& error,
     absl::Span<const xla::ifrt::ArraySpec> array_specs) {
   return Array::MakeErrorArrays(this, rpc_helper_, error, array_specs);
+}
+
+absl::StatusOr<std::vector<tsl::Future<>>> Client::CopyArraysToHostBufferShards(
+    absl::Span<CopyArraysToHostBufferShardsSpec> specs,
+    ArrayCopySemantics semantics) {
+  return xla::ifrt::ClientCopyArraysToHostBufferShards(this, specs, semantics);
 }
 
 absl::StatusOr<xla::ifrt::ArrayRef> Client::AssembleArrayFromSingleDeviceArrays(
@@ -299,11 +310,12 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> Client::CopyArrays(
 
   for (int i = 1; i < arrays.size(); ++i) {
     const auto& sharding = arrays[i]->sharding();
-    if (*sharding.devices() != *arrays[0]->sharding().devices() ||
+    if ((devices.has_value() &&
+         *sharding.devices() != *arrays[0]->sharding().devices()) ||
         sharding.memory_kind() != arrays[0]->sharding().memory_kind()) {
       return absl::InvalidArgumentError(
           "CopyArrays only supports arrays with the same device list and "
-          "memory kind");
+          "memory kind when `devices` is specified");
     }
   }
 
@@ -315,11 +327,11 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> Client::CopyArrays(
       req->add_device_ids(device->Id().value());
     }
   }
-  if (memory_kind.has_value()) {
-    // Use an empty string to indicate the default memory kind.
+  if (memory_kind.has_value() &&
+      *memory_kind != arrays[0]->sharding().memory_kind()) {
     // OSS requires explicit string conversion
     // NOLINTNEXTLINE(*-redundant-string-conversions)
-    req->set_memory_kind(std::string(memory_kind->memory_kind().value_or("")));
+    req->set_memory_kind(std::string(memory_kind->value()));
   }
   req->set_copy_semantics(ToArrayCopySemanticsProto(semantics));
 
@@ -332,19 +344,24 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> Client::CopyArrays(
     auto* proxy_array = cast<xla::ifrt::proxy::Array>(arrays[i].get());
     CHECK(proxy_array != nullptr);
     std::shared_ptr<const xla::PjRtLayout> layout;
-    bool force_default_layout = false;
+    bool propagate_layout = true;
     if (memory_kind.has_value() &&
-        memory_kind->memory_kind() == xla::UnpinnedHostMemorySpace::kKind) {
+        memory_kind->value() == xla::UnpinnedHostMemorySpace::kKind) {
       // "unpinned_host" memory only supports the default layout.
-      force_default_layout = true;
-    } else if (devices.has_value() &&
-               (*devices)->devices().front()->PlatformName() ==
-                   xla::CpuPlatformName()) {
-      // "cpu" device only supports the default layout.
-      force_default_layout = true;
+      propagate_layout = false;
+    } else if (devices.has_value()) {
+      absl::string_view src_platform =
+          arrays[i]->sharding().devices()->devices().front()->PlatformName();
+      absl::string_view dst_platform =
+          (*devices)->devices().front()->PlatformName();
+      if (src_platform != dst_platform) {
+        // Do not propagate the source layout if the device platforms differ
+        // (e.g. CPU -> TPU or TPU -> CPU).
+        propagate_layout = false;
+      }
     }
-    if (!force_default_layout) {
-      ABSL_ASSIGN_OR_RETURN(layout, proxy_array->pjrt_layout());
+    if (propagate_layout) {
+      layout = proxy_array->pjrt_layout();
     }
     uint64_t result_handle = rpc_helper_->NextHandle();
     new_arrays.push_back(
@@ -374,8 +391,40 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> Client::BitcastArrays(
 
 tsl::Future<std::vector<uint64_t>> Client::HashValues(
     absl::Span<const ValueRef> values, HashMode mode) {
-  return absl::UnimplementedError(
-      "HashValues is not implemented in IFRT Proxy.");
+  tsl::profiler::TraceMe traceme_ifrt_entrypoint([n_values = values.size()]() {
+    return tsl::profiler::TraceMeEncode("IfrtProxyEntrypointHashValues",
+                                        {{"n_values", n_values}});
+  });
+  if (rpc_helper_->protocol_version() < protocol_version::kClientHashValues) {
+    return absl::UnimplementedError(
+        absl::StrCat("HashValues requires protocol version ",
+                     protocol_version::kClientHashValues,
+                     ", but the server has ", rpc_helper_->protocol_version()));
+  }
+  if (values.empty()) {
+    return std::vector<uint64_t>();
+  }
+
+  auto req = std::make_unique<HashValuesRequest>();
+  req->set_hash_mode(ToHashModeProto(mode));
+  for (const ValueRef& value : values) {
+    // TODO(b/261991179): Support other Value types.
+    auto* proxy_array = dyn_cast<xla::ifrt::proxy::Array>(value.get());
+    if (proxy_array == nullptr) {
+      return absl::InvalidArgumentError(
+          "HashValues only supports values that are instances of "
+          "xla::ifrt::proxy::Array");
+    }
+    ABSL_ASSIGN_OR_RETURN(ArrayHandle handle,
+                     proxy_array->GetHandle(ArrayCopySemantics::kAlwaysCopy));
+    req->add_value_handles(handle.handle);
+  }
+
+  return rpc_helper_->HashValues(std::move(req))
+      .Map([](const std::shared_ptr<HashValuesResponse>& response) {
+        return std::vector<uint64_t>(response->hashes().begin(),
+                                     response->hashes().end());
+      });
 }
 
 absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> Client::ReshardArrays(
@@ -385,6 +434,9 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> Client::ReshardArrays(
     return absl::InvalidArgumentError(absl::StrCat(
         "ReshardArrays requires arrays and specs to have same size, but got ",
         arrays.size(), " vs ", specs.size()));
+  }
+  for (const auto& spec : specs) {
+    ABSL_RETURN_IF_ERROR(rpc_helper_->CheckBytesDTypeVersion(spec.dtype));
   }
 
   auto req = std::make_unique<ReshardArraysRequest>();
@@ -454,6 +506,32 @@ tsl::Future<> Client::DeleteValues(absl::Span<xla::ifrt::ValueRef> values) {
   return tsl::JoinFutures(futures);
 }
 
+void Client::CancelExecution(
+    xla::ifrt::LoadedExecutable::CancellationHandle cancellation_handle,
+    absl::Status error) {
+  tsl::profiler::TraceMe traceme_ifrt_entrypoint(
+      "IfrtProxyEntrypointCancelExecution");
+  CHECK(!error.ok());
+  if (rpc_helper_->protocol_version() < protocol_version::kCancelExecution) {
+    return;
+  }
+  auto* proxy_handle =
+      dynamic_cast<proxy::CancellationHandle*>(cancellation_handle.get());
+  if (proxy_handle == nullptr) {
+    return;
+  }
+  auto req = std::make_unique<CancelExecutionRequest>();
+  req->set_cancellation_handle(proxy_handle->handle());
+  *req->mutable_error() = tsl::StatusToProto(error);
+  rpc_helper_->CancelExecution(std::move(req))
+      .OnReady([](absl::StatusOr<std::shared_ptr<CancelExecutionResponse>>
+                      response) {
+        if (!response.ok()) {
+          LOG(ERROR) << "Failed to cancel execution: " << response.status();
+        }
+      });
+}
+
 absl::Span<xla::ifrt::Device* const> Client::GetAllDevices() const {
   return all_device_ptrs_;
 }
@@ -477,17 +555,18 @@ absl::StatusOr<DeviceAssignment> Client::GetDefaultDeviceAssignment(
 }
 
 absl::StatusOr<xla::ifrt::DeviceListRef> Client::MakeDeviceList(
-    absl::Span<xla::ifrt::Device* const> devices) const {
+    absl::Span<xla::ifrt::Device* absl_nonnull const> devices) const {
   return xla::ifrt::BasicDeviceList::Create(devices);
 }
 
 absl::StatusOr<std::shared_ptr<const xla::PjRtLayout>>
 Client::GetDefaultPjRtLayout(xla::ifrt::DType dtype,
                              absl::Span<const int64_t> dims,
-                             xla::ifrt::Device* device,
+                             xla::ifrt::Device* absl_nonnull device,
                              xla::ifrt::MemoryKind memory_kind) const {
   tsl::profiler::TraceMe traceme_ifrt_entrypoint(
       "IfrtProxyEntrypointGetDefaultLayout");
+  ABSL_RETURN_IF_ERROR(rpc_helper_->CheckBytesDTypeVersion(dtype));
   auto req = std::make_unique<GetDefaultLayoutRequest>();
 
   LayoutKey key{/*dtype=*/dtype,
@@ -509,8 +588,10 @@ Client::GetDefaultPjRtLayout(xla::ifrt::DType dtype,
   }
   req->set_device_id(device->Id().value());
   // OSS requires explicit string conversion
-  // NOLINTNEXTLINE(*-redundant-string-conversions)
-  req->set_memory_kind(std::string(memory_kind.memory_kind().value_or("")));
+  if (!memory_kind.is_default()) {
+    // NOLINTNEXTLINE(*-redundant-string-conversions)
+    req->set_memory_kind(std::string(memory_kind.value()));
+  }
 
   auto future = rpc_helper_->GetDefaultLayout(std::move(req));
   ABSL_ASSIGN_OR_RETURN(auto response, future.Await());

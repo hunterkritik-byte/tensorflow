@@ -181,9 +181,9 @@ def _gen_kernel_bin_impl(ctx):
             "--arch=%s" % ",".join(ctx.attr.gpu_archs),
             "--input=%s" % ctx.file.mlir_op.path,
             "--output=%s" % gpu_bin.path,
-            "--enable_ftz=%s" % (ctx.attr.data_type == "f32"),
-            "--jit_i64_indexed_for_large_tensors=%s" % ctx.attr.jit_i64_indexed_for_large_tensors,
-            "--jit=%s" % ctx.attr.jit,
+            "--enable_ftz=%s" % ("true" if ctx.attr.data_type == "f32" else "false"),
+            "--jit_i64_indexed_for_large_tensors=%s" % ("true" if ctx.attr.jit_i64_indexed_for_large_tensors else "false"),
+            "--jit=%s" % ("true" if ctx.attr.jit else "false"),
         ],
         use_default_shell_env = True,
         mnemonic = "compile",
@@ -394,7 +394,7 @@ def _gen_kernel_library(
             )
 
             # We have to use a sh_test instead of build_test because it doesn't properly find the dependent targets.
-            gpu_arch_option = "sm_70,compute_75" if cuda_gpu_architectures() else ",".join(rocm_gpu_architectures())
+            gpu_arch_option = "sm_80,compute_80" if cuda_gpu_architectures() else ",".join(rocm_gpu_architectures())
             test_args = [
                 "$(location //tensorflow/compiler/mlir/tools/kernel_gen:hlo_to_kernel)",
                 "$(location {op}_{name}_{platform}_{type}_{output_type}.mlir)".format(
@@ -406,8 +406,8 @@ def _gen_kernel_library(
                 ),
                 "--arch={}".format(gpu_arch_option),
                 "--tile_sizes=%s" % typed_tile_size,
-                "--jit_i64_indexed_for_large_tensors=%s" % jit_i64_indexed_for_large_tensors,
-                "--enable_ftz=%s" % (type == "f32"),
+                "--jit_i64_indexed_for_large_tensors=%s" % ("true" if jit_i64_indexed_for_large_tensors else "false"),
+                "--enable_ftz=%s" % ("true" if type == "f32" else "false"),
             ]
             if typed_unroll_factors:
                 test_args.append("--unroll_factors=%s" % typed_unroll_factors)

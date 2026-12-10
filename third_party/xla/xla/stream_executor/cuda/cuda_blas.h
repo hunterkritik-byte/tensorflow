@@ -79,7 +79,7 @@ class CUDABlas : public blas::BlasSupport {
   //                     (true) or device (false).
   // args:               Arguments of cuBLAS function.
   template <typename FuncT, typename... Args>
-  absl::Status DoBlasInternalImpl(FuncT cublas_func, Stream *stream,
+  absl::Status DoBlasInternalImpl(FuncT cublas_func, Stream* stream,
                                   bool pointer_mode_host,
                                   cublasMath_t math_type, Args... args);
 

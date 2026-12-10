@@ -37,13 +37,13 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/index_util.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -56,10 +56,8 @@ limitations under the License.
 #include "xla/status_macros.h"
 #include "xla/tsl/lib/math/math_util.h"
 #include "xla/tsl/platform/env.h"
-#include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/logging.h"  // IWYU pragma: keep
 #include "xla/tsl/platform/macros.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -120,6 +118,79 @@ void PrintBufferShape(Printer* printer, const Shape& shape) {
   printer->Append(")");
 }
 
+absl::StatusOr<Shape> MakeValidatedShapeImpl(
+    PrimitiveType element_type, absl::Span<const int64_t> dimensions,
+    const std::vector<bool>* dynamic_dimensions,
+    bool populate_default_layout = true) {
+  if (dynamic_dimensions != nullptr &&
+      dynamic_dimensions->size() != dimensions.size()) {
+    return InvalidArgument(
+        "dynamic dimensions size %d did not match number of dimensions %d",
+        dynamic_dimensions->size(), dimensions.size());
+  }
+
+  if (!primitive_util::IsArrayType(element_type)) {
+    if (element_type != TOKEN && element_type != OPAQUE_TYPE) {
+      return InvalidArgument(
+          "Unsupported element type: %s",
+          PrimitiveType_IsValid(element_type)
+              ? PrimitiveType_Name(element_type)
+              : absl::StrCat(static_cast<int>(element_type)));
+    }
+    if (!dimensions.empty()) {
+      return InvalidArgument(
+          "Invalid dimensions size %d for non-array shape of type %s",
+          dimensions.size(), PrimitiveType_Name(element_type));
+    }
+    return Shape(element_type);
+  }
+
+  Shape shape;
+  int64_t dense_shape_size = primitive_util::ByteWidth(element_type);
+
+  // Verify that array-based lookup is consistent with public API.
+  DCHECK_EQ(dense_shape_size, ShapeUtil::ByteSizeOfPrimitiveType(element_type))
+      << element_type;
+
+  shape.set_element_type(element_type);
+  const int ndims = dimensions.size();
+  DimensionVector* minor_to_major = nullptr;
+  if (populate_default_layout) {
+    minor_to_major = shape.mutable_layout()->mutable_minor_to_major();
+    minor_to_major->reserve(ndims);
+  }
+  int64_t static_extent_product = dense_shape_size;
+  bool any_overflows = false;
+  for (int i = 0; i < ndims; i++) {
+    const int64_t d = dimensions[i];
+    const bool is_dynamic = dynamic_dimensions != nullptr
+                                ? (*dynamic_dimensions)[i]
+                                : (d == Shape::kUnboundedSize);
+    if (!Shape::IsValidDimensionSize(d, is_dynamic)) {
+      return InvalidArgument("Invalid dimension size %d, is_dynamic=%s", d,
+                             is_dynamic ? "true" : "false");
+    }
+    if (d != Shape::kUnboundedSize) {
+      bool overflow;
+      std::tie(static_extent_product, overflow) =
+          OverflowSafeMultiply(static_extent_product, d);
+      any_overflows |= overflow;
+    }
+
+    shape.add_dimensions(d, is_dynamic);
+    if (minor_to_major != nullptr) {
+      minor_to_major->push_back(ndims - 1 - i);
+    }
+  }
+
+  if (any_overflows) {
+    return InvalidArgument(
+        "overflow in static extent product: dimensions=[%s].",
+        absl::StrJoin(dimensions, ", "));
+  }
+  return shape;
+}
+
 // Constructs and returns the new shape with the given minor_to_major order in
 // its Layout.
 absl::StatusOr<Shape> MakeValidatedShapeWithLayoutInternal(
@@ -134,13 +205,16 @@ absl::StatusOr<Shape> MakeValidatedShapeWithLayoutInternal(
     return InvalidArgument("Dimensions size is %ld, but layout size is %ld.",
                            dimensions.size(), minor_to_major.size());
   }
-  if (element_type == OPAQUE_TYPE || element_type == TUPLE ||
-      element_type == TOKEN) {
+  if (!primitive_util::IsArrayType(element_type)) {
     return InvalidArgument("Unsupported element type: %s",
-                           PrimitiveType_Name(element_type));
+                           PrimitiveType_IsValid(element_type)
+                               ? PrimitiveType_Name(element_type)
+                               : absl::StrCat(static_cast<int>(element_type)));
   }
   ABSL_ASSIGN_OR_RETURN(Shape shape,
-                   ShapeUtil::MakeValidatedShape(element_type, dimensions));
+                   MakeValidatedShapeImpl(element_type, dimensions,
+                                          /*dynamic_dimensions=*/nullptr,
+                                          /*populate_default_layout=*/false));
   if (element_size_in_bits ==
       ShapeUtil::ByteSizeOfPrimitiveType(element_type) * 8) {
     // Only set element_size_in_bits if it's different from the default value.
@@ -150,7 +224,7 @@ absl::StatusOr<Shape> MakeValidatedShapeWithLayoutInternal(
       minor_to_major, tiles, tail_padding_alignment_in_elements,
       index_primitive_type, pointer_primitive_type, element_size_in_bits,
       memory_space, split_configs, std::move(physical_shape));
-  ABSL_RETURN_IF_ERROR(ShapeUtil::ValidateShape(shape));
+  ABSL_RETURN_IF_ERROR(LayoutUtil::ValidateLayoutInShape(shape));
   return shape;
 }
 
@@ -291,16 +365,6 @@ std::ostream& operator<<(std::ostream& out, const ShapeIndex& shape_index) {
   return program_shape;
 }
 
-static std::vector<bool> MakeDynamicDimensions(
-    absl::Span<const int64_t> dimensions) {
-  std::vector<bool> dynamic_dimensions;
-  dynamic_dimensions.reserve(dimensions.size());
-  for (int64_t dimension : dimensions) {
-    dynamic_dimensions.push_back(dimension == Shape::kUnboundedSize);
-  }
-  return dynamic_dimensions;
-}
-
 /* static */ absl::StatusOr<Shape> ShapeUtil::MakeValidatedBufferShape(
     Shape element_shape) {
   TF_RET_CHECK(element_shape.IsArrayExcludingBuffer())
@@ -326,65 +390,14 @@ static std::vector<bool> MakeDynamicDimensions(
 
 /* static */ absl::StatusOr<Shape> ShapeUtil::MakeValidatedShape(
     PrimitiveType element_type, absl::Span<const int64_t> dimensions) {
-  return MakeValidatedShape(element_type, dimensions,
-                            MakeDynamicDimensions(dimensions));
+  return MakeValidatedShapeImpl(element_type, dimensions,
+                                /*dynamic_dimensions=*/nullptr);
 }
 
 /* static */ absl::StatusOr<Shape> ShapeUtil::MakeValidatedShape(
     PrimitiveType element_type, absl::Span<const int64_t> dimensions,
     const std::vector<bool>& dynamic_dimensions) {
-  if (dynamic_dimensions.size() != dimensions.size()) {
-    return InvalidArgument(
-        "dynamic dimensions size %d did not match number of dimensions %d",
-        dynamic_dimensions.size(), dimensions.size());
-  }
-
-  if (!primitive_util::IsArrayType(element_type)) {
-    if (!dimensions.empty()) {
-      return InvalidArgument(
-          "Invalid dimensions size %d for non-array shape of type %s",
-          dimensions.size(), PrimitiveType_Name(element_type));
-    }
-    return Shape(element_type);
-  }
-
-  Shape shape;
-  int64_t dense_shape_size = primitive_util::ByteWidth(element_type);
-
-  // Verify that array-based lookup is consistent with public API.
-  DCHECK_EQ(dense_shape_size, ByteSizeOfPrimitiveType(element_type))
-      << element_type;
-
-  shape.set_element_type(element_type);
-  const int ndims = dimensions.size();
-  auto layout = shape.mutable_layout();
-  auto* minor_to_major = layout->mutable_minor_to_major();
-  int64_t static_extent_product = dense_shape_size;
-  bool any_overflows = false;
-  for (int i = 0; i < ndims; i++) {
-    const int64_t d = dimensions[i];
-    const bool is_dynamic = dynamic_dimensions[i];
-    if (!Shape::IsValidDimensionSize(d, is_dynamic)) {
-      return InvalidArgument("Invalid dimension size %d, is_dynamic=%s", d,
-                             is_dynamic ? "true" : "false");
-    }
-    if (d != Shape::kUnboundedSize) {
-      bool overflow;
-      std::tie(static_extent_product, overflow) =
-          OverflowSafeMultiply(static_extent_product, d);
-      any_overflows |= overflow;
-    }
-
-    shape.add_dimensions(d, is_dynamic);
-    minor_to_major->push_back(ndims - 1 - i);
-  }
-
-  if (any_overflows) {
-    return InvalidArgument(
-        "overflow in static extent product: dimensions=[%s].",
-        absl::StrJoin(dimensions, ", "));
-  }
-  return shape;
+  return MakeValidatedShapeImpl(element_type, dimensions, &dynamic_dimensions);
 }
 
 /* static */ absl::StatusOr<Shape> ShapeUtil::MakeValidatedShapeWithDenseLayout(
@@ -414,38 +427,16 @@ ShapeUtil::MakeValidatedShapeWithSparseLayout(
       /*split_configs=*/{}, /*physical_shape=*/std::nullopt);
 }
 
-/* static */ Shape ShapeUtil::MoveDimToMajor(const Shape& shape, int64_t dim) {
-  if (shape.IsTuple()) {
-    std::vector<Shape> result_shapes;
-    result_shapes.reserve(shape.tuple_shapes().size());
-    for (const Shape& s : shape.tuple_shapes()) {
-      result_shapes.push_back(MoveDimToMajor(s, dim));
-    }
-    return ShapeUtil::MakeTupleShape(result_shapes);
-  }
-
-  Shape ret = shape;
-  if (!ret.has_layout()) {
-    LayoutUtil::SetToDefaultLayout(&ret);
-  }
-  *ret.mutable_layout() = LayoutUtil::MoveDimToMajor(ret.layout(), dim);
-  DimensionVector minor_to_major;
-  for (int64_t d : LayoutUtil::MinorToMajor(ret)) {
-    if (d != dim) {
-      minor_to_major.push_back(d);
-    }
-  }
-  minor_to_major.push_back(dim);
-  *ret.mutable_layout() = LayoutUtil::MakeLayout(minor_to_major);
-  return ret;
-}
-
 /* static */ absl::StatusOr<Shape>
 ShapeUtil::MakeValidatedShapeWithDescendingLayout(
     PrimitiveType element_type, absl::Span<const int64_t> dimensions) {
-  std::vector<int64_t> layout(dimensions.size());
-  std::iota(layout.rbegin(), layout.rend(), static_cast<int64_t>(0));
-  return MakeValidatedShapeWithDenseLayout(element_type, dimensions, layout);
+  if (!primitive_util::IsArrayType(element_type)) {
+    return InvalidArgument("Unsupported element type: %s",
+                           PrimitiveType_IsValid(element_type)
+                               ? PrimitiveType_Name(element_type)
+                               : absl::StrCat(static_cast<int>(element_type)));
+  }
+  return MakeValidatedShape(element_type, dimensions);
 }
 
 /* static */ absl::StatusOr<Shape>
@@ -728,8 +719,12 @@ Shape ShapeUtil::PrependMajorDimension(int64_t bound, Shape shape) {
 }
 
 /* static */ int64_t ShapeUtil::SubshapeCount(const Shape& shape) {
-  int64_t n = 0;
-  ForEachSubshape(shape, [&](const Shape&, const ShapeIndex&) { ++n; });
+  int64_t n = 1;
+  if (shape.IsTuple()) {
+    for (const Shape& subshape : shape.tuple_shapes()) {
+      n += SubshapeCount(subshape);
+    }
+  }
   return n;
 }
 
@@ -1031,18 +1026,24 @@ Shape ShapeUtil::PrependMajorDimension(int64_t bound, Shape shape) {
 
 /* static */ int64_t ShapeUtil::ByteSizeOfElements(const Shape& shape) {
   DCHECK_OK(ValidateShapeWithOptionalLayout(shape));
-  int64_t allocated_element_count;
-
   CHECK(shape.IsArray()) << shape.ToString();
-  allocated_element_count = ElementsIn(shape);
+  auto [element_count, count_overflow] =
+      ExtentProduct</*kBoundedDynamicOk=*/false>(shape);
+  CHECK(!count_overflow);
 
   if (shape.has_layout() && shape.layout().element_size_in_bits() != 0) {
-    const int64_t num_bits =
-        allocated_element_count * shape.layout().element_size_in_bits();
+    int64_t element_size_in_bits = shape.layout().element_size_in_bits();
+    auto [num_bits, overflow] =
+        OverflowSafeMultiply(element_count, element_size_in_bits);
+    CHECK(!overflow);
     return CeilOfRatio<int64_t>(num_bits, CHAR_BIT);
   }
-  return allocated_element_count *
-         ByteSizeOfPrimitiveType(shape.element_type());
+
+  int64_t byte_width = ByteSizeOfPrimitiveType(shape.element_type());
+  auto [total_bytes, overflow] =
+      OverflowSafeMultiply(element_count, byte_width);
+  CHECK(!overflow);
+  return total_bytes;
 }
 
 /* static */ int64_t ShapeUtil::ByteSizeOfElementsRecursive(
@@ -1062,12 +1063,12 @@ Shape ShapeUtil::PrependMajorDimension(int64_t bound, Shape shape) {
 }
 
 /* static */ absl::StatusOr<int64_t> ShapeUtil::SerializedSize(
-    const Shape& shape) {
-  return SerializedSizeWithProto(shape, shape.ToProto());
+    const Shape& shape, bool pack_pred) {
+  return SerializedSizeWithProto(shape, shape.ToProto(), pack_pred);
 }
 
 /* static */ absl::StatusOr<int64_t> ShapeUtil::SerializedSizeWithProto(
-    const Shape& shape, const ShapeProto& proto) {
+    const Shape& shape, const ShapeProto& proto, bool pack_pred) {
   // The size computed here must be kept in sync with the serialized format as
   // described in the comments for LiteralBase::SerializeWithShapeProto in
   // literal.h.
@@ -1087,8 +1088,12 @@ Shape ShapeUtil::PrependMajorDimension(int64_t bound, Shape shape) {
           size += sizeof(DynamicSizeType) * subshape.dimensions().size();
         }
         if (subshape.element_type() == PRED) {
-          // PRED is packed 8 elements per byte.
-          size += CeilOfRatio<int64_t>(ElementsIn(subshape), 8);
+          if (pack_pred) {
+            // PRED is packed 8 elements per byte.
+            size += CeilOfRatio<int64_t>(ElementsIn(subshape), 8);
+          } else {
+            size += ByteSizeOfElements(subshape);
+          }
         } else if (primitive_util::IsSubByteNonPredType(
                        subshape.element_type())) {
           // 4-bit types are packed 2 elements per byte.
@@ -1314,12 +1319,196 @@ bool ShapeUtil::IsLeafIndex(const Shape& shape, const ShapeIndex& index) {
 /* static */ std::vector<ShapeUtil::IndexedShape> ShapeUtil::GetLeafShapes(
     const Shape& shape) {
   std::vector<IndexedShape> leaves;
-  ForEachSubshape(shape, [&](const Shape& sub_shape, const ShapeIndex& index) {
-    if (IsLeafIndex(shape, index)) {
-      leaves.emplace_back(index, sub_shape);
-    }
+  ForEachLeafShape(shape, [&](const Shape& sub_shape, const ShapeIndex& index) {
+    leaves.emplace_back(index, sub_shape);
   });
   return leaves;
+}
+
+template <typename ShapeT, typename Fn>
+/* static */ void ShapeUtil::ForEachSubshapeHelper(ShapeT* shape, Fn&& fn,
+                                                   ShapeIndex* index) {
+  fn(shape, *index);
+  if (auto* tuple = shape->if_tuple_state()) {
+    ShapeT* tuple_shape = tuple->tuple_shapes.data();
+    int64_t tuple_count = tuple->tuple_shapes.size();
+    index->push_back(0);
+    for (int64_t i = 0; i < tuple_count; ++i, ++tuple_shape, ++index->back()) {
+      ForEachSubshapeHelper(tuple_shape, fn, index);
+    }
+    index->pop_back();
+  }
+}
+
+template <typename ShapeT, typename Fn>
+/* static */ absl::Status ShapeUtil::ForEachSubshapeWithStatusHelper(
+    ShapeT* shape, Fn&& fn, ShapeIndex* index) {
+  ABSL_RETURN_IF_ERROR(fn(shape, *index));
+  if (auto* tuple = shape->if_tuple_state()) {
+    ShapeT* tuple_shape = tuple->tuple_shapes.data();
+    int64_t tuple_count = tuple->tuple_shapes.size();
+    index->push_back(0);
+    for (int64_t i = 0; i < tuple_count; ++i, ++tuple_shape, ++index->back()) {
+      ABSL_RETURN_IF_ERROR(ForEachSubshapeWithStatusHelper(tuple_shape, fn, index));
+    }
+    index->pop_back();
+  }
+  return absl::OkStatus();
+}
+
+template <typename ShapeT, typename Fn>
+/* static */ void ShapeUtil::ForEachSubshapePostOrderHelper(ShapeT* shape,
+                                                            Fn&& fn,
+                                                            ShapeIndex* index) {
+  if (auto* tuple = shape->if_tuple_state()) {
+    ShapeT* tuple_shape = tuple->tuple_shapes.data();
+    int64_t tuple_count = tuple->tuple_shapes.size();
+    index->push_back(0);
+    for (int64_t i = 0; i < tuple_count; ++i, ++tuple_shape, ++index->back()) {
+      ForEachSubshapePostOrderHelper(tuple_shape, fn, index);
+    }
+    index->pop_back();
+  }
+  fn(shape, *index);
+}
+
+template <typename ShapeT, typename Fn>
+/* static */ absl::Status ShapeUtil::ForEachSubshapePostOrderWithStatusHelper(
+    ShapeT* shape, Fn&& fn, ShapeIndex* index) {
+  if (auto* tuple = shape->if_tuple_state()) {
+    ShapeT* tuple_shape = tuple->tuple_shapes.data();
+    int64_t tuple_count = tuple->tuple_shapes.size();
+    index->push_back(0);
+    for (int64_t i = 0; i < tuple_count; ++i, ++tuple_shape, ++index->back()) {
+      ABSL_RETURN_IF_ERROR(
+          ForEachSubshapePostOrderWithStatusHelper(tuple_shape, fn, index));
+    }
+    index->pop_back();
+  }
+  ABSL_RETURN_IF_ERROR(fn(shape, *index));
+  return absl::OkStatus();
+}
+
+/* static */ void ShapeUtil::ForEachSubshape(const Shape& shape,
+                                             VisitorFunction fn) {
+  ShapeIndex index;
+  ForEachSubshapeHelper(
+      &shape,
+      [&](const Shape* subshape, const ShapeIndex& index) {
+        fn(*subshape, index);
+      },
+      &index);
+}
+
+/* static */ void ShapeUtil::ForEachMutableSubshape(Shape* shape,
+                                                    MutableVisitorFunction fn) {
+  ShapeIndex index;
+  ForEachSubshapeHelper(shape, fn, &index);
+}
+
+/* static */ absl::Status ShapeUtil::ForEachLeafShapeWithStatus(
+    const Shape& shape, StatusVisitorFunction fn) {
+  ShapeIndex index;
+  return ForEachSubshapeWithStatusHelper(
+      &shape,
+      [&](const Shape* subshape, const ShapeIndex& index) -> absl::Status {
+        if (!subshape->IsTuple()) {
+          ABSL_RETURN_IF_ERROR(fn(*subshape, index));
+        }
+        return absl::OkStatus();
+      },
+      &index);
+}
+
+/* static */ absl::Status ShapeUtil::ForEachMutableLeafShapeWithStatus(
+    Shape* shape, MutableStatusVisitorFunction fn) {
+  ShapeIndex index;
+  return ForEachSubshapeWithStatusHelper(
+      shape,
+      [&](Shape* subshape, const ShapeIndex& index) -> absl::Status {
+        if (!subshape->IsTuple()) {
+          ABSL_RETURN_IF_ERROR(fn(subshape, index));
+        }
+        return absl::OkStatus();
+      },
+      &index);
+}
+
+/* static */ void ShapeUtil::ForEachLeafShape(const Shape& shape,
+                                              VisitorFunction fn) {
+  ShapeIndex index;
+  ForEachSubshapeHelper(
+      &shape,
+      [&](const Shape* subshape, const ShapeIndex& index) {
+        if (!subshape->IsTuple()) {
+          fn(*subshape, index);
+        }
+      },
+      &index);
+}
+
+/* static */ void ShapeUtil::ForEachMutableLeafShape(
+    Shape* shape, MutableVisitorFunction fn) {
+  ShapeIndex index;
+  ForEachSubshapeHelper(
+      shape,
+      [&](Shape* subshape, const ShapeIndex& index) {
+        if (!subshape->IsTuple()) {
+          fn(subshape, index);
+        }
+      },
+      &index);
+}
+
+/* static */ absl::Status ShapeUtil::ForEachSubshapeWithStatus(
+    const Shape& shape, StatusVisitorFunction fn) {
+  ShapeIndex index;
+  return ForEachSubshapeWithStatusHelper(
+      &shape,
+      [&](const Shape* subshape, const ShapeIndex& index) -> absl::Status {
+        return fn(*subshape, index);
+      },
+      &index);
+}
+
+/* static */ absl::Status ShapeUtil::ForEachMutableSubshapeWithStatus(
+    Shape* shape, MutableStatusVisitorFunction fn) {
+  ShapeIndex index;
+  return ForEachSubshapeWithStatusHelper(shape, fn, &index);
+}
+
+/* static */ void ShapeUtil::ForEachSubshapePostOrder(const Shape& shape,
+                                                      VisitorFunction fn) {
+  ShapeIndex index;
+  ForEachSubshapePostOrderHelper(
+      &shape,
+      [&](const Shape* subshape, const ShapeIndex& index) {
+        fn(*subshape, index);
+      },
+      &index);
+}
+
+/* static */ void ShapeUtil::ForEachMutableSubshapePostOrder(
+    Shape* shape, MutableVisitorFunction fn) {
+  ShapeIndex index;
+  ForEachSubshapePostOrderHelper(shape, fn, &index);
+}
+
+/* static */ absl::Status ShapeUtil::ForEachSubshapePostOrderWithStatus(
+    const Shape& shape, StatusVisitorFunction fn) {
+  ShapeIndex index;
+  return ForEachSubshapePostOrderWithStatusHelper(
+      &shape,
+      [&](const Shape* subshape, const ShapeIndex& index) -> absl::Status {
+        return fn(*subshape, index);
+      },
+      &index);
+}
+
+/* static */ absl::Status ShapeUtil::ForEachMutableSubshapePostOrderWithStatus(
+    Shape* shape, MutableStatusVisitorFunction fn) {
+  ShapeIndex index;
+  return ForEachSubshapePostOrderWithStatusHelper(shape, fn, &index);
 }
 
 /* static */ bool ShapeUtil::HasDegenerateDimensions(const Shape& shape) {
@@ -2330,6 +2519,9 @@ ShapeUtil::ByteStrides(const Shape& shape) {
   if (shape.layout().tiles().empty()) {
     return ByteSizeOfElements(shape);
   }
+  if (shape.is_unbounded_dynamic()) {
+    return Shape::kUnboundedSize;
+  }
 
   auto tile_dimensions = shape.layout().tiles(0).dimensions();
   auto minor_to_major = shape.layout().minor_to_major();
@@ -2344,8 +2536,21 @@ ShapeUtil::ByteStrides(const Shape& shape) {
     int64_t dim_size = dim < shape_dim_size ? LayoutUtil::MaxSplitSize(
                                                   shape, minor_to_major[dim])
                                             : 1;
-    num_of_elements *=
-        RoundUpTo(dim_size, tile_dimensions[tile_dim_size - dim - 1]);
+    int64_t tile_dim = tile_dimensions[tile_dim_size - dim - 1];
+    if (tile_dim == Tile::kMatchDimension) {
+      int64_t packing = 1;
+      if (shape.layout().tiles().size() > 1) {
+        const Tile& sub_tile = shape.layout().tiles(1);
+        if (dim < sub_tile.dimensions().size()) {
+          packing = std::max<int64_t>(
+              1, sub_tile.dimension(sub_tile.dimensions().size() - 1 - dim));
+        } else if (dim == 1 && !sub_tile.dimensions().empty()) {
+          packing = std::max<int64_t>(1, sub_tile.dimension(0));
+        }
+      }
+      tile_dim = packing;
+    }
+    num_of_elements *= RoundUpTo(dim_size, tile_dim);
   }
   for (; dim < shape_dim_size; dim++) {
     int64_t dim_size = LayoutUtil::MaxSplitSize(shape, minor_to_major[dim]);
@@ -2413,108 +2618,6 @@ int64_t ShapeUtil::ForEachState::CalculateNumSteps() const {
       subshape->mutable_layout()->set_element_size_in_bits(element_size);
     }
   });
-}
-
-namespace {
-
-// Returns the indices of the first elements of all consecutive subarrays of the
-// given array. For example:
-// ConsecutiveSegments({m, m+1, m+2, n, k, k+1}) = {0, 3, 4}
-absl::InlinedVector<size_t, 3> ConsecutiveSegments(
-    absl::Span<const int64_t> xs) {
-  absl::InlinedVector<size_t, 3> is = {0};
-  for (size_t i = 1; i < xs.size(); ++i) {
-    if (1 != xs[i] - xs[i - 1]) {
-      is.push_back(i);
-    }
-  }
-  return is;
-}
-
-// Merges the sequences of dimensions of the given shape which start at the
-// given indices `segs`.
-Shape MergeDimensions(absl::Span<const size_t> segs, const Shape& shape) {
-  std::vector<int64_t> dimensions;
-  const auto size = segs.size();
-  dimensions.reserve(size);
-  for (size_t i = 1; i <= size; ++i) {
-    dimensions.push_back(std::accumulate(
-        shape.dimensions().begin() + segs[i - 1],
-        shape.dimensions().begin() +
-            (segs.size() == i ? shape.dimensions().size() : segs[i]),
-        int64_t{1}, std::multiplies<int64_t>()));
-  }
-  return ShapeUtil::MakeShapeWithDescendingLayout(shape.element_type(),
-                                                  dimensions);
-}
-
-absl::InlinedVector<int64_t, 3> GetNormalizedTransposeShapeHelper(
-    const Shape& output_shape, absl::Span<int64_t const> output_to_input,
-    absl::InlinedVector<int64_t, 3>& permutation) {
-  absl::InlinedVector<size_t, 3> segments =
-      ConsecutiveSegments(output_to_input);
-  Shape normalized_shape = MergeDimensions(segments, output_shape);
-  absl::InlinedVector<int64_t, 3> normalized_dims(
-      normalized_shape.dimensions().begin(),
-      normalized_shape.dimensions().end());
-  if (segments.size() == 1) {
-    permutation.push_back(0);
-    return normalized_dims;
-  }
-  // Derive the permutation from the segments.
-  std::vector<int64_t> segment_to_normalized_dim(
-      output_shape.dimensions().size(), -1);
-  for (size_t segment : segments) {
-    segment_to_normalized_dim[output_to_input[segment]] = 0;
-  }
-  int64_t normalized_dim = 0;
-  for (int64_t i = 0; i < segment_to_normalized_dim.size(); ++i) {
-    if (segment_to_normalized_dim[i] >= 0) {
-      segment_to_normalized_dim[i] = normalized_dim++;
-    }
-  }
-  permutation.reserve(segments.size());
-  for (int64_t i = 0; i < segments.size(); ++i) {
-    permutation.push_back(
-        segment_to_normalized_dim[output_to_input[segments[i]]]);
-  }
-  return normalized_dims;
-}
-
-}  // namespace
-
-/*static*/ absl::StatusOr<absl::InlinedVector<int64_t, 3>>
-ShapeUtil::GetNormalizedLogicalTransposeShape(
-    const Shape& input_shape, const Shape& output_shape,
-    absl::Span<int64_t const> dimensions,
-    absl::InlinedVector<int64_t, 3>& permutation) {
-  if (!LayoutUtil::IsMonotonicWithDim0Major(input_shape.layout()) ||
-      !LayoutUtil::IsMonotonicWithDim0Major(output_shape.layout())) {
-    return FailedPrecondition(
-        "Transpose normalization requires monotonic layouts. Layout "
-        "normalization should have assigned the default layout.");
-  }
-
-  permutation.clear();
-  // Drop degenerate dimensions.
-  absl::InlinedVector<int64_t, 3> delta(output_shape.dimensions().size() + 1,
-                                        0);
-  for (int i = 0; i < output_shape.dimensions().size(); ++i) {
-    delta[i + 1] = delta[i];
-    if (input_shape.dimensions(i) == static_cast<int64_t>(1)) {
-      ++delta[i + 1];
-    }
-  }
-  absl::InlinedVector<int64_t, 3> new_dimensions;
-  for (int i = 0; i < dimensions.size(); i++) {
-    if (output_shape.dimensions(i) != 1) {
-      new_dimensions.push_back(dimensions[i] - delta[dimensions[i]]);
-    }
-  }
-
-  return GetNormalizedTransposeShapeHelper(
-      ShapeUtil::DropDegenerateDimensions(output_shape), new_dimensions,
-      permutation);
 }
 
 /*static*/ void ShapeUtil::FlattenTupleShape(

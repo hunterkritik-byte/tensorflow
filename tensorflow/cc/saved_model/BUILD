@@ -513,23 +513,10 @@ cc_library(
         "singleprint.cc",
         "singleprint.h",
     ],
-    visibility = [
-        "//tensorflow:__pkg__",
-        "//tensorflow/python:__pkg__",
-    ],
+    visibility = ["//visibility:private"],
     deps = [
-        ":constants",
         "//tensorflow/core/protobuf:for_core_protos_cc",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@tsl//tsl/platform:errors",
-        "@tsl//tsl/platform:statusor",
-    ] + if_not_mobile([
-        "//tensorflow/core:lib",
-    ]) + if_android([
-        "//tensorflow/core:portable_tensorflow_lib_lite",
-    ]),
+    ],
     alwayslink = True,
 )
 
@@ -539,14 +526,9 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = if_static([
         ":singleprint_impl",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
+    ]) + [
         "//tensorflow/core/protobuf:for_core_protos_cc",
-    ]) + if_not_mobile([
-        "//tensorflow/core:lib",
-    ]) + if_android([
-        "//tensorflow/core:portable_tensorflow_lib_lite",
-    ]),
+    ],
 )
 
 tf_cc_test(
@@ -555,7 +537,7 @@ tf_cc_test(
     srcs = ["singleprint_test.cc"],
     deps = [
         ":singleprint",
-        "//tensorflow/core:protos_all_cc",
+        "//tensorflow/core/protobuf:for_core_protos_cc",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -602,7 +584,6 @@ cc_library(
     name = "fingerprinting",
     hdrs = ["fingerprinting.h"],
     visibility = [
-        "//learning/brain/contrib/hub/server/ingestion:__subpackages__",
         "//learning/brain/contrib/tpu_modeling:__subpackages__",
         "//learning/gemini/deployment/disaggregation/wiz_cc:__subpackages__",
         "//learning/metadata/artifactoid/cc:__subpackages__",
@@ -737,6 +718,8 @@ tf_cc_test(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest",
+        "@xla//xla/tsl/lib/core:status_test_util",
+        "@xla//xla/tsl/platform:status_matchers",
     ],
 )
 

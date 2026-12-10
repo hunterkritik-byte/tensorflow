@@ -110,7 +110,7 @@ void DumpColocationGraph(const std::string& base_name,
   }
   if (!status.ok()) {
     LOG(ERROR) << "Failed to write final colocation graph to file " << fname
-               << " with " << status.ToString();
+               << " with " << status;
   }
 }
 
@@ -218,7 +218,7 @@ Placer::Placer(Graph* graph, const std::string& function_name,
                const DeviceSet* devices)
     : Placer(graph, function_name, flib_def, devices, nullptr, true, false) {}
 
-Placer::~Placer() {}
+Placer::~Placer() = default;
 
 absl::Status Placer::Run() {
   GraphOptimizationPassOptions options;

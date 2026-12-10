@@ -47,11 +47,13 @@ limitations under the License.
 #include "tensorflow/core/lib/gtl/cleanup.h"
 #include "tensorflow/core/lib/strings/str_util.h"
 #include "tensorflow/core/lib/strings/stringprintf.h"
+#include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/status.h"
 #include "tensorflow/core/platform/stringprintf.h"
 #include "tensorflow/core/profiler/lib/traceme.h"
 #include "tensorflow/core/profiler/lib/traceme_encode.h"
 #include "tensorflow/core/protobuf/error_codes.pb.h"
+#include "tsl/platform/context.h"
 #include "tsl/platform/mutex.h"
 
 namespace tensorflow {
@@ -223,9 +225,9 @@ class PrefetchDatasetOp::Dataset : public DatasetBase {
       {
         mutex_lock l(*mu_);
         TF_RETURN_IF_ERROR(EnsureThreadsStarted(ctx));
-        // Wait until the next element in the buffer has been
-        // produced, or we are shutting down.
-        while (buffer_.empty() && !prefetch_thread_finished_ &&
+        // Wait until the next element in the buffer has been produced, or
+        // we are shutting down or cancelled.
+        while (buffer_.empty() && !prefetch_thread_finished_ && !cancelled_ &&
                buffer_limit() != 0) {
           if (legacy_autotune_) {
             auto_tuner_->RecordEmpty();
@@ -234,6 +236,11 @@ class PrefetchDatasetOp::Dataset : public DatasetBase {
           RecordStop(ctx);
           cond_var_->wait(l);
           RecordStart(ctx);
+        }
+
+        if (cancelled_) {
+          return absl::CancelledError(
+              "tf.data prefetch iterator has been cancelled.");
         }
 
         if (!buffer_.empty()) {
@@ -541,8 +548,10 @@ class PrefetchDatasetOp::Dataset : public DatasetBase {
       if (!prefetch_thread_) {
         std::shared_ptr<IteratorContext> new_ctx =
             std::make_shared<IteratorContext>(*ctx);
-        prefetch_thread_ = ctx->StartThread(
-            "tf_data_prefetch", [this, new_ctx]() { PrefetchThread(new_ctx); });
+        prefetch_thread_.reset(Env::Default()->StartThread(
+            /*thread_options=*/{}, "tf_data_prefetch",
+            tsl::WithCurrentContext(
+                [this, new_ctx]() { PrefetchThread(new_ctx); })));
       }
       return absl::OkStatus();
     }

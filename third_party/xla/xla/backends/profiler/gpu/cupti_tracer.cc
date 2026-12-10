@@ -21,7 +21,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <ios>
-#include <list>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -30,23 +30,25 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/const_init.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/optimization.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "third_party/gpus/cuda/extras/CUPTI/include/cupti.h"
 #include "third_party/gpus/cuda/extras/CUPTI/include/cupti_activity.h"
 #include "third_party/gpus/cuda/extras/CUPTI/include/cupti_callbacks.h"
-#include "third_party/gpus/cuda/extras/CUPTI/include/cupti_driver_cbid.h"
 #include "third_party/gpus/cuda/extras/CUPTI/include/cupti_result.h"
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "xla/backends/profiler/gpu/cuda_version_variants.h"
@@ -57,9 +59,9 @@ limitations under the License.
 #include "xla/backends/profiler/gpu/cupti_pm_sampler.h"
 #include "xla/backends/profiler/gpu/cupti_pm_sampler_factory.h"
 #include "xla/backends/profiler/gpu/cupti_utils.h"
+#include "xla/stream_executor/cuda/cuda_graph_annotation_registry.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/profiler/backends/cpu/annotation_stack.h"
 #include "xla/tsl/profiler/utils/per_thread.h"
 #include "xla/tsl/profiler/utils/xplane_builder.h"
@@ -79,6 +81,12 @@ using tsl::profiler::GpuPlaneName;
 using tsl::profiler::XPlaneBuilder;
 
 static thread_local int internalCuCall = 0;
+
+// CUPTI reuses correlationData between enter and exit callbacks. Mark entries
+// without a usable timestamp so their matching exit callbacks drop incomplete
+// records.
+constexpr uint64_t kInvalidCallbackTimestamp =
+    std::numeric_limits<uint64_t>::max();
 
 // Temporary disable cupti api tracing for this thread during the life scope of
 // this class. Used for the API calls that initiated by us.
@@ -350,7 +358,9 @@ void SetKernelEventUponApiExit(CuptiTracerEvent& event, uint32_t device_id,
                                uint64_t start_time, uint64_t end_time) {
   event.type = CuptiTracerEventType::Kernel;
   event.source = CuptiTracerEventSource::DriverCallback;
-  event.name = cbdata->symbolName ? cbdata->symbolName : cbdata->functionName;
+  event.name = cbdata->symbolName
+                   ? cbdata->symbolName
+                   : (cbdata->functionName ? cbdata->functionName : "");
   event.start_time_ns = start_time;
   event.end_time_ns = end_time;
   event.thread_id = Env::Default()->GetCurrentThreadId();
@@ -722,12 +732,27 @@ void SetCudaGraphEventUponApiExit(
     GuardedCallbackAnnotationsAndEvents& guarded_annotations_and_events,
     CuptiTracer* tracer) {
   GraphResourceCreationInfo& graph_id_info = GetGraphResourceCreationInfo();
+  uint32_t graph_id = graph_id_info.graph_id;
+  uint32_t orig_graph_id = graph_id_info.orig_graph_id;
   if (cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch ||
       cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz) {
+    graph_id = 0;
+    orig_graph_id = 0;
     const auto* params =
         static_cast<const cuGraphLaunch_params*>(cbdata->functionParams);
-    cupti_interface->GetGraphExecId(params->hGraph, &graph_id_info.graph_id);
-    graph_id_info.orig_graph_id = 0;
+    if (params->hGraph != nullptr &&
+        cupti_interface->GetGraphExecId(params->hGraph, &graph_id) !=
+            CUPTI_SUCCESS) {
+      graph_id = 0;
+    }
+    uint32_t stream_id = 0;
+    const uint8_t per_thread_stream =
+        (cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz) ? 1 : 0;
+    if (cupti_interface->GetStreamIdEx(cbdata->context, params->hStream,
+                                       per_thread_stream,
+                                       &stream_id) == CUPTI_SUCCESS) {
+      event.stream_id = stream_id;
+    }
   }
   // Create multiple events for cuGraphClone/cuGraphInstantiateWithFlags.
   // The multiple events are created for each node in the graph.
@@ -774,8 +799,8 @@ void SetCudaGraphEventUponApiExit(
   event.context_id = cbdata->contextUid;
   event.correlation_id = cbdata->correlationId;
   event.cuda_graph_info.cbid = cbid;
-  event.graph_id = graph_id_info.graph_id;
-  event.cuda_graph_info.orig_graph_id = graph_id_info.orig_graph_id;
+  event.graph_id = graph_id;
+  event.cuda_graph_info.orig_graph_id = orig_graph_id;
   VLOG(3) << "Observed CudaGraph API exit."
           << " name=" << cbdata->functionName;
 }
@@ -801,10 +826,12 @@ void SetCudaGraphNodeEventUponApiExit(CuptiTracerEvent& event,
   event.graph_id = graph_id_info.graph_id;
   // TODO(rahulnayar): Re-enable this check once the bug is fixed.
   // DCHECK_EQ(graph_id_info.node_id_map.size(), 1);
-  event.graph_node_id = graph_id_info.node_id_map.begin()->first;
   event.cuda_graph_info.orig_graph_id = graph_id_info.orig_graph_id;
-  event.cuda_graph_info.orig_graph_node_id =
-      graph_id_info.node_id_map.begin()->second;
+  if (!graph_id_info.node_id_map.empty()) {
+    event.graph_node_id = graph_id_info.node_id_map.begin()->first;
+    event.cuda_graph_info.orig_graph_node_id =
+        graph_id_info.node_id_map.begin()->second;
+  }
   VLOG(3) << "Observed CudaGraphNode API exit."
           << " name=" << cbdata->functionName;
   graph_id_info.node_id_map.clear();
@@ -828,18 +855,8 @@ void SetGenericEventUponApiExit(CuptiTracerEvent& event, uint32_t device_id,
           << " name=" << cbdata->functionName;
 }
 
-// Supporting CUPTI paired with CUDA, and hence the value of
-// CUPTI_DRIVER_TRACE_CBID_SIZE in cupti_driver_cbid.h are as follows
-// corresponding to different CUDA version: CUDA version -->
-// CUPTI_DRIVER_TRACE_CBID_SIZE
-//   11.0 --> 579
-//   12.0 --> 701
-//   12.8 --> 782
-//   12.9 --> 784
-//   13.0 -->
-// CUDA versions that are impacting code logic here are
-// (11.0), 12.0, 12.8 with their corresponding
-// CUPTI_DRIVER_TRACE_CBID_SIZE value (579), 701, 782 respectively.
+// CUDA 11.0 callbacks are handled by the switch below. Later callbacks are
+// categorized by the CUDA 12.0 and 12.3 version helpers.
 
 // As this is the call back function, no need to check the CUDA
 // runtime/driver version. CBIDs are naturally valid here.
@@ -852,7 +869,7 @@ void SetCallbackEventUponApiExit(
   static absl::NoDestructor<
       std::vector<cuda_versions::CbidCategoryMap const*>> const
       kExtraCbidCategories(
-          {&cuda_versions::GetExtraCallbackIdCategories12080(),
+          {&cuda_versions::GetExtraCallbackIdCategories12030(),
            &cuda_versions::GetExtraCallbackIdCategories12000()});
 
   // Find the category of the CBID, checking newer CUDA version earlier than
@@ -1011,8 +1028,11 @@ absl::Status AddDriverApiCallbackEvent(
     return absl::OkStatus();
   }
   tracer->IncCallbackEventCount();
-  absl::Span<const int64_t> range_ids = AnnotationStack::GetScopeRangeIds();
-  guarded_annotations_and_events.AddScopeRangeIdSequence(range_ids);
+  absl::Span<const int64_t> range_ids;
+  if (tracer->IsScopeRangeTrackingEnabled()) {
+    range_ids = AnnotationStack::GetScopeRangeIds();
+    guarded_annotations_and_events.AddScopeRangeIdSequence(range_ids);
+  }
   CuptiTracerEvent event{};
   event.correlation_id = cbdata->correlationId;
   event.annotation = annotation;
@@ -1037,17 +1057,21 @@ class CuptiDriverApiHookWithActivityApi : public CuptiDriverApiHook {
                                 CUpti_CallbackId cbid,
                                 const CUpti_CallbackData* cbdata) override {
     // Stash away the current Cupti timestamp into cbdata.
-    *cbdata->correlationData = option_.required_callback_api_events
-                                   ? tracer_->GetTimestampForSubscriber()
-                                   : 0;
+    *cbdata->correlationData = kInvalidCallbackTimestamp;
+    ABSL_ASSIGN_OR_RETURN(*cbdata->correlationData,
+                     tracer_->GetTimestampForSubscriber());
     return absl::OkStatus();
   }
   absl::Status OnDriverApiExit(int device_id, CUpti_CallbackDomain domain,
                                CUpti_CallbackId cbid,
                                const CUpti_CallbackData* cbdata) override {
     // Grab timestamp for API exit. API entry timestamp saved in cbdata.
-    uint64_t end_tsc = tracer_->GetTimestampForSubscriber();
     uint64_t start_tsc = *cbdata->correlationData;
+    if (start_tsc == kInvalidCallbackTimestamp) {
+      return absl::FailedPreconditionError(
+          "CUPTI callback entry timestamp was unavailable");
+    }
+    ABSL_ASSIGN_OR_RETURN(uint64_t end_tsc, tracer_->GetTimestampForSubscriber());
     TrackContext(cbid, cbdata->context);
     return AddDriverApiCallbackEvent(tracer_, cupti_interface_, device_id,
                                      start_tsc, end_tsc, domain, cbid, cbdata);
@@ -1107,11 +1131,48 @@ const char* GetCuptiErrorString(CuptiInterface* cupti_interface,
   return err_str;
 }
 
-bool& IsCuptiHardwareEventSystemEnabled() {
-  // This flag can not flip to true once per process. Once enabled, it will stay
-  // enabled until the process is terminated.
-  static bool is_enabled = false;
-  return is_enabled;
+// Evaluates the result of enabling a single CUPTI activity kind. Returns true
+// if enabled, false if optional environment telemetry failed and was skipped,
+// or an error status if a required activity failed.
+absl::StatusOr<bool> CheckActivityEnableResult(CuptiInterface* cupti_interface,
+                                               CUpti_ActivityKind activity,
+                                               absl::string_view api_name,
+                                               CUptiResult err) {
+  if (ABSL_PREDICT_TRUE(err == CUPTI_SUCCESS)) {
+    return true;
+  }
+  const char* errstr = GetCuptiErrorString(cupti_interface, err);
+  if (activity == CUPTI_ACTIVITY_KIND_ENVIRONMENT) {
+    LOG(WARNING) << "CUPTI_ACTIVITY_KIND_ENVIRONMENT failed to enable via "
+                 << api_name << " (error " << static_cast<int>(err) << ": "
+                 << errstr << "); skipping environment telemetry.";
+    return false;
+  }
+  LOG(ERROR) << "function " << api_name << " failed with error " << errstr;
+  if (err == CUPTI_ERROR_INSUFFICIENT_PRIVILEGES) {
+    return absl::PermissionDeniedError("CUPTI needs root access");
+  }
+  return absl::InternalError(absl::StrCat("CUPTI call error: ", errstr));
+}
+
+// Warns once per process if a session selects graph-level tracing while
+// command buffer telemetry has recorded node annotations. CUPTI then reports
+// one record per graph launch instead of one per graph node, so the collector
+// has no node records to resolve the annotations for.
+void WarnIfGraphTraceHidesNodeAnnotations(
+    absl::Span<const CUpti_ActivityKind> activities) {
+  // Only graphs recorded before the session starts are registered at this
+  // point. That covers the usual flow, where command buffers are recorded
+  // during warmup and a profiler attaches later, but not graphs that are first
+  // recorded during the session.
+  if (absl::c_contains(activities, CUPTI_ACTIVITY_KIND_GRAPH_TRACE) &&
+      !::stream_executor::gpu::CudaGraphAnnotationRegistry::Default().empty()) {
+    LOG_FIRST_N(WARNING, 1)
+        << "CUPTI graph-level tracing (CUPTI_ACTIVITY_KIND_GRAPH_TRACE) "
+           "reports one record per CUDA graph launch, so the per-node HLO "
+           "annotations recorded by --xla_gpu_enable_command_buffer_telemetry "
+           "can't be used.";
+  }
 }
 
 }  // namespace
@@ -1150,6 +1211,14 @@ absl::Status CuptiTracer::Enable(
   option_ = option;
   collector_ = collector;
 
+  // Take the harvest hold before any tracing is enabled, so that it covers
+  // every record of the session. If an earlier Enable() left a hold behind,
+  // emplace() releases it only after the new one is taken, so the registry
+  // never purges in between.
+  annotation_harvest_hold_.emplace(
+      ::stream_executor::gpu::CudaGraphAnnotationRegistry::Default()
+          .AcquireHarvestHold());
+
   // For nvtx tracking, utilize CUPTI activity marker and marker_data.
   if (option_->enable_nvtx_tracking) {
     VLOG(1) << "NVTX tracking Enabled.";
@@ -1171,7 +1240,11 @@ absl::Status CuptiTracer::Enable(
   cupti_driver_api_hook_ = std::make_unique<CuptiDriverApiHookWithActivityApi>(
       *option_, cupti_interface_, this);
 
+  // Callers don't call Disable() after a failed Enable(), so reset session
+  // state (including releasing annotation_harvest_hold_) on every error return
+  // after tracing has been disabled.
   absl::Cleanup api_tracing_cleanup = [&] {
+    const bool was_api_tracing_enabled = api_tracing_enabled_;
     if (cupti_interface_->Disabled()) {
       api_tracing_enabled_ = false;
       // A subscriber created by this session is owned by the error manager
@@ -1180,14 +1253,14 @@ absl::Status CuptiTracer::Enable(
     } else {
       DisableApiTracing(/*unsubscribe=*/true).IgnoreError();
     }
-    using_v2_subscriber_api_ = false;
+    if (was_api_tracing_enabled) {
+      GatherCallbackAnnotationsAndEvents(/*stop_recording=*/true);
+    }
     cupti_interface_->CleanUp();
+    ResetSessionState();
   };
 
   tsl::profiler::AnnotationStack::Enable(true);
-  absl::Cleanup annotation_cleanup = [] {
-    tsl::profiler::AnnotationStack::Enable(false);
-  };
 
   absl::Status api_status = EnableApiTracing();
   need_root_access_ |= api_status.code() == tsl::error::PERMISSION_DENIED;
@@ -1239,13 +1312,40 @@ absl::Status CuptiTracer::Enable(
     std::move(pm_sampler_cleanup).Cancel();
   }
 
-  std::move(annotation_cleanup).Cancel();
+  WarnIfGraphTraceHidesNodeAnnotations(option_->activities_selected);
+
   std::move(activity_tracing_cleanup).Cancel();
   std::move(api_tracing_cleanup).Cancel();
   return absl::OkStatus();
 }
 
+void CuptiTracer::ResetSessionState() {
+  annotation_harvest_hold_.reset();
+  activity_buffers_.reset();
+  cupti_pm_sampler_.reset();
+  collector_ = nullptr;
+  option_.reset();
+  cupti_driver_api_hook_.reset();
+  using_v2_subscriber_api_ = false;
+  subscriber_prepared_for_current_session_ = false;
+  tsl::profiler::AnnotationStack::Enable(false);
+}
+
 void CuptiTracer::Disable() {
+  if (!api_tracing_enabled_ && !activity_tracing_enabled_ &&
+      !pm_sampling_enabled_) {
+    if (subscriber_ != nullptr) {
+      if (cupti_interface_->Disabled()) {
+        ClearSubscriberState();
+      } else {
+        UnsubscribeAndClearSubscriber().IgnoreError();
+      }
+      cupti_interface_->CleanUp();
+    }
+    ResetSessionState();
+    return;
+  }
+
   // Disables the PM Sampling before Cupti Tracer is disabled.
   if (pm_sampling_enabled_) {
     if (absl::Status status = cupti_pm_sampler_->StopSampler(); !status.ok()) {
@@ -1259,22 +1359,42 @@ void CuptiTracer::Disable() {
   }
 
   if (using_v2_subscriber_api_) {
-    // Preserve a best effort end timestamp in case teardown disables CUPTI
-    // before the final timestamp can be read.
-    uint64_t tracing_end_time_ns = GetTimestampForSubscriber();
-    // The subsequent ActivityDisableV2 and ActivityGetNextRecordV2 calls still
-    // need the subscriber handle.
-    DisableApiTracing(/*unsubscribe=*/false).IgnoreError();
-    DisableActivityTracing().IgnoreError();
-    cupti_driver_api_hook_->SyncAndFlush().IgnoreError();
+    // Preserve an end timestamp before a fatal CUPTI error can trigger the
+    // error manager's teardown.
+    absl::StatusOr<uint64_t> tracing_end_time_ns = GetTimestampForSubscriber();
+
+    // Synchronize while the V2 subscriber and its registered CUPTI state are
+    // still live. This lets the final timestamp cover synchronized work.
     if (!cupti_interface_->Disabled()) {
-      // Prefer the timestamp taken after synchronization.
-      uint64_t final_timestamp_ns = GetTimestampForSubscriber();
-      if (!cupti_interface_->Disabled()) {
-        tracing_end_time_ns = final_timestamp_ns;
+      cupti_driver_api_hook_->SyncAndFlush().IgnoreError();
+    }
+
+    if (!cupti_interface_->Disabled()) {
+      // Prefer the post-synchronization timestamp, but retain the earlier
+      // valid value when the final V2 timestamp query fails.
+      absl::StatusOr<uint64_t> final_timestamp_ns = GetTimestampForSubscriber();
+      if (final_timestamp_ns.ok()) {
+        tracing_end_time_ns = *final_timestamp_ns;
+      } else {
+        LOG(WARNING) << "Unable to read final CUPTI V2 tracing end timestamp: "
+                     << final_timestamp_ns.status();
       }
     }
-    collector_->SetTracingEndTimeNs(tracing_end_time_ns);
+
+    // A fatal final timestamp error makes CuptiErrorManager undo the
+    // registered CUPTI operations, including unsubscribe. Do not manually
+    // tear down those operations after that happens.
+    if (!cupti_interface_->Disabled()) {
+      DisableApiTracing(/*unsubscribe=*/false).IgnoreError();
+      DisableActivityTracing().IgnoreError();
+    }
+
+    if (tracing_end_time_ns.ok()) {
+      collector_->SetTracingEndTimeNs(*tracing_end_time_ns);
+    } else {
+      LOG(WARNING) << "Unable to read a CUPTI V2 tracing end timestamp: "
+                   << tracing_end_time_ns.status();
+    }
 
     // Process callback events first because they populate AnnotationMap.
     // Activity events then use that map to attach annotations to GPU events.
@@ -1328,12 +1448,12 @@ void CuptiTracer::Disable() {
   }
 
   collector_->Flush();
-  collector_ = nullptr;
-  option_.reset();
-  cupti_driver_api_hook_.reset();
-  using_v2_subscriber_api_ = false;
-  subscriber_prepared_for_current_session_ = false;
-  tsl::profiler::AnnotationStack::Enable(false);
+  // The collector has resolved every record of the session, so the registry
+  // can purge the annotations it kept for graphs destroyed during the session.
+  VLOG(1) << "Command buffer annotation registry at the end of the session: "
+          << ::stream_executor::gpu::CudaGraphAnnotationRegistry::Default()
+                 .GetStats();
+  ResetSessionState();
 }
 
 // Generate default callback ids list that tracer needs to enable them.
@@ -1420,7 +1540,7 @@ CuptiTracer::CreateDefaultCallbackIds() {
   // Adding default Callback cbids according to the CUDA version, considering
   // both compilation and runtime/driver version.
   for (const auto& id_categories :
-       {cuda_versions::GetExtraCallbackIdCategories12080(),
+       {cuda_versions::GetExtraCallbackIdCategories12030(),
         cuda_versions::GetExtraCallbackIdCategories12000()}) {
     for (const auto& [cbid, category] : id_categories) {
       if (category != cuda_versions::CbidCategory::kNone) {
@@ -1520,6 +1640,7 @@ absl::Status CuptiTracer::PrepareSubscriberForSession(
   }
   if (!use_v2_subscriber) {
     if (subscribe_status == CUPTI_ERROR_NOT_SUPPORTED ||
+        subscribe_status == CUPTI_ERROR_NOT_COMPATIBLE ||
         subscribe_status == CUPTI_ERROR_UNKNOWN) {
       subscribe_status = cupti_interface_->Subscribe(
           &subscriber_, (CUpti_CallbackFunc)ApiCallback, this);
@@ -1529,10 +1650,24 @@ absl::Status CuptiTracer::PrepareSubscriberForSession(
     }
   }
   if (ABSL_PREDICT_FALSE(subscribe_status != CUPTI_SUCCESS)) {
+    ClearSubscriberState();
     const char* errstr = "";
     cupti_interface_->GetResultString(subscribe_status, &errstr);
+    if (subscribe_status == CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED ||
+        subscribe_status == CUPTI_ERROR_MAX_LIMIT_REACHED) {
+      LOG(WARNING)
+          << "Skip enabling CUPTI tracer for this profiling session because an "
+             "external CUPTI subscriber (such as Nsight Systems or Nsight "
+             "Compute) is active: "
+          << errstr;
+      return absl::UnavailableError(absl::StrCat(
+          "Cannot enable CUPTI tracer because another CUPTI subscriber (such "
+          "as Nsight Systems or Nsight Compute) is active: ",
+          errstr));
+    }
     LOG(ERROR) << "function Subscribe failed with error " << errstr;
     if (subscribe_status == CUPTI_ERROR_INSUFFICIENT_PRIVILEGES) {
+      need_root_access_ = true;
       return absl::PermissionDeniedError("CUPTI needs root access");
     }
     return absl::InternalError(absl::StrCat("CUPTI call error: ", errstr));
@@ -1547,9 +1682,9 @@ absl::Status CuptiTracer::EnableApiTracing() {
     return absl::OkStatus();
   }
 
-  PrepareCallbackStart();
   using_v2_subscriber_api_ = false;
   ABSL_RETURN_IF_ERROR(PrepareSubscriberForSession(*option_));
+  PrepareCallbackStart();
   using_v2_subscriber_api_ = subscriber_is_v2_;
   api_tracing_enabled_ = true;
 
@@ -1611,6 +1746,21 @@ absl::Status CuptiTracer::EnableActivityTracing() {
   }
   PrepareActivityStart();
   if (!option_->activities_selected.empty()) {
+    bool multi_subscriber_graph_trace_enabled = false;
+    absl::Cleanup reset_multi_subscriber_graph_trace = [&] {
+      if (multi_subscriber_graph_trace_enabled &&
+          !cupti_interface_->Disabled()) {
+        uint8_t enable_graph_trace = 0;
+        size_t value_size = sizeof(enable_graph_trace);
+        if (cupti_interface_->ActivitySetAttributeV2(
+                /*subscriber=*/nullptr,
+                kCuptiActivityAttrEnableMultiSubscriberGraphTrace, &value_size,
+                &enable_graph_trace) != CUPTI_SUCCESS) {
+          LOG(WARNING) << "Failed to reset CUPTI multi-subscriber graph "
+                          "level trace attribute.";
+        }
+      }
+    };
     if (using_v2_subscriber_api_) {
       // V2 mode uses subscriber-scoped activity APIs.
       if (cupti_interface_->ActivityUseSystemThreadIdV2(subscriber_) !=
@@ -1627,6 +1777,24 @@ absl::Status CuptiTracer::EnableActivityTracing() {
                "attribute (expected and harmless if another subscriber "
                "already set it or tracing is already active); cupti "
                "trace overhead may be big.";
+      }
+      if (absl::c_contains(option_->activities_selected,
+                           CUPTI_ACTIVITY_KIND_GRAPH_TRACE)) {
+        // In V2 multi-subscriber mode, CUPTI requires the global
+        // CUPTI_ACTIVITY_ATTR_ENABLE_MULTI_SUBSCRIBER_GRAPH_TRACE attribute to
+        // be set before enabling any activity kind when graph-level tracing
+        // (CUPTI_ACTIVITY_KIND_GRAPH_TRACE) is requested.
+        uint8_t enable_graph_trace = 1;
+        size_t value_size = sizeof(enable_graph_trace);
+        if (cupti_interface_->ActivitySetAttributeV2(
+                /*subscriber=*/nullptr,
+                kCuptiActivityAttrEnableMultiSubscriberGraphTrace, &value_size,
+                &enable_graph_trace) == CUPTI_SUCCESS) {
+          multi_subscriber_graph_trace_enabled = true;
+        } else {
+          LOG(WARNING) << "Failed to enable CUPTI multi-subscriber graph "
+                          "level trace attribute.";
+        }
       }
     } else {
       if (cupti_interface_->SetThreadIdType(
@@ -1646,32 +1814,9 @@ absl::Status CuptiTracer::EnableActivityTracing() {
                      << err;
       }
     }
-    if (option_->enable_activity_hardware_tracing) {
-      if (IsCuptiHardwareEventSystemEnabled()) {
-        LOG(INFO) << "CUPTI activity HW trace already enabled.";
-      } else {
-        auto err = cupti_interface_->ActivityEnableHWTrace(true);
-        if (err == CUPTI_ERROR_NOT_SUPPORTED) {
-          LOG(INFO)
-              << "CUPTI activity HW trace not enabled due to not supported on "
-                 "this platform!";
-        } else if (err != CUPTI_SUCCESS) {
-          LOG(WARNING)
-              << "Fail to enable CUPTI activity HW trace, CUPTI ERROR CODE:"
-              << err << " (" << GetCuptiErrorString(cupti_interface_, err)
-              << ")";
-        } else {
-          LOG(INFO) << "CUPTI activity HW trace successfully enabled.";
-          IsCuptiHardwareEventSystemEnabled() = true;
-        }
-      }
-    } else {
-      if (IsCuptiHardwareEventSystemEnabled()) {
-        LOG(INFO)
-            << "CUPTI activity HW trace already enabled, continue with it.";
-      }
-    }
 
+    std::vector<CUpti_ActivityKind> enabled_activities;
+    enabled_activities.reserve(option_->activities_selected.size());
     if (using_v2_subscriber_api_) {
       RETURN_IF_CUPTI_ERROR(ActivityRegisterCallbacksV2(
           subscriber_, RequestCuptiActivityBuffer_v2,
@@ -1684,7 +1829,15 @@ absl::Status CuptiTracer::EnableActivityTracing() {
           // No V2 equivalent exists for this call.
           ConfigureActivityUnifiedMemoryCounter(true);
         }
-        RETURN_IF_CUPTI_ERROR(ActivityEnableV2(subscriber_, activity, nullptr));
+        ABSL_ASSIGN_OR_RETURN(bool enabled,
+                         CheckActivityEnableResult(
+                             cupti_interface_, activity,
+                             "ActivityEnableV2(subscriber_, activity, nullptr)",
+                             cupti_interface_->ActivityEnableV2(
+                                 subscriber_, activity, nullptr)));
+        if (enabled) {
+          enabled_activities.push_back(activity);
+        }
       }
     } else {
       RETURN_IF_CUPTI_ERROR(ActivityRegisterCallbacks(
@@ -1696,9 +1849,18 @@ absl::Status CuptiTracer::EnableActivityTracing() {
         if (activity == CUPTI_ACTIVITY_KIND_UNIFIED_MEMORY_COUNTER) {
           ConfigureActivityUnifiedMemoryCounter(true);
         }
-        RETURN_IF_CUPTI_ERROR(ActivityEnable(activity));
+        ABSL_ASSIGN_OR_RETURN(
+            bool enabled,
+            CheckActivityEnableResult(
+                cupti_interface_, activity, "ActivityEnable(activity)",
+                cupti_interface_->ActivityEnable(activity)));
+        if (enabled) {
+          enabled_activities.push_back(activity);
+        }
       }
     }
+    option_->activities_selected = std::move(enabled_activities);
+    std::move(reset_multi_subscriber_graph_trace).Cancel();
   }
   activity_tracing_enabled_ = true;
   return absl::OkStatus();
@@ -1706,6 +1868,23 @@ absl::Status CuptiTracer::EnableActivityTracing() {
 
 absl::Status CuptiTracer::DisableActivityTracing() {
   if (activity_tracing_enabled_) {
+    const bool reset_multi_subscriber_graph_trace =
+        using_v2_subscriber_api_ &&
+        absl::c_contains(option_->activities_selected,
+                         CUPTI_ACTIVITY_KIND_GRAPH_TRACE);
+    absl::Cleanup reset_graph_trace_cleanup = [&] {
+      if (reset_multi_subscriber_graph_trace && !cupti_interface_->Disabled()) {
+        uint8_t enable_graph_trace = 0;
+        size_t value_size = sizeof(enable_graph_trace);
+        if (cupti_interface_->ActivitySetAttributeV2(
+                /*subscriber=*/nullptr,
+                kCuptiActivityAttrEnableMultiSubscriberGraphTrace, &value_size,
+                &enable_graph_trace) != CUPTI_SUCCESS) {
+          LOG(WARNING) << "Failed to reset CUPTI multi-subscriber graph "
+                          "level trace attribute.";
+        }
+      }
+    };
     VLOG(1) << "Disabling activity tracing for "
             << option_->activities_selected.size() << " activities";
     for (auto activity : option_->activities_selected) {
@@ -1717,7 +1896,7 @@ absl::Status CuptiTracer::DisableActivityTracing() {
       // bug (https://partners.nvidia.com/Bug/ViewBug/5350647). Re-enable after
       // the fix. CUDA 13.0 has the fix, so no longer skip.
       if (activity == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL &&
-          cuda_versions::GetSafeCudaVersion() < 13000) {
+          !CanDisableConcurrentKernelActivity()) {
         VLOG(1) << "Skip disabling activity tracing for: " << activity
                 << " due to deadlock";
         continue;
@@ -1772,7 +1951,7 @@ absl::Status CuptiTracer::UnsubscribeAndClearSubscriber() {
   return 0;
 }
 
-uint64_t CuptiTracer::GetTimestampForSubscriber() const {
+absl::StatusOr<uint64_t> CuptiTracer::GetTimestampForSubscriber() const {
   if (!subscriber_is_v2_) {
     return CuptiTracer::GetTimestamp();
   }
@@ -1785,11 +1964,10 @@ uint64_t CuptiTracer::GetTimestampForSubscriber() const {
   if (timestamp_status == CUPTI_SUCCESS) {
     return tsc;
   }
-  LOG_FIRST_N(WARNING, 1) << "CUPTI V2 GetTimestamp failed for the subscriber; "
-                             "returning timestamp 0.";
-  // Return 0 for an unavailable V2 timestamp; dependent events may be dropped
-  // during time normalization.
-  return 0;
+  return absl::InternalError(absl::StrCat(
+      "CUPTI V2 GetTimestamp failed for the subscriber with status ",
+      static_cast<int>(timestamp_status), " (",
+      GetCuptiErrorString(cupti_interface_, timestamp_status), ")"));
 }
 
 // Resource callback happens logically inside a driver API call's enter/exit.
@@ -2039,6 +2217,70 @@ absl::Status CuptiTracer::ProcessActivityBuffer(CUcontext context,
         "Insufficient privilege to run libcupti (you need root permission).");
   }
   return "";
+}
+
+/*static*/ bool CuptiTracer::CanDisableConcurrentKernelActivity() {
+  return cuda_versions::GetSafeCudaVersion() >= 13000;
+}
+
+/*static*/ absl::Status CuptiTracer::EnableHES() {
+  static absl::Mutex mu(absl::kConstInit);
+  static bool is_hes_enabled ABSL_GUARDED_BY(mu) = false;
+
+  absl::MutexLock lock(mu);
+  if (is_hes_enabled) {
+    LOG(INFO) << "CUPTI activity HW trace already enabled.";
+    return absl::OkStatus();
+  }
+
+  CUresult cu_err = cuInit(0);
+  if (cu_err != CUDA_SUCCESS) {
+    return absl::InternalError(absl::StrCat(
+        "cuInit(0) failed with error code: ", static_cast<int>(cu_err)));
+  }
+
+  CUcontext ctx = nullptr;
+  if (cuCtxGetCurrent(&ctx) == CUDA_SUCCESS && ctx != nullptr) {
+    return absl::FailedPreconditionError(
+        "Cannot enable HES: a CUDA context is already active on the current "
+        "thread.");
+  }
+
+  int gpu_count = NumGpus();
+  for (int i = 0; i < gpu_count; ++i) {
+    CUdevice dev;
+    if (cuDeviceGet(&dev, i) == CUDA_SUCCESS) {
+      unsigned int flags = 0;
+      int active = 0;
+      if (cuDevicePrimaryCtxGetState(dev, &flags, &active) == CUDA_SUCCESS &&
+          active) {
+        return absl::FailedPreconditionError(absl::StrCat(
+            "Cannot enable HES: active primary CUDA context found on device ",
+            i));
+      }
+    }
+  }
+
+  CuptiInterface* cupti_interface = GetCuptiInterface();
+  auto err = cupti_interface->ActivityEnableHWTrace(true);
+  if (err == CUPTI_ERROR_NOT_SUPPORTED) {
+    LOG(INFO)
+        << "CUPTI activity HW trace not enabled due to not supported on this "
+           "platform!";
+    return absl::UnimplementedError(
+        "CUPTI activity HW trace not supported on this platform.");
+  }
+  if (err != CUPTI_SUCCESS) {
+    LOG(WARNING) << "Fail to enable CUPTI activity HW trace, CUPTI ERROR CODE: "
+                 << err << " (" << GetCuptiErrorString(cupti_interface, err)
+                 << ")";
+    return absl::InternalError(
+        absl::StrCat("Fail to enable CUPTI activity HW trace: ",
+                     GetCuptiErrorString(cupti_interface, err)));
+  }
+  LOG(INFO) << "CUPTI activity HW trace successfully enabled.";
+  is_hes_enabled = true;
+  return absl::OkStatus();
 }
 
 std::vector<CallbackAnnotationsAndEvents>

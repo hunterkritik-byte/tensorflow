@@ -124,8 +124,8 @@ Shape ExpandedFilterShape(const Shape& shape, int64_t group_count,
 std::vector<int32_t> GetMaskIds(int64_t group_size, int64_t group_count) {
   std::vector<int32_t> values;
   values.reserve(group_count * group_size);
-  for (int i = 0; i < group_count; ++i) {
-    for (int j = 0; j < group_size; ++j) {
+  for (int64_t i = 0; i < group_count; ++i) {
+    for (int64_t j = 0; j < group_size; ++j) {
       values.push_back(i);
     }
   }
@@ -216,6 +216,14 @@ absl::Status ConvolutionVisitor::HandleBatchGroupCount(
 
   if (batch_group_count == 1 ||
       (should_expand_ && !should_expand_(convolution))) {
+    return absl::OkStatus();
+  }
+
+  // Do not expand if we have block scaling or structured sparsity.
+  if (convolution->block_scaling_config().has_lhs() ||
+      convolution->block_scaling_config().has_rhs() ||
+      convolution->sparsity_config().has_lhs() ||
+      convolution->sparsity_config().has_rhs()) {
     return absl::OkStatus();
   }
 
@@ -316,7 +324,7 @@ absl::Status ConvolutionVisitor::HandleBatchGroupCount(
             /*batch_group_count=*/1, window, dim_numbers,
             convolution->precision_config(),
             /*preferred_element_type=*/convolution->shape().element_type(),
-            convolution->sparsity_config())
+            convolution->sparsity_config(), convolution->block_scaling_config())
             .value();
     convolution->SetupDerivedInstruction(new_convolution);
     CHECK_OK(computation_->ReplaceInstruction(
@@ -348,7 +356,7 @@ absl::Status ConvolutionVisitor::HandleBatchGroupCount(
     CHECK(!convolution->sparsity_config().has_lhs() &&
           !convolution->sparsity_config().has_rhs());
     auto new_convolution = add(HloInstruction::CreateConvolve(
-        expanded_filter_shape, activation, filter,
+        expanded_filter_shape, {activation, filter},
         /*feature_group_count=*/1, /*batch_group_count=*/1,
         convolution->window(), dim_numbers, convolution->precision_config(),
         convolution->sparsity_config()));
@@ -444,6 +452,13 @@ absl::Status ConvolutionVisitor::HandleConvolution(
     return absl::OkStatus();
   }
 
+  if (convolution->block_scaling_config().has_lhs() ||
+      convolution->block_scaling_config().has_rhs() ||
+      convolution->sparsity_config().has_lhs() ||
+      convolution->sparsity_config().has_rhs()) {
+    return absl::OkStatus();
+  }
+
   ConvolutionDimensionNumbers dim_numbers =
       convolution->convolution_dimension_numbers();
   auto filter = convolution->mutable_operand(1);
@@ -452,12 +467,6 @@ absl::Status ConvolutionVisitor::HandleConvolution(
   int64_t group_size = filter->shape().dimensions(kernel_input_feature_dim);
   int64_t kernel_output_feature_dim =
       dim_numbers.kernel_output_feature_dimension();
-  auto expanded_filter_shape = ExpandedFilterShape(filter->shape(), group_count,
-                                                   kernel_input_feature_dim);
-  HloInstruction* filter_mask =
-      GetExpandedFilterMask(filter->shape(), kernel_input_feature_dim,
-                            kernel_output_feature_dim, group_count, add);
-  HloInstruction* expanded_filter;
 
   if (group_size == 1) {
     bool depthwise_separable =
@@ -471,6 +480,11 @@ absl::Status ConvolutionVisitor::HandleConvolution(
     // We want to repeat 'filter' in the 'input_feature_dim' dimension
     // 'group_count' times.
     if (!is_cost_viable_(convolution) || filter_expansion_) {
+      auto expanded_filter_shape = ExpandedFilterShape(
+          filter->shape(), group_count, kernel_input_feature_dim);
+      HloInstruction* filter_mask =
+          GetExpandedFilterMask(filter->shape(), kernel_input_feature_dim,
+                                kernel_output_feature_dim, group_count, add);
       Shape reshaped_filter_shape =
           ShapeUtil::DeleteDimension(kernel_input_feature_dim, filter->shape());
       auto reshaped_filter =
@@ -482,7 +496,7 @@ absl::Status ConvolutionVisitor::HandleConvolution(
         }
         broadcast_dims.push_back(i);
       }
-      expanded_filter = add(HloInstruction::CreateBroadcast(
+      HloInstruction* expanded_filter = add(HloInstruction::CreateBroadcast(
           expanded_filter_shape, reshaped_filter, broadcast_dims));
 
       auto zero = add(HloInstruction::CreateConstant(
@@ -494,7 +508,7 @@ absl::Status ConvolutionVisitor::HandleConvolution(
           expanded_filter, zero_filter));
 
       auto new_convolution = HloInstruction::CreateConvolve(
-          convolution->shape(), convolution->mutable_operand(0), new_filter,
+          convolution->shape(), {convolution->mutable_operand(0), new_filter},
           /*feature_group_count=*/1, /*batch_group_count=*/1,
           convolution->window(), dim_numbers, convolution->precision_config());
       changed_ = true;
@@ -583,7 +597,7 @@ absl::Status ConvolutionVisitor::HandleConvolution(
         convolution->shape().element_type(), new_output_dimension);
     HloInstruction* new_convolution =
         computation_->AddInstruction(HloInstruction::CreateConvolve(
-            new_convolution_output_shape, new_activation, new_filter,
+            new_convolution_output_shape, {new_activation, new_filter},
             /*feature_group_count=*/group_count, /*batch_group_count=*/1,
             new_window, dim_numbers, convolution->precision_config()));
     changed_ = true;
@@ -677,7 +691,7 @@ absl::Status ConvolutionVisitor::HandleConvolution(
           /*batch_group_count=*/1, window, dim_numbers,
           convolution->precision_config(),
           /*preferred_element_type=*/convolution->shape().element_type(),
-          convolution->sparsity_config())
+          convolution->sparsity_config(), convolution->block_scaling_config())
           .value();
   convolution->SetupDerivedInstruction(new_convolution);
   changed_ = true;

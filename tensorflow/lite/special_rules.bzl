@@ -200,6 +200,7 @@ def flex_portable_tensorflow_deps():
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:optional",
+        "@com_google_absl//absl/types:span",
         "@eigen_archive//:eigen3",
         "@gemmlowp",
         "@icu//:common",
@@ -220,3 +221,7 @@ def tflite_copts_extra():
 def tflite_extra_arm_config_settings():
     """Defines extra ARM CPU config_setting targets. Currently empty."""
     return []
+
+def tflite_android_jni_library():
+    """Returns an optional Android JNI library target, or None."""
+    return None

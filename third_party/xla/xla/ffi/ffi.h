@@ -41,10 +41,10 @@ limitations under the License.
 #include "absl/base/optimization.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/executable_run_options.h"
 #include "xla/ffi/api/c_api.h"
 #include "xla/ffi/api/c_api_internal.h"  // IWYU pragma: keep
@@ -149,7 +149,8 @@ class AnyBuffer {
 
   ABSL_ATTRIBUTE_ALWAYS_INLINE size_t size_bytes() const {
     if (ABSL_PREDICT_TRUE(primitive_util::IsArrayType(element_type()))) {
-      return primitive_util::ByteWidth(element_type()) * element_count();
+      return CeilOfRatio<size_t>(
+          primitive_util::StorageBitWidth(element_type()) * element_count(), 8);
     }
     return 0;
   }
@@ -208,7 +209,8 @@ class Buffer {
 
   ABSL_ATTRIBUTE_ALWAYS_INLINE size_t size_bytes() const {
     if constexpr (primitive_util::IsArrayType(dtype)) {
-      return primitive_util::ByteWidth(dtype) * element_count();
+      return CeilOfRatio<size_t>(
+          primitive_util::StorageBitWidth(dtype) * element_count(), 8);
     }
     return 0;
   }
@@ -723,6 +725,11 @@ static std::optional<T> DecodeInternalCtx(const XLA_FFI_Api* api,
 }
 
 }  // namespace internal
+
+// Decode per-execution custom options using the same dictionary interface.
+template <>
+struct CtxDecoding<CustomOptions>
+    : internal::CustomOptionsDecoding<Dictionary> {};
 
 template <>
 struct CtxDecoding<DeviceOrdinal> {

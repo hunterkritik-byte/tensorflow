@@ -107,6 +107,13 @@ class CallGraphNode {
   // Returns the context in which this computation is called.
   CallContext context() const { return context_; }
 
+  // Returns true if this computation is called in an embedded context
+  // (kEmbedded or kBoth), including transitively through control-flow
+  // computations.
+  bool IsEmbedded() const {
+    return context_ == CallContext::kEmbedded || context_ == CallContext::kBoth;
+  }
+
   // Returns the depth of this node in the call graph. The depth is defined as
   // the length of the longest call chain from a computation with no callers
   // (usually the entry computation node) to this node.
@@ -327,6 +334,12 @@ class CallGraph {
   // sequential context. The call graph of a module can be flattened with
   // FlattenCallGraph.
   bool IsFlattened() const;
+
+  // Returns whether the call graph is flat for control flow (kWhile and
+  // kConditional). All called computations of control flow instructions must be
+  // called by exactly one control flow instruction, and each called computation
+  // of a control flow instruction should be separate from each other.
+  bool IsFlatOnControlFlow() const;
 
   // Returns a vector of instructions calling the passed computation.
   // (Often a vector of size 1.)

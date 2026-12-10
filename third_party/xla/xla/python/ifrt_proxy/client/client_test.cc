@@ -14,7 +14,9 @@
 
 #include "xla/python/ifrt_proxy/client/client.h"
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,8 +42,10 @@
 #include "xla/python/ifrt/serdes_version.h"
 #include "xla/python/ifrt/shape.h"
 #include "xla/python/ifrt/sharding.h"
+#include "xla/python/ifrt/value.h"
 #include "xla/python/ifrt_proxy/client/array.h"
 #include "xla/python/ifrt_proxy/client/client_session.h"
+#include "xla/python/ifrt_proxy/client/executable.h"
 #include "xla/python/ifrt_proxy/client/host_buffer.h"
 #include "xla/python/ifrt_proxy/client/mock_client_session.h"
 #include "xla/python/ifrt_proxy/client/mock_host_buffer.h"
@@ -49,7 +53,7 @@
 #include "xla/python/ifrt_proxy/common/ifrt_service.pb.h"
 #include "xla/python/ifrt_proxy/common/types.h"
 #include "xla/python/ifrt_proxy/common/versions.h"
-#include "xla/service/computation_placer.h"
+#include "xla/service/device_assignment.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/statusor.h"
@@ -111,6 +115,7 @@ class ClientTest : public ::testing::TestWithParam</*protocol_version=*/int> {
             device_kind: "mock"
             default_memory_id: 0
             memory_ids: [ 0 ]
+            platform_name: "tpu"
             attributes {
               attributes {
                 key: "name"
@@ -124,6 +129,7 @@ class ClientTest : public ::testing::TestWithParam</*protocol_version=*/int> {
             device_kind: "mock"
             default_memory_id: 1
             memory_ids: [ 1 ]
+            platform_name: "cpu"
             attributes {
               attributes {
                 key: "name"
@@ -156,6 +162,7 @@ class ClientTest : public ::testing::TestWithParam</*protocol_version=*/int> {
 
     TF_ASSERT_OK_AND_ASSIGN(client_, Client::Create(rpc_helper_, response));
     TF_ASSERT_OK_AND_ASSIGN(device_, client_->LookupDevice(DeviceId(0)));
+    TF_ASSERT_OK_AND_ASSIGN(cpu_device_, client_->LookupDevice(DeviceId(1)));
   }
 
   std::shared_ptr<MockClientSession> session_;
@@ -165,6 +172,7 @@ class ClientTest : public ::testing::TestWithParam</*protocol_version=*/int> {
   std::shared_ptr<xla::PjRtLayout> layout_1_;
   std::shared_ptr<xla::PjRtLayout> layout_2_;
   xla::ifrt::Device* device_;
+  xla::ifrt::Device* cpu_device_;
 };
 
 TEST_P(ClientTest, Init) {
@@ -189,7 +197,7 @@ TEST_P(ClientTest, Init) {
   ASSERT_THAT(device0->Memories(), SizeIs(1));
   auto* const memory0 = device0->Memories()[0];
   EXPECT_EQ(memory0->Id(), 0);
-  EXPECT_EQ(memory0->Kind().memory_kind(), "mock");
+  EXPECT_EQ(memory0->Kind().value(), "mock");
   EXPECT_THAT(memory0->Devices(), UnorderedElementsAre(device0));
   EXPECT_THAT(device0->DefaultMemory(), absl_testing::IsOkAndHolds(memory0));
 
@@ -203,7 +211,7 @@ TEST_P(ClientTest, Init) {
   ASSERT_THAT(device1->Memories(), SizeIs(1));
   auto* const memory1 = device1->Memories()[0];
   EXPECT_EQ(memory1->Id(), 1);
-  EXPECT_EQ(memory1->Kind().memory_kind(), "mock");
+  EXPECT_EQ(memory1->Kind().value(), "mock");
   EXPECT_THAT(memory1->Devices(), UnorderedElementsAre(device1));
   EXPECT_THAT(device1->DefaultMemory(), absl_testing::IsOkAndHolds(memory1));
 
@@ -287,12 +295,51 @@ TEST_P(ClientTest, CopyArraysDefaultLayoutSuccess) {
       client_->CopyArrays(absl::MakeSpan(arrays), std::move(device_list),
                           MemoryKind("mock"), ArrayCopySemantics::kAlwaysCopy));
   ASSERT_THAT(copied_arrays, SizeIs(2));
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> layout_1,
-                          copied_arrays[0].get()->pjrt_layout());
-  EXPECT_EQ(layout_1, nullptr);
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> layout_2,
-                          copied_arrays[1].get()->pjrt_layout());
-  EXPECT_EQ(layout_2, nullptr);
+  EXPECT_EQ(copied_arrays[0].get()->pjrt_layout(), nullptr);
+  EXPECT_EQ(copied_arrays[1].get()->pjrt_layout(), nullptr);
+}
+
+TEST_P(ClientTest, CopyArraysMemoryKindCombinations) {
+  IfrtResponse response;
+  response.mutable_copy_arrays_response()->add_array_handles(1);
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kCopyArraysRequest)))
+      .WillRepeatedly(MockClientSessionReturnResponse(response));
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kDestructArrayRequest)))
+      .WillRepeatedly(MockClientSessionReturnResponse(IfrtResponse()));
+
+  struct Case {
+    std::optional<MemoryKind> kind;
+    absl::string_view expected;
+  };
+  const std::vector<Case> kCases = {
+      {std::nullopt, "device"},
+      {MemoryKind(), "device"},
+      {MemoryKind("device"), "device"},
+      {MemoryKind("pinned_host"), "pinned_host"},
+  };
+
+  for (const Case& src : kCases) {
+    for (const Case& dst : kCases) {
+      auto sharding = SingleDeviceSharding::Create(
+          device_, src.kind.value_or(MemoryKind()));
+      std::vector<ArrayRef> arrays = {tsl::MakeRef<Array>(
+          client_.get(), rpc_helper_, DType(DType::kF64), Shape({1, 2, 3}),
+          std::move(sharding), ArrayHandle{1234}, /*layout=*/nullptr)};
+      ASSERT_OK_AND_ASSIGN(DeviceListRef devices,
+                           client_->MakeDeviceList({device_}));
+
+      ASSERT_OK_AND_ASSIGN(
+          std::vector<ArrayRef> copied,
+          client_->CopyArrays(absl::MakeSpan(arrays), std::move(devices),
+                              dst.kind, ArrayCopySemantics::kAlwaysCopy));
+      ASSERT_THAT(copied, SizeIs(1));
+
+      EXPECT_EQ(copied[0]->sharding().memory_kind().value(),
+                dst.kind.has_value() ? dst.expected : src.expected);
+    }
+  }
 }
 
 TEST_P(ClientTest, CopyArraysCustomLayoutSuccess) {
@@ -325,12 +372,69 @@ TEST_P(ClientTest, CopyArraysCustomLayoutSuccess) {
       client_->CopyArrays(absl::MakeSpan(arrays), std::move(device_list),
                           MemoryKind("mock"), ArrayCopySemantics::kAlwaysCopy));
   ASSERT_THAT(copied_arrays, SizeIs(2));
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> layout_1,
-                          copied_arrays[0].get()->pjrt_layout());
+  std::shared_ptr<const xla::PjRtLayout> layout_1 =
+      copied_arrays[0].get()->pjrt_layout();
   EXPECT_EQ(layout_1->ToString(), layout_1_->ToString());
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> layout_2,
-                          copied_arrays[1].get()->pjrt_layout());
+  std::shared_ptr<const xla::PjRtLayout> layout_2 =
+      copied_arrays[1].get()->pjrt_layout();
   EXPECT_EQ(layout_2->ToString(), layout_2_->ToString());
+}
+
+TEST_P(ClientTest, CopyArraysCustomLayoutResetForCpuDestination) {
+  std::shared_ptr<xla::ifrt::SingleDeviceSharding> sharding =
+      xla::ifrt::SingleDeviceSharding::Create(device_, xla::ifrt::MemoryKind());
+  auto array = tsl::MakeRef<Array>(client_.get(), rpc_helper_,
+                                   DType(DType::kF64), Shape({1, 2, 3}),
+                                   sharding, ArrayHandle{1234}, layout_1_);
+
+  IfrtResponse response;
+  response.mutable_copy_arrays_response()->add_array_handles(1);
+
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kCopyArraysRequest)))
+      .WillOnce(MockClientSessionReturnResponse(response));
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kDestructArrayRequest)))
+      .WillRepeatedly(MockClientSessionReturnResponse(IfrtResponse()));
+
+  std::vector<tsl::RCReference<xla::ifrt::Array>> arrays = {array};
+  TF_ASSERT_OK_AND_ASSIGN(DeviceListRef device_list,
+                          client_->MakeDeviceList({cpu_device_}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto copied_arrays,
+      client_->CopyArrays(absl::MakeSpan(arrays), std::move(device_list),
+                          MemoryKind("mock"), ArrayCopySemantics::kAlwaysCopy));
+  ASSERT_THAT(copied_arrays, SizeIs(1));
+  EXPECT_EQ(copied_arrays[0].get()->pjrt_layout(), nullptr);
+}
+
+TEST_P(ClientTest, CopyArraysCustomLayoutResetForCpuSource) {
+  std::shared_ptr<xla::ifrt::SingleDeviceSharding> sharding =
+      xla::ifrt::SingleDeviceSharding::Create(cpu_device_,
+                                              xla::ifrt::MemoryKind());
+  auto array = tsl::MakeRef<Array>(client_.get(), rpc_helper_,
+                                   DType(DType::kF64), Shape({1, 2, 3}),
+                                   sharding, ArrayHandle{1234}, layout_1_);
+
+  IfrtResponse response;
+  response.mutable_copy_arrays_response()->add_array_handles(1);
+
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kCopyArraysRequest)))
+      .WillOnce(MockClientSessionReturnResponse(response));
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kDestructArrayRequest)))
+      .WillRepeatedly(MockClientSessionReturnResponse(IfrtResponse()));
+
+  std::vector<tsl::RCReference<xla::ifrt::Array>> arrays = {array};
+  TF_ASSERT_OK_AND_ASSIGN(DeviceListRef device_list,
+                          client_->MakeDeviceList({device_}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto copied_arrays,
+      client_->CopyArrays(absl::MakeSpan(arrays), std::move(device_list),
+                          MemoryKind("mock"), ArrayCopySemantics::kAlwaysCopy));
+  ASSERT_THAT(copied_arrays, SizeIs(1));
+  EXPECT_EQ(copied_arrays[0].get()->pjrt_layout(), nullptr);
 }
 
 TEST_P(ClientTest, CopyArraysFailsWithNonProxyArray) {
@@ -438,9 +542,110 @@ TEST_P(ClientTest, ReshardArraysSuccess) {
       client_->ReshardArrays(absl::MakeSpan(arrays), absl::MakeSpan(specs),
                              ArrayCopySemantics::kAlwaysCopy));
   ASSERT_THAT(reshared_arrays, SizeIs(1));
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> layout,
-                          reshared_arrays[0]->pjrt_layout());
+  std::shared_ptr<const xla::PjRtLayout> layout =
+      reshared_arrays[0]->pjrt_layout();
   EXPECT_EQ(layout->ToString(), layout_2_->ToString());
+}
+
+TEST_P(ClientTest, CancelExecutionSuccess) {
+  auto cancellation_handle = std::make_shared<CancellationHandle>(1234);
+  if (GetParam() >= protocol_version::kCancelExecution) {
+    IfrtResponse response;
+    response.mutable_cancel_execution_response();
+    EXPECT_CALL(*session_, Enqueue(Pointee(Partially(EquivToProto(
+                               R"pb(
+                                 cancel_execution_request {
+                                   cancellation_handle: 1234
+                                   error {
+                                     code: 1  # CANCELLED
+                                     message: "cancelled"
+                                   }
+                                 }
+                               )pb")))))
+        .WillOnce(MockClientSessionReturnResponse(response));
+  } else {
+    EXPECT_CALL(
+        *session_,
+        Enqueue(IfrtRequestOfType(IfrtRequest::kCancelExecutionRequest)))
+        .Times(0);
+  }
+
+  client_->CancelExecution(std::move(cancellation_handle),
+                           absl::CancelledError("cancelled"));
+}
+
+TEST_P(ClientTest, HashValues) {
+  constexpr uint64_t kHandle0 = 1234;
+  constexpr uint64_t kHandle1 = 5678;
+  constexpr uint64_t kHash0 = 111;
+  constexpr uint64_t kHash1 = 222;
+
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kDestructArrayRequest)))
+      .WillRepeatedly(MockClientSessionReturnResponse(IfrtResponse()));
+
+  ShardingRef sharding =
+      xla::ifrt::SingleDeviceSharding::Create(device_, xla::ifrt::MemoryKind());
+  auto array0 = tsl::MakeRef<Array>(
+      client_.get(), rpc_helper_, DType(DType::kF64), Shape({1, 2, 3}),
+      sharding, ArrayHandle{kHandle0}, /*layout=*/nullptr);
+  auto array1 = tsl::MakeRef<Array>(
+      client_.get(), rpc_helper_, DType(DType::kF64), Shape({1, 2, 3}),
+      sharding, ArrayHandle{kHandle1}, /*layout=*/nullptr);
+  std::vector<ValueRef> values = {array0, array1};
+
+  if (Version().protocol_version() < protocol_version::kClientHashValues) {
+    EXPECT_THAT(client_
+                    ->HashValues(absl::MakeSpan(values),
+                                 xla::ifrt::Client::HashMode::kLogical)
+                    .Await(),
+                absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+    return;
+  }
+
+  IfrtResponse response;
+  response.mutable_hash_values_response()->add_hashes(kHash0);
+  response.mutable_hash_values_response()->add_hashes(kHash1);
+
+  EXPECT_CALL(*session_, Enqueue(Pointee(Partially(EquivToProto(
+                             R"pb(
+                               hash_values_request {
+                                 value_handles: [ 1234, 5678 ]
+                                 hash_mode: HASH_MODE_LOGICAL
+                               }
+                             )pb")))))
+      .WillOnce(MockClientSessionReturnResponse(response));
+
+  ASSERT_OK_AND_ASSIGN(std::vector<uint64_t> hashes,
+                       client_
+                           ->HashValues(absl::MakeSpan(values),
+                                        xla::ifrt::Client::HashMode::kLogical)
+                           .Await());
+  EXPECT_THAT(hashes, ElementsAre(kHash0, kHash1));
+}
+
+TEST_P(ClientTest, BytesDTypeVersionGateOnClientRpcs) {
+  if (GetParam() >= protocol_version::kBytesDType) {
+    return;
+  }
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kDestructArrayRequest)))
+      .WillRepeatedly(MockClientSessionReturnResponse(IfrtResponse()));
+  EXPECT_THAT(client_->GetDefaultPjRtLayout(DType(DType::kBytes), {1}, device_,
+                                            MemoryKind()),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+
+  ShardingRef sharding = SingleDeviceSharding::Create(device_, MemoryKind());
+  auto src_array = tsl::MakeRef<Array>(client_.get(), rpc_helper_,
+                                       DType(DType::kF32), Shape({1}), sharding,
+                                       ArrayHandle{1234}, /*layout=*/nullptr);
+  std::vector<ArrayRef> arrays = {src_array};
+  std::vector<ArraySpec> specs = {
+      ArraySpec{DType(DType::kBytes), Shape({1}), sharding}};
+  EXPECT_THAT(
+      client_->ReshardArrays(absl::MakeSpan(arrays), absl::MakeSpan(specs),
+                             ArrayCopySemantics::kAlwaysCopy),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
 }
 
 INSTANTIATE_TEST_SUITE_P(

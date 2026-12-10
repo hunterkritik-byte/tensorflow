@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -25,10 +26,13 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
+#include "mlir/IR/Attributes.h"  // from @llvm-project
 #include "mlir/IR/Builders.h"  // from @llvm-project
 #include "mlir/IR/BuiltinAttributes.h"  // from @llvm-project
 #include "mlir/IR/BuiltinOps.h"  // from @llvm-project
@@ -36,17 +40,24 @@ limitations under the License.
 #include "mlir/IR/OwningOpRef.h"  // from @llvm-project
 #include "mlir/IR/Value.h"  // from @llvm-project
 #include "mlir/IR/Verifier.h"  // from @llvm-project
+#include "mlir/Support/LLVM.h"  // from @llvm-project
 #include "mlir/Support/LogicalResult.h"  // from @llvm-project
+#include "tensorflow/compiler/mlir/tensorflow/ir/host_runtime/tfrt_ops.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/dump_mlir_util.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/error_util.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/visitor.h"
 #include "tensorflow/compiler/mlir/tf2xla/api/v2/cluster_tf.h"
+#include "tensorflow/compiler/mlir/tfrt/transforms/ifrt/tf2hlo.h"
 #include "tensorflow/compiler/mlir/tfrt/transforms/ifrt/tf_ifrt_passes.h"
 #include "tensorflow/compiler/mlir/tfrt/transforms/tpu_passes.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
+#include "tensorflow/core/common_runtime/device_mgr.h"
+#include "tensorflow/core/framework/device.h"
+#include "tensorflow/core/framework/resource_mgr.h"
 #include "tensorflow/core/tfrt/ifrt/ifrt_executable_registry.h"
 #include "tensorflow/core/tfrt/ifrt/ifrt_model_context.h"
+#include "tensorflow/core/tfrt/ifrt/ifrt_program.h"
 #include "tensorflow/core/tfrt/ifrt/ifrt_serving_executable.h"
 #include "tensorflow/core/tfrt/runtime/runtime.h"
 #include "tsl/profiler/lib/traceme.h"
@@ -54,6 +65,34 @@ limitations under the License.
 namespace tensorflow {
 namespace ifrt_serving {
 namespace {
+
+// Returns the `variable_arg_indices` shared by all call sites of `program_id`
+// (which are either all tf.IfrtCall or all tf.AsyncIfrtCall), or std::nullopt
+// if the call sites disagree.
+std::optional<std::vector<int>> GetVariableArgIndices(mlir::ModuleOp module,
+                                                      int64_t program_id) {
+  std::optional<std::vector<int>> result;
+  bool consistent = true;
+  auto collect = [&](auto call) {
+    if (call.getProgramId() != program_id) return;
+    std::vector<int> indices;
+    for (mlir::Attribute attr : call.getVariableArgIndices()) {
+      indices.push_back(mlir::cast<mlir::IntegerAttr>(attr).getInt());
+    }
+    if (!result.has_value()) {
+      result = std::move(indices);
+    } else if (*result != indices) {
+      consistent = false;
+    }
+  };
+  module.walk([&](mlir::TF::IfrtCallOp call) { collect(call); });
+  module.walk([&](mlir::TF::AsyncIfrtCallOp call) { collect(call); });
+  if (!consistent) {
+    return std::nullopt;
+  }
+  return result.value_or(std::vector<int>());
+}
+
 absl::StatusOr<std::vector<ServingExecutableRegistry::Handle>>
 CompileAndRegisterIfrtPrograms(absl::string_view model_name,
                                mlir::ModuleOp module,
@@ -81,6 +120,13 @@ CompileAndRegisterIfrtPrograms(absl::string_view model_name,
     // Remove the attribute inherited from saved model loading. They impose
     // additional constraint on public functions that are not necessary.
     submodule->get()->removeAttr("tf_saved_model.semantics");
+    // `tf_ifrt.modified_variable_names` is set on the outer module by
+    // SinkVariableAsNamedArrayPass and lists variables written by host-side
+    // AssignVariableOps anywhere in the client graph. CreatePrunedModule clones
+    // it onto the submodule, but it says nothing about the TPU program. Drop it
+    // so that identical TPU clusters extracted from different client graphs
+    // (with different host-side writes) still get the same fingerprint below.
+    submodule->get()->removeAttr("tf_ifrt.modified_variable_names");
     submodule->get().walk([&](mlir::func::FuncOp func) {
       if (func.getSymName() == entry_function_name) {
         func.setName("main");
@@ -96,29 +142,74 @@ CompileAndRegisterIfrtPrograms(absl::string_view model_name,
       func->removeAttr("tfrt_ifrt_serving.program_id");
     });
 
+    const uint64_t submodule_fingerprint =
+        MlirModuleFingerprint(submodule->get());
+    // Call sites with identical TPU programs share one `IfrtProgram`, so the
+    // program is compiled once for all of them, while each call site gets its
+    // own `IfrtServingExecutable` that binds its own variables (identical
+    // clusters with different weights, e.g. of different signatures, stay
+    // correct). The program takes loaded variables at the call site's
+    // `variable_arg_indices`, which are not part of the submodule, so they are
+    // part of the key. If call sites of this program disagree, the program is
+    // not shared.
+    const std::optional<std::vector<int>> variable_arg_indices =
+        GetVariableArgIndices(module, program_id);
+    auto create_program = [&]() {
+      return IfrtProgram::Create(
+          model_name, entry_function_name.str(), *std::move(submodule),
+          ifrt_model_context.GetClient(), ifrt_model_context.GetDeviceMgr(),
+          ifrt_model_context.GetShapeRepresentationFn(),
+          ifrt_model_context.GetIfrtServingCoreSelector(),
+          ifrt_model_context.GetCompilationEnvOrOverrides(),
+          ifrt_model_context.GetTfToHloCompiler(),
+          ifrt_model_context.GetPersistentCompilationCache(),
+          ifrt_model_context.use_undonatable_buffer_converter(),
+          ifrt_model_context.device_ids());
+    };
+    std::shared_ptr<IfrtProgram> program;
+    if (variable_arg_indices.has_value()) {
+      TF_ASSIGN_OR_RETURN(program, ifrt_model_context.GetOrCreateProgram(
+                                       submodule_fingerprint,
+                                       *variable_arg_indices, create_program));
+    } else if (!ifrt_model_context.IsFrozen()) {
+      TF_ASSIGN_OR_RETURN(program, create_program());
+    }
+
+    // After freeze, a call site can only be served by a program compiled
+    // during warmup.
+    if (program == nullptr) {
+      if (ifrt_model_context.HasProgramWithFingerprint(submodule_fingerprint)) {
+        return absl::FailedPreconditionError(absl::StrCat(
+            "Cannot compile IFRT programs after the model is frozen. The TPU "
+            "program was compiled during warmup, but with different "
+            "variable_arg_indices than this call site [",
+            variable_arg_indices.has_value()
+                ? absl::StrJoin(*variable_arg_indices, ", ")
+                : "inconsistent",
+            "]."));
+      }
+      return absl::FailedPreconditionError(
+          "Cannot compile IFRT programs after the model is frozen. Please make "
+          "sure warmup covers all signatures by following go/tf-model-warmup.");
+    }
+
     TF_ASSIGN_OR_RETURN(
         auto executable,
         IfrtServingExecutable::Create(
-            program_id, model_name, entry_function_name.str(),
-            *std::move(submodule), ifrt_model_context.GetClient(),
+            program_id, std::move(program), ifrt_model_context.GetClient(),
             &ifrt_model_context.GetThreadPool(),
             &ifrt_model_context.GetLoadedVariableRegistry(),
             &ifrt_model_context.GetRestoreTensorRegistry(),
             ifrt_model_context.checkpoint_loader_queue(),
-            ifrt_model_context.GetDeviceMgr(),
-            ifrt_model_context.GetShapeRepresentationFn(),
             ifrt_model_context.GetIfrtServingCoreSelector(),
-            ifrt_model_context.GetCompilationEnvOrOverrides(),
-            ifrt_model_context.GetTfToHloCompiler(),
-            ifrt_model_context.GetPersistentCompilationCache(),
             ifrt_model_context.GetH2DTransferExecutorFactory(),
-            ifrt_model_context.use_output_arena()));
+            ifrt_model_context.use_output_arena(),
+            ifrt_model_context.use_undonatable_buffer_converter()));
 
     // Register the Ifrt program to `ServingExecutableRegistry` so that
     // the client TF program can invoke them via `IfrtCall` op.
     TF_ASSIGN_OR_RETURN(auto handle, ServingExecutableRegistry::Register(
                                          program_id, std::move(executable)));
-
     handles.push_back(std::move(handle));
   }
 
@@ -135,6 +226,37 @@ absl::Status CompileTensorflowForIfrtServing(
       module, model_name,
       ifrt_model_context.enable_propagate_static_shapes_pass(),
       enable_async_ifrt));
+
+  // Collect the modified-variable report emitted by
+  // SinkVariableAsNamedArrayPass. The union of these reports across all
+  // compiled modules identifies host-needed variables for
+  // IfrtModelContext::Freeze() (freeze-time host variable mode). This is
+  // only complete if every signature is compiled before Freeze() is called.
+  tensorflow::DeviceMgr* device_mgr = ifrt_model_context.GetDeviceMgr();
+  tensorflow::Device* host = device_mgr ? device_mgr->HostCPU() : nullptr;
+  if (!ifrt_model_context.IsFrozen() && host != nullptr) {
+    if (auto modified = module->getAttrOfType<mlir::ArrayAttr>(
+            "tf_ifrt.modified_variable_names")) {
+      for (auto entry : modified.getAsRange<mlir::ArrayAttr>()) {
+        // The runtime name of the variable, as `GetRuntimeNameFromVarHandle`
+        // returns it for the handle that `tf.VarHandleOp` creates on the host:
+        // an empty container means the resource manager's default container.
+        absl::string_view container =
+            mlir::cast<mlir::StringAttr>(entry[0]).getValue();
+        absl::string_view shared_name =
+            mlir::cast<mlir::StringAttr>(entry[1]).getValue();
+        if (container.empty()) {
+          container = host->resource_manager()->default_container();
+        }
+        // Ignore NOT_FOUND errors: some modified variables may be host-only
+        // variables managed directly in ResourceManager and not present in
+        // the checkpoint restore registry.
+        ifrt_model_context.GetRestoreTensorRegistry()
+            .SetUsedByHost(absl::StrCat(container, "__", shared_name))
+            .IgnoreError();
+      }
+    }
+  }
 
   TF_ASSIGN_OR_RETURN(
       auto handles,
@@ -160,12 +282,6 @@ absl::Status IfrtBackendCompiler::CompileTensorflow(
   if (!ifrt_model_context.has_value()) {
     return absl::InternalError(
         "Failed to find model context for ifrt serving.");
-  }
-
-  if ((*ifrt_model_context)->IsFrozen()) {
-    return absl::FailedPreconditionError(
-        "Cannot compile IFRT programs after the model is frozen. Please make "
-        "sure warmup covers all signatures by following go/tf-model-warmup.");
   }
 
   mlir::StatusScopedDiagnosticHandler diag_handler(module->getContext());

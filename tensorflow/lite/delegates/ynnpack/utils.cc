@@ -22,6 +22,7 @@ limitations under the License.
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <vector>
 
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
@@ -97,8 +98,6 @@ ynn_type GetYnnType(TfLiteType type) {
       return ynn_type_uint8;
     case kTfLiteInt4:
       return ynn_type_int4;
-    case kTfLiteUInt4:
-      return ynn_type_uint4;
     case kTfLiteInt2:
       return ynn_type_int2;
     case kTfLiteBool:
@@ -276,7 +275,20 @@ bool IsSupportedQuantization(const TfLiteTensor& tensor,
       static_cast<const TfLiteAffineQuantization*>(tensor.quantization.params);
   if (!params) return false;
   if (!params->scale) return false;
-  if (params->scale->size != 1 && !allow_per_channel) return false;
+  if (params->scale->size != 1) {
+    if (!allow_per_channel) return false;
+    const int axis = params->quantized_dimension;
+    if (!tensor.dims || axis < 0 || axis >= tensor.dims->size ||
+        tensor.dims->size > YNN_MAX_TENSOR_RANK ||
+        tensor.dims->data[axis] != params->scale->size) {
+      return false;
+    }
+    if (!params->zero_point ||
+        (params->zero_point->size != params->scale->size &&
+         params->zero_point->size != 1)) {
+      return false;
+    }
+  }
   if (tensor.type == kTfLiteUInt8) {
     if (!params->zero_point) return false;
     if (params->zero_point->size != params->scale->size &&
@@ -300,7 +312,7 @@ size_t YnnTypeElementCount(ynn_type type) {
   }
 }
 
-bool IsTensorSupported(const TfLiteTensor& tensor, bool allow_per_channel) {
+bool IsTensorTypeSupported(const TfLiteTensor& tensor) {
   if (tensor.type == kTfLiteBool) return false;
   ynn_type type = GetYnnType(tensor.type);
   if (type == ynn_type_invalid) return false;
@@ -311,7 +323,12 @@ bool IsTensorSupported(const TfLiteTensor& tensor, bool allow_per_channel) {
         tensor.dims->size == 0 ? 1 : tensor.dims->data[tensor.dims->size - 1];
     if (dense_dim % element_count != 0) return false;
   }
-  return IsSupportedQuantization(tensor, allow_per_channel);
+  return true;
+}
+
+bool IsTensorSupported(const TfLiteTensor& tensor, bool allow_per_channel) {
+  return IsTensorTypeSupported(tensor) &&
+         IsSupportedQuantization(tensor, allow_per_channel);
 }
 
 bool QuantizationParamsEqual(const TfLiteTensor& tensor1,
@@ -392,11 +409,221 @@ TfLiteStatus DefineScalarConstant(TfLiteContext* context,
   }
 }
 
+TfLiteStatus ResolveZeroPointTensorIndex(TfLiteContext* context,
+                                         const TfLiteTensor& quantized_tensor,
+                                         int scale_idx, int zp_idx,
+                                         int* resolved_zp_idx) {
+  TF_LITE_ENSURE(context, resolved_zp_idx != nullptr);
+  TF_LITE_ENSURE(context, scale_idx >= 0 && scale_idx < context->tensors_size);
+  const TfLiteTensor& scale_tensor = context->tensors[scale_idx];
+  TF_LITE_ENSURE(context, &scale_tensor != &quantized_tensor);
+  TF_LITE_ENSURE(context,
+                 IsConstant(scale_tensor) && scale_tensor.data.raw != nullptr);
+  TF_LITE_ENSURE(context, IsTensorSupported(scale_tensor));
+  TF_LITE_ENSURE(context, scale_tensor.type == kTfLiteFloat32 ||
+                              scale_tensor.type == kTfLiteFloat16 ||
+                              scale_tensor.type == kTfLiteBFloat16);
+  TF_LITE_ENSURE(context, scale_tensor.dims != nullptr);
+
+  if (zp_idx < 0) {
+    *resolved_zp_idx = -1;
+    return kTfLiteOk;
+  }
+  TF_LITE_ENSURE(context, zp_idx < context->tensors_size);
+  const TfLiteTensor& zp_tensor = context->tensors[zp_idx];
+  const bool is_int_zp_type =
+      zp_tensor.type == kTfLiteInt8 || zp_tensor.type == kTfLiteUInt8 ||
+      zp_tensor.type == kTfLiteInt4 || zp_tensor.type == kTfLiteInt2 ||
+      zp_tensor.type == kTfLiteInt32;
+  bool broadcast_compatible = zp_tensor.dims != nullptr &&
+                              zp_tensor.dims->size <= scale_tensor.dims->size;
+  if (broadcast_compatible) {
+    const int rank_offset = scale_tensor.dims->size - zp_tensor.dims->size;
+    for (int d = 0; d < zp_tensor.dims->size; ++d) {
+      const int zp_dim = zp_tensor.dims->data[d];
+      const int scale_dim = scale_tensor.dims->data[rank_offset + d];
+      if (zp_dim <= 0 || (zp_dim != 1 && zp_dim != scale_dim)) {
+        broadcast_compatible = false;
+        break;
+      }
+    }
+  }
+  const bool is_valid_zp =
+      zp_idx != scale_idx && &zp_tensor != &quantized_tensor &&
+      IsConstant(zp_tensor) && zp_tensor.data.raw != nullptr &&
+      IsTensorSupported(zp_tensor) && is_int_zp_type && broadcast_compatible;
+  if (zp_idx == 0 &&
+      (!is_valid_zp || zp_tensor.dims->size != scale_tensor.dims->size)) {
+    *resolved_zp_idx = -1;
+    return kTfLiteOk;
+  }
+  TF_LITE_ENSURE(context, is_valid_zp);
+  *resolved_zp_idx = zp_idx;
+  return kTfLiteOk;
+}
+
+namespace {
+
+bool IsAllZero(const TfLiteTensor& tensor) {
+  const int count = tflite::NumElements(&tensor);
+  switch (tensor.type) {
+    case kTfLiteFloat32:
+      return std::all_of(tensor.data.f, tensor.data.f + count,
+                         [](float v) { return v == 0.0f; });
+    case kTfLiteInt32:
+      return std::all_of(tensor.data.i32, tensor.data.i32 + count,
+                         [](int32_t v) { return v == 0; });
+    case kTfLiteInt8:
+      return std::all_of(tensor.data.int8, tensor.data.int8 + count,
+                         [](int8_t v) { return v == 0; });
+    case kTfLiteUInt8:
+      return std::all_of(tensor.data.uint8, tensor.data.uint8 + count,
+                         [](uint8_t v) { return v == 0; });
+    case kTfLiteFloat16:
+    case kTfLiteBFloat16: {
+      const auto* data = reinterpret_cast<const uint16_t*>(tensor.data.raw);
+      return std::all_of(data, data + count,
+                         [](uint16_t bits) { return (bits & 0x7fff) == 0; });
+    }
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
+TfLiteStatus GetMatMulWeightQuantization(TfLiteContext* context,
+                                         const TfLiteTensor& weights,
+                                         int k_axis, int n_axis,
+                                         bool allow_blockwise,
+                                         MatMulWeightQuantization* info) {
+  *info = {};
+  if (!IsQuantized(weights)) return kTfLiteOk;
+  TF_LITE_ENSURE(context, weights.dims != nullptr && weights.dims->size >= 2);
+  const int rank = weights.dims->size;
+  TF_LITE_ENSURE(context, k_axis >= 0 && k_axis < rank && n_axis >= 0 &&
+                              n_axis < rank && k_axis != n_axis);
+
+  auto validate_param_tensor = [&](int index) -> TfLiteStatus {
+    TF_LITE_ENSURE(context, index >= 0 && index < context->tensors_size);
+    const TfLiteTensor& t = context->tensors[index];
+    TF_LITE_ENSURE(context, &t != &weights && IsConstant(t) &&
+                                t.data.raw != nullptr && t.dims != nullptr &&
+                                IsTensorTypeSupported(t) &&
+                                t.type != kTfLiteFloat64 &&
+                                YnnTypeElementCount(GetYnnType(t.type)) == 1);
+    return kTfLiteOk;
+  };
+
+  switch (weights.quantization.type) {
+    case kTfLiteNoQuantization:
+    case kTfLiteAffineQuantization: {
+      TF_LITE_ENSURE(context, IsSupportedQuantization(
+                                  weights, /*allow_per_channel=*/true));
+      if (weights.quantization.type == kTfLiteAffineQuantization) {
+        const auto* params = static_cast<const TfLiteAffineQuantization*>(
+            weights.quantization.params);
+        if (params->scale->size > 1) {
+          TF_LITE_ENSURE_EQ(context, params->quantized_dimension, n_axis);
+          TF_LITE_ENSURE_EQ(context, params->scale->size,
+                            weights.dims->data[n_axis]);
+          info->has_weight_layout = true;
+        }
+      }
+      return kTfLiteOk;
+    }
+    case kTfLiteBlockwiseQuantization:
+    case kTfLiteMultiAxisQuantization: {
+      int scale_idx = -1;
+      int zp_idx = -1;
+      int blocksize = 0;
+      if (weights.quantization.type == kTfLiteBlockwiseQuantization) {
+        const auto* params = static_cast<const TfLiteBlockwiseQuantization*>(
+            weights.quantization.params);
+        TF_LITE_ENSURE(context, params != nullptr && params->blocksize > 0);
+        scale_idx = params->scale;
+        zp_idx = params->zero_point;
+        blocksize = params->blocksize;
+      } else {
+        const auto* params = static_cast<const TfLiteMultiAxisQuantization*>(
+            weights.quantization.params);
+        TF_LITE_ENSURE(context, params != nullptr && params->blocksize >= 0);
+        scale_idx = params->scales;
+        zp_idx = params->zero_points;
+        blocksize = params->blocksize;
+      }
+      int resolved_zp_idx = -1;
+      TF_LITE_ENSURE_STATUS(ResolveZeroPointTensorIndex(
+          context, weights, scale_idx, zp_idx, &resolved_zp_idx));
+      if (blocksize > 0) {
+        TF_LITE_ENSURE(context, allow_blockwise);
+        TF_LITE_ENSURE_EQ(context, weights.dims->data[k_axis] % blocksize, 0);
+        info->block_size = blocksize;
+      }
+      info->scale_tensor_index = scale_idx;
+      if (resolved_zp_idx >= 0 &&
+          !IsAllZero(context->tensors[resolved_zp_idx])) {
+        info->zp_tensor_index = resolved_zp_idx;
+      }
+      return kTfLiteOk;
+    }
+    case kTfLiteBlockwiseQuantizationV2: {
+      const auto* params = static_cast<const TfLiteBlockwiseQuantizationV2*>(
+          weights.quantization.params);
+      TF_LITE_ENSURE(context,
+                     params != nullptr && params->block_shape != nullptr);
+      TF_LITE_ENSURE_EQ(context, params->block_shape->size, rank);
+      TF_LITE_ENSURE_STATUS(validate_param_tensor(params->scale));
+      const TfLiteTensor& scale_tensor = context->tensors[params->scale];
+      TF_LITE_ENSURE(context, scale_tensor.type == kTfLiteFloat32 ||
+                                  scale_tensor.type == kTfLiteFloat16 ||
+                                  scale_tensor.type == kTfLiteBFloat16);
+      TF_LITE_ENSURE_EQ(context, scale_tensor.dims->size, rank);
+      const TfLiteTensor* zp_tensor = nullptr;
+      if (params->zero_point >= 0) {
+        TF_LITE_ENSURE(context, params->zero_point != params->scale);
+        TF_LITE_ENSURE_STATUS(validate_param_tensor(params->zero_point));
+        zp_tensor = &context->tensors[params->zero_point];
+        TF_LITE_ENSURE_EQ(context, zp_tensor->dims->size, rank);
+      }
+      const bool has_zp = zp_tensor != nullptr && !IsAllZero(*zp_tensor);
+      for (int d = 0; d < rank; ++d) {
+        const int dim = weights.dims->data[d];
+        const int block = params->block_shape->data[d];
+        TF_LITE_ENSURE(context, block > 0);
+        const int num_blocks = (dim == 0) ? 0 : 1 + (dim - 1) / block;
+        const int scale_extent = scale_tensor.dims->data[d];
+        TF_LITE_ENSURE(context,
+                       scale_extent == 1 || scale_extent == num_blocks);
+        int zp_extent = 1;
+        if (zp_tensor != nullptr) {
+          zp_extent = zp_tensor->dims->data[d];
+          TF_LITE_ENSURE(context, zp_extent == 1 || zp_extent == num_blocks);
+        }
+        const bool varies = scale_extent > 1 || (has_zp && zp_extent > 1);
+        if (!varies) continue;
+        if (d == k_axis) {
+          TF_LITE_ENSURE(context, allow_blockwise);
+          TF_LITE_ENSURE(context, block < dim && dim % block == 0);
+          info->block_size = block;
+        } else {
+          TF_LITE_ENSURE_EQ(context, block, 1);
+        }
+      }
+      info->scale_tensor_index = params->scale;
+      info->zp_tensor_index = has_zp ? params->zero_point : -1;
+      info->has_weight_layout = true;
+      return kTfLiteOk;
+    }
+    default:
+      return kTfLiteError;
+  }
+}
+
 TfLiteStatus DefineQuantizationParams(TfLiteContext* context,
                                       ynn_subgraph_t subgraph,
                                       const TfLiteTensor& tensor,
-                                      uint32_t* scale_id, uint32_t* zp_id,
-                                      int32_t zp_offset) {
+                                      uint32_t* scale_id, uint32_t* zp_id) {
   if (!IsQuantized(tensor)) {
     *scale_id = YNN_INVALID_VALUE_ID;
     *zp_id = YNN_INVALID_VALUE_ID;
@@ -405,35 +632,51 @@ TfLiteStatus DefineQuantizationParams(TfLiteContext* context,
   const auto* params =
       static_cast<const TfLiteAffineQuantization*>(tensor.quantization.params);
   if (params && params->scale && params->scale->size > 1) {
+    TF_LITE_ENSURE(context, tensor.dims != nullptr);
+    const int rank = tensor.dims->size;
+    const int axis = params->quantized_dimension;
+    TF_LITE_ENSURE(context,
+                   rank <= YNN_MAX_TENSOR_RANK && axis >= 0 && axis < rank);
     TF_LITE_ENSURE(context, params->zero_point != nullptr);
     TF_LITE_ENSURE(context, params->zero_point->size == params->scale->size ||
                                 params->zero_point->size == 1);
 
     size_t size = params->scale->size;
-    size_t dims[] = {size};
+    size_t dims[YNN_MAX_TENSOR_RANK];
+    std::fill_n(dims, rank, 1);
+    dims[axis] = size;
 
-    TF_LITE_ENSURE_EQ(
-        context,
-        ynn_define_tensor(subgraph, ynn_type_fp32, 1, dims, params->scale->data,
-                          YNN_VALUE_FLAG_COPY_DATA, scale_id),
-        ynn_status_success);
+    TF_LITE_ENSURE_EQ(context,
+                      ynn_define_tensor(subgraph, ynn_type_fp32, rank, dims,
+                                        params->scale->data,
+                                        YNN_VALUE_FLAG_COPY_DATA, scale_id),
+                      ynn_status_success);
 
-    std::vector<int32_t> adjusted_zp(size);
-    for (size_t i = 0; i < size; ++i) {
-      int32_t zp = params->zero_point->size == 1 ? params->zero_point->data[0]
-                                                 : params->zero_point->data[i];
-      adjusted_zp[i] = zp + zp_offset;
-    }
-    bool all_zero = std::all_of(adjusted_zp.begin(), adjusted_zp.end(),
-                                [](int32_t zp) { return zp == 0; });
-    if (all_zero) {
-      *zp_id = YNN_INVALID_VALUE_ID;
+    const int32_t* zp_data = nullptr;
+    std::vector<int32_t> broadcast_zp;
+    if (params->zero_point->size == 1) {
+      if (params->zero_point->data[0] == 0) {
+        *zp_id = YNN_INVALID_VALUE_ID;
+      } else {
+        broadcast_zp.assign(size, params->zero_point->data[0]);
+        zp_data = broadcast_zp.data();
+      }
     } else {
-      TF_LITE_ENSURE_EQ(context,
-                        ynn_define_tensor(subgraph, ynn_type_int32, 1, dims,
-                                          adjusted_zp.data(),
-                                          YNN_VALUE_FLAG_COPY_DATA, zp_id),
-                        ynn_status_success);
+      bool all_zero =
+          std::all_of(params->zero_point->data, params->zero_point->data + size,
+                      [](int32_t zp) { return zp == 0; });
+      if (all_zero) {
+        *zp_id = YNN_INVALID_VALUE_ID;
+      } else {
+        zp_data = params->zero_point->data;
+      }
+    }
+    if (zp_data != nullptr) {
+      TF_LITE_ENSURE_EQ(
+          context,
+          ynn_define_tensor(subgraph, ynn_type_int32, rank, dims, zp_data,
+                            YNN_VALUE_FLAG_COPY_DATA, zp_id),
+          ynn_status_success);
     }
   } else {
     float scale = 0.0f;
@@ -452,8 +695,6 @@ TfLiteStatus DefineQuantizationParams(TfLiteContext* context,
       TF_LITE_ENSURE_MSG(context, scale != 0.0f,
                          "DefineQuantizationParams: scale is 0.0");
     }
-
-    zp += zp_offset;
 
     TF_LITE_ENSURE_EQ(
         context,
@@ -653,57 +894,31 @@ TfLiteStatus ImplementMutualBroadcasting(TfLiteContext* context,
                                          int rank_b, int exclude_a,
                                          int exclude_b, uint32_t& current_a_id,
                                          uint32_t& current_b_id) {
-  int max_rank = std::max(rank_a, rank_b);
+  const uint32_t input_a_id = current_a_id;
+  const uint32_t input_b_id = current_b_id;
 
-  uint32_t input_a_id = current_a_id;
-  uint32_t input_b_id = current_b_id;
-
-  // 1. Expand A if needed.
-  uint32_t expanded_a_id = input_a_id;
-  if (max_rank > rank_a) {
-    int diff = max_rank - rank_a;
+  const int start_a = std::max(0, rank_a - rank_b);
+  const int end_a = rank_a - exclude_a;
+  if (end_a > start_a) {
     int32_t axes[YNN_MAX_TENSOR_RANK];
-    std::iota(axes, axes + diff, 0);
-    expanded_a_id = YNN_INVALID_VALUE_ID;
-    TF_LITE_ENSURE_YNN_STATUS(ynn_define_static_expand_dims(
-        subgraph, diff, axes, input_a_id, &expanded_a_id, 0));
-  }
-
-  // 2. Expand B if needed.
-  uint32_t expanded_b_id = input_b_id;
-  if (max_rank > rank_b) {
-    int diff = max_rank - rank_b;
-    int32_t axes[YNN_MAX_TENSOR_RANK];
-    std::iota(axes, axes + diff, 0);
-    expanded_b_id = YNN_INVALID_VALUE_ID;
-    TF_LITE_ENSURE_YNN_STATUS(ynn_define_static_expand_dims(
-        subgraph, diff, axes, input_b_id, &expanded_b_id, 0));
-  }
-
-  uint32_t broadcasted_a_id = expanded_a_id;
-  if (max_rank > exclude_a) {
-    broadcasted_a_id = YNN_INVALID_VALUE_ID;
-    int num_axes = max_rank - exclude_a;
-    int32_t axes[YNN_MAX_TENSOR_RANK];
-    std::iota(axes, axes + num_axes, 0);
+    std::iota(axes, axes + (end_a - start_a), start_a);
+    current_a_id = YNN_INVALID_VALUE_ID;
     TF_LITE_ENSURE_YNN_STATUS(
-        ynn_define_broadcast_like(subgraph, num_axes, axes, expanded_a_id,
-                                  expanded_b_id, &broadcasted_a_id, 0));
+        ynn_define_broadcast_like(subgraph, end_a - start_a, axes, input_a_id,
+                                  input_b_id, &current_a_id, 0));
   }
 
-  uint32_t broadcasted_b_id = expanded_b_id;
-  if (max_rank > exclude_b) {
-    broadcasted_b_id = YNN_INVALID_VALUE_ID;
-    int num_axes = max_rank - exclude_b;
+  const int start_b = std::max(0, rank_b - rank_a);
+  const int end_b = rank_b - exclude_b;
+  if (end_b > start_b) {
     int32_t axes[YNN_MAX_TENSOR_RANK];
-    std::iota(axes, axes + num_axes, 0);
+    std::iota(axes, axes + (end_b - start_b), start_b);
+    current_b_id = YNN_INVALID_VALUE_ID;
     TF_LITE_ENSURE_YNN_STATUS(
-        ynn_define_broadcast_like(subgraph, num_axes, axes, expanded_b_id,
-                                  expanded_a_id, &broadcasted_b_id, 0));
+        ynn_define_broadcast_like(subgraph, end_b - start_b, axes, input_b_id,
+                                  input_a_id, &current_b_id, 0));
   }
 
-  current_a_id = broadcasted_a_id;
-  current_b_id = broadcasted_b_id;
   return kTfLiteOk;
 }
 
@@ -736,30 +951,70 @@ TfLiteStatus DefineYnnStencil(TfLiteContext* context, ynn_subgraph_t subgraph,
   return kTfLiteOk;
 }
 
-flexbuffers::Map GetFlexBufferMap(const TfLiteRegistration* reg,
-                                  const TfLiteNode* node) {
-  if (node == nullptr) {
+namespace {
+
+// Upper bound on op attribute payloads to keep verification work and reuse
+// tracking bounded well below FLATBUFFERS_MAX_BUFFER_SIZE.
+constexpr size_t kMaxFlexBufferAttributeSize = 1024 * 1024;
+
+std::optional<flexbuffers::Map> ParseFlexBufferMap(const uint8_t* data,
+                                                   size_t size) {
+  if (size == 0) {
     return flexbuffers::Map::EmptyMap();
   }
-  if (reg != nullptr && reg->builtin_code == kTfLiteBuiltinStablehloComposite &&
-      node->builtin_data != nullptr) {
+  if (data == nullptr || size > kMaxFlexBufferAttributeSize) {
+    return std::nullopt;
+  }
+  std::vector<uint8_t> reuse_tracker;
+  if (!flexbuffers::VerifyBuffer(data, size, &reuse_tracker)) {
+    return std::nullopt;
+  }
+  const flexbuffers::Reference root = flexbuffers::GetRoot(data, size);
+  if (!root.IsMap()) {
+    return std::nullopt;
+  }
+  return root.AsMap();
+}
+
+std::optional<flexbuffers::Map> GetFlexBufferMapImpl(
+    int builtin_code, const void* builtin_data, const void* custom_initial_data,
+    int custom_initial_data_size) {
+  if (builtin_code == kTfLiteBuiltinStablehloComposite &&
+      builtin_data != nullptr) {
     const auto* composite_params =
-        static_cast<const TfLiteStablehloCompositeParams*>(node->builtin_data);
-    if (composite_params->attributes != nullptr &&
-        composite_params->attributes_size > 0) {
-      return flexbuffers::GetRoot(composite_params->attributes,
-                                  composite_params->attributes_size)
-          .AsMap();
+        static_cast<const TfLiteStablehloCompositeParams*>(builtin_data);
+    if (composite_params->attributes_size > 0) {
+      return ParseFlexBufferMap(composite_params->attributes,
+                                composite_params->attributes_size);
     }
   }
-  if (node->custom_initial_data != nullptr &&
-      node->custom_initial_data_size > 0) {
-    return flexbuffers::GetRoot(
-               reinterpret_cast<const uint8_t*>(node->custom_initial_data),
-               node->custom_initial_data_size)
-        .AsMap();
+  if (custom_initial_data_size < 0) {
+    return std::nullopt;
+  }
+  if (custom_initial_data_size > 0) {
+    return ParseFlexBufferMap(
+        reinterpret_cast<const uint8_t*>(custom_initial_data),
+        static_cast<size_t>(custom_initial_data_size));
   }
   return flexbuffers::Map::EmptyMap();
+}
+
+}  // namespace
+
+std::optional<flexbuffers::Map> GetFlexBufferMap(const NodeInfo& node) {
+  return GetFlexBufferMapImpl(node.builtin_code, node.builtin_data,
+                              node.custom_initial_data,
+                              node.custom_initial_data_size);
+}
+
+std::optional<flexbuffers::Map> GetFlexBufferMap(
+    const TfLiteRegistration* registration, const TfLiteNode* node) {
+  if (registration == nullptr || node == nullptr) {
+    return std::nullopt;
+  }
+  return GetFlexBufferMapImpl(registration->builtin_code, node->builtin_data,
+                              node->custom_initial_data,
+                              node->custom_initial_data_size);
 }
 
 // Find a dummy input we can use for a particular runtime_bmm op. Often, many

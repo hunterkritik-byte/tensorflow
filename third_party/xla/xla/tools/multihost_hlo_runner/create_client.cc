@@ -16,15 +16,16 @@ limitations under the License.
 #include "xla/tools/multihost_hlo_runner/create_client.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/pjrt/distributed/client.h"
 #include "xla/pjrt/distributed/distributed.h"
 #include "xla/pjrt/distributed/service.h"
@@ -104,8 +105,10 @@ absl::StatusOr<PjRtEnvironment> GetPjRtEnvironmentForGpu(
   return env;
 }
 
-absl::StatusOr<std::unique_ptr<PjRtClient>> CreateHostClient() {
+absl::StatusOr<std::unique_ptr<PjRtClient>> CreateHostClient(
+    std::optional<int> cpu_device_count) {
   xla::CpuClientOptions options;
+  options.cpu_device_count = cpu_device_count;
   return xla::GetXlaPjrtCpuClient(options);
 }
 

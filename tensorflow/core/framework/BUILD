@@ -14,6 +14,7 @@
 # ==============================================================================
 
 load("@rules_python//python:proto.bzl", "py_proto_library")
+load("@xla//xla/tsl:tsl.bzl", "internal_visibility")
 load(
     "//tensorflow:tensorflow.bzl",
     "tf_cc_test",
@@ -760,7 +761,7 @@ cc_library(
 cc_library(
     name = "resource_base",
     hdrs = ["resource_base.h"],
-    visibility = default_visibility + [
+    visibility = internal_visibility(default_visibility + [
         "//learning/brain/experimental/jax_pst/grpc/tf:__pkg__",
         "//learning/brain/google/data/core/kernels:__pkg__",
         "//learning/brain/google/data/core/parse_proto:__pkg__",
@@ -769,11 +770,11 @@ cc_library(
         "//learning/processing/hydra/tensorflow:__pkg__",
         "//learning/sibyl/tfx/state/kernels:__pkg__",
         "//learning/sibyl/tfx/transformation/kernels:__pkg__",
+        "//third_party/py/grain/_src/tensorflow/ops:__pkg__",
         "//tensorflow/compiler/mlir/tools/kernel_gen:__pkg__",
         "//tensorflow/compiler/tf2xla:__pkg__",
         "//tensorflow/examples/custom_ops_doc/simple_hash_table:__pkg__",
-        "//third_party/py/grain/_src/tensorflow/ops:__pkg__",
-    ],
+    ]),
     deps = [
         "//tensorflow/core/lib/core:refcount",
         "//tensorflow/core/platform:errors",
@@ -1011,6 +1012,7 @@ cc_library(
         "//tensorflow/core/platform:hash",
         "//tensorflow/core/platform:numbers",
         "//tensorflow/core/util:overflow",
+        "@com_google_absl//absl/base",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
@@ -1039,6 +1041,7 @@ cc_library(
         "//tensorflow/core/platform:types",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -1112,6 +1115,7 @@ cc_library(
         "//tensorflow/core/platform:errors",
         "//tensorflow/core/platform:macros",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -1282,6 +1286,10 @@ tf_cc_test(
     name = "framework_run_handler_test",
     size = "medium",
     srcs = ["run_handler_test.cc"],
+    # One test per shard: the tests setenv() TF_RUN_HANDLER_* flags that
+    # run_handler.cc latches in process-wide statics, so tests sharing a
+    # process interfere. Keep this equal to the number of test cases.
+    shard_count = 11,
     deps = [
         "//tensorflow/core:core_cpu",
         "//tensorflow/core:direct_session_internal",

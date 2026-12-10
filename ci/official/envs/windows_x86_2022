@@ -16,7 +16,9 @@ TFCI_DOCKER_ENABLE=1
 TFCI_DOCKER_PULL_ENABLE=1
 TFCI_DOCKER_IMAGE="gcr.io/tensorflow-testing/tf-win2022@sha256:915cb093630432c38b028f56bd31116a5559ebbc688d427b6092d86828ae03bc"
 TFCI_BAZEL_BAZELRC_ARGS="--output_user_root=C:/x"
-TFCI_BAZEL_COMMON_ARGS="--repo_env=HERMETIC_PYTHON_VERSION=$TFCI_PYTHON_VERSION --repo_env=USE_PYWRAP_RULES=True --config=windows_x86_cpu_2022"
+# TODO(b/571437556): Remove once Windows CI containers ship lld-link with the enqueuePath fix.
+TFCI_BAZEL_COMMAND_RETRIES=1
+TFCI_BAZEL_COMMON_ARGS="--repo_env=HERMETIC_PYTHON_VERSION=$TFCI_PYTHON_VERSION --repo_env=USE_PYWRAP_RULES=True --config=windows_x86_cpu_2022 --keep_going"
 TFCI_BAZEL_TARGET_SELECTING_CONFIG_PREFIX=windows_x86_cpu_2022
 TFCI_BUILD_PIP_PACKAGE_WHEEL_NAME_ARG="--repo_env=WHEEL_NAME=tensorflow"
 TFCI_BUILD_PIP_PACKAGE_ADDITIONAL_WHEEL_NAMES="tensorflow_cpu"
@@ -50,3 +52,8 @@ export IP_ADDR=$(powershell -command "(Get-NetIPAddress -AddressFamily IPv4 -Int
 netsh interface portproxy add v4tov4 listenaddress=$IP_ADDR listenport=80 connectaddress=169.254.169.254 connectport=80
 # A local firewall rule for the container is added in
 # ci/official/utilities/setup_docker.sh.
+
+# Mount host directories for Bazel output_user_root, temporary files, and relocated SDK
+# headers to prevent write churn and wcifs.sys race conditions on immutable base image layers (b/556761966).
+rm -rf /c/sdk && mkdir -p /c/x /c/TMP /c/TEMP /c/sdk
+TFCI_DOCKER_ARGS="$TFCI_DOCKER_ARGS -v C:/x:C:/x -v C:/TMP:C:/TMP -v C:/TEMP:C:/TEMP -v C:/sdk:C:/sdk"

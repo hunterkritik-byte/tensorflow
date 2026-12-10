@@ -25,10 +25,10 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "google/protobuf/descriptor.h"
 #include "google/protobuf/message.h"
 #include "google/protobuf/message_lite.h"
@@ -42,6 +42,7 @@ limitations under the License.
 #include "riegeli/messages/parse_message.h"
 #include "riegeli/messages/serialize_message.h"
 #include "riegeli/records/record_reader.h"
+#include "xla/backends/gpu/codegen/gpu_kernel_spec.pb.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.pb.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/pjrt/proto/compile_options.pb.h"
@@ -342,7 +343,6 @@ absl::string_view StripTrailingNumbersAndUnderscores(absl::string_view name) {
 }
 
 absl::string_view GetThunkName(const ThunkProto& thunk) {
-  std::string name;
   switch (thunk.impl_case()) {
     case ThunkProto::kCustomCallThunk:
       return StripTrailingNumbersAndUnderscores(
@@ -354,7 +354,7 @@ absl::string_view GetThunkName(const ThunkProto& thunk) {
       break;
     case ThunkProto::kCustomKernelThunk:
       return StripTrailingNumbersAndUnderscores(
-          thunk.custom_kernel_thunk().custom_kernel().name());
+          thunk.custom_kernel_thunk().custom_kernel().spec().name());
       break;
     default:
       return "";

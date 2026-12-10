@@ -18,7 +18,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 
-#include "xla/tsl/platform/status_macros.h"
+#include "absl/status/status_macros.h"
 #include "nanobind/stl/shared_ptr.h"  // IWYU pragma: keep
 #include "nanobind/stl/string.h"  // IWYU pragma: keep
 #include "nanobind/stl/string_view.h"  // IWYU pragma: keep
@@ -27,7 +27,7 @@ limitations under the License.
 #include "xla/ffi/api/c_api.h"
 #include "xla/ffi/ffi.h"
 #include "xla/ffi/ffi_api.h"
-#include "xla/pjrt/plugin/xla_gpu/xla_gpu_allocator_config.h"
+#include "xla/pjrt/gpu/allocator_config.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
 #include "xla/pjrt/status_casters.h"
 #include "xla/python/logging.h"
@@ -250,7 +250,7 @@ absl::Status RegisterCustomCallTarget(const std::string& fn_name, nb::object fn,
     // Register a single execute handler
     nb::capsule capsule;
     if (nb::try_cast<nb::capsule>(fn, capsule)) {
-      return ffi::TakeStatus(ffi::Ffi::RegisterStaticHandler(
+      return ffi::TakeError(ffi::Ffi::RegisterStaticHandler(
           ffi::GetXlaFfiApi(), fn_name, platform,
           reinterpret_cast<XLA_FFI_Handler*>(capsule.data())));
     }
@@ -272,13 +272,14 @@ absl::Status RegisterCustomCallTarget(const std::string& fn_name, nb::object fn,
             "PyCapsule fn object for all dict keys");
       };
 
-      XLA_FFI_Handler_Bundle bundle;
+      XLA_FFI_Handler_Bundle bundle = {};
       ABSL_ASSIGN_OR_RETURN(bundle.instantiate, handler("instantiate"));
       ABSL_ASSIGN_OR_RETURN(bundle.prepare, handler("prepare"));
       ABSL_ASSIGN_OR_RETURN(bundle.initialize, handler("initialize"));
       ABSL_ASSIGN_OR_RETURN(bundle.execute, handler("execute"));
+      ABSL_ASSIGN_OR_RETURN(bundle.record, handler("record"));
 
-      return ffi::TakeStatus(ffi::Ffi::RegisterStaticHandler(
+      return ffi::TakeError(ffi::Ffi::RegisterStaticHandler(
           ffi::GetXlaFfiApi(), fn_name, platform, bundle, traits));
     }
 
@@ -319,6 +320,7 @@ nb::dict GetRegisteredCustomCallTargets(const std::string& platform) {
     export_handler("prepare", registration.bundle.prepare);
     export_handler("initialize", registration.bundle.initialize);
     export_handler("execute", registration.bundle.execute);
+    export_handler("record", registration.bundle.record);
     targets[nb::str(name.data(), name.size())] = std::move(bundle);
   }
   return targets;
@@ -335,7 +337,7 @@ absl::Status RegisterCustomTypeId(absl::string_view type_name,
   XLA_FFI_TypeId* type_id_ptr =
       reinterpret_cast<XLA_FFI_TypeId*>(static_cast<void*>(capsule.data()));
   XLA_FFI_TypeInfo* type_info_ptr = nullptr;
-  return ffi::TakeStatus(ffi::Ffi::RegisterTypeId(
+  return ffi::TakeError(ffi::Ffi::RegisterTypeId(
       xla::ffi::GetXlaFfiApi(), type_name, type_id_ptr, type_info_ptr));
 }
 

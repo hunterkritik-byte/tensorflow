@@ -381,13 +381,15 @@ INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(CoshOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(CosineOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(CrossReplicaSumOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(DivOp)
-INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(DomainOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(ErfOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(ExpOp)
+INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(Exp2Op)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(Expm1Op)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(FloorOp)
+INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(FmaOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(LogOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(Log1pOp)
+INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(Log2Op)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(LogisticOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(MaxOp)
 INFER_RETURN_TYPE_COMPONENTS_FROM_OPERANDS(MinOp)
@@ -909,7 +911,46 @@ LogicalResult DotOp::verify() {
 // DotGeneralOp
 //===----------------------------------------------------------------------===//
 
+namespace {
+
+std::optional<hlo::DotSparsityDim> getDotSparsityDim(
+    TensorSparsityConfigAttr sp) {
+  if (!sp) return std::nullopt;
+  return hlo::DotSparsityDim{sp.getDimension(), sp.getNumNonZero(),
+                             sp.getBlockSize()};
+}
+
+std::optional<hlo::DotBlockScaling> getDotBlockScaling(
+    TensorBlockScalingConfigAttr scaling) {
+  if (!scaling) return std::nullopt;
+  return hlo::DotBlockScaling{scaling.getScaleIdx(), scaling.getZeroIdx(),
+                              scaling.getStrides(), scaling.getSteps(),
+                              scaling.getBlockSizes()};
+}
+
+std::optional<hlo::DotSparsity> getDotSparsity(TensorSparsityConfigAttr sp) {
+  if (!sp) return std::nullopt;
+  return hlo::DotSparsity{sp.getNumNonZero(), sp.getBlockSize(),
+                          sp.getDimension(), sp.getStride(), sp.getIdx()};
+}
+
+}  // namespace
+
 LogicalResult DotGeneralOp::verify() {
+  BlockScalingConfigAttr scaling = getBlockScalingConfigAttr();
+  SparsityConfigAttr sparsity = getSparsityConfigAttr();
+  DotDimensionNumbersAttr dims = getDotDimensionNumbersAttr();
+  if (failed(hlo::verifyDotGeneralExtensions(
+          getLoc(), getLhs(), getRhs(), getExtOperands(),
+          dims.getLhsContractingDimensions(),
+          dims.getRhsContractingDimensions(), static_cast<bool>(scaling),
+          scaling ? getDotBlockScaling(scaling.getLhs()) : std::nullopt,
+          scaling ? getDotBlockScaling(scaling.getRhs()) : std::nullopt,
+          static_cast<bool>(sparsity),
+          sparsity ? getDotSparsity(sparsity.getLhs()) : std::nullopt,
+          sparsity ? getDotSparsity(sparsity.getRhs()) : std::nullopt))) {
+    return failure();
+  }
   bool isDefaultPrecisionConfig =
       !getPrecisionConfig().has_value() ||
       llvm::all_of(getPrecisionConfig().value(), [](Attribute attr) {
@@ -928,13 +969,12 @@ LogicalResult DotGeneralOp::verify() {
   }
 
   return hlo::verifyDotGeneralOp(
-      getLoc(), getLhs(), getRhs(),
-      getDotDimensionNumbersAttr().getLhsBatchingDimensions(),
-      getDotDimensionNumbersAttr().getRhsBatchingDimensions(),
-      getDotDimensionNumbersAttr().getLhsContractingDimensions(),
-      getDotDimensionNumbersAttr().getRhsContractingDimensions(),
-      getPrecisionConfig(), isDefaultPrecisionConfig, hasAlgorithmSpecified,
-      getResult());
+      getLoc(), getLhs(), getRhs(), dims.getLhsBatchingDimensions(),
+      dims.getRhsBatchingDimensions(), dims.getLhsContractingDimensions(),
+      dims.getRhsContractingDimensions(), getPrecisionConfig(),
+      isDefaultPrecisionConfig, hasAlgorithmSpecified, getResult(),
+      sparsity ? getDotSparsityDim(sparsity.getLhs()) : std::nullopt,
+      sparsity ? getDotSparsityDim(sparsity.getRhs()) : std::nullopt);
 }
 
 LogicalResult DotGeneralOp::reifyReturnTypeShapes(
@@ -1307,6 +1347,19 @@ LogicalResult ExpOp::verify() {
 }
 
 // ===---------------------------------------------------------------------===//
+// Exp2Op
+//===----------------------------------------------------------------------===//
+
+LogicalResult Exp2Op::verify() {
+  if (auto attr = getResultAccuracyAttr()) {
+    return ResultAccuracyAttr::verify([&] { return emitError(); },
+                                      attr.getAtol(), attr.getRtol(),
+                                      attr.getUlps(), attr.getMode());
+  }
+  return success();
+}
+
+// ===---------------------------------------------------------------------===//
 // Expm1Op
 //===----------------------------------------------------------------------===//
 
@@ -1337,6 +1390,19 @@ LogicalResult LogOp::verify() {
 //===----------------------------------------------------------------------===//
 
 LogicalResult Log1pOp::verify() {
+  if (auto attr = getResultAccuracyAttr()) {
+    return ResultAccuracyAttr::verify([&] { return emitError(); },
+                                      attr.getAtol(), attr.getRtol(),
+                                      attr.getUlps(), attr.getMode());
+  }
+  return success();
+}
+
+// ===---------------------------------------------------------------------===//
+// Log2Op
+//===----------------------------------------------------------------------===//
+
+LogicalResult Log2Op::verify() {
   if (auto attr = getResultAccuracyAttr()) {
     return ResultAccuracyAttr::verify([&] { return emitError(); },
                                       attr.getAtol(), attr.getRtol(),
@@ -1949,7 +2015,9 @@ void CollectiveBroadcastOp::build(OpBuilder& odsBuilder,
 }
 
 LogicalResult CollectiveBroadcastOp::verify() {
-  return hlo::verifyCollectiveBroadcastOp(getLoc(), getReplicaGroups());
+  return hlo::verifyCollectiveBroadcastOp(getLoc(), (*this)->getOperands(),
+                                          getReplicaGroups(),
+                                          /*hasDynamicRoot=*/false);
 }
 
 //===----------------------------------------------------------------------===//
@@ -2541,6 +2609,58 @@ LogicalResult AllReduceOp::inferReturnTypeComponents(
   // Populate inferred return shapes
   return hlo::inferAllReduceOp(location, adaptor.getOperands(),
                                adaptor.getComputation(), inferredReturnShapes);
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// CollectiveReduceOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult CollectiveReduceOp::inferReturnTypeComponents(
+    MLIRContext*, std::optional<Location> location, ValueShapeRange operands,
+    DictionaryAttr attributes, mlir::PropertyRef properties,
+    RegionRange regions,
+    SmallVectorImpl<ShapedTypeComponents>& inferredReturnShapes) {
+  CollectiveReduceOp::Adaptor adaptor(operands, attributes, properties,
+                                      regions);
+  auto operandValues = adaptor.getOperands();
+  if (operandValues.empty())
+    return emitOptionalError(location,
+                             "CollectiveReduce must have at least one operand");
+
+  // The data operands (all but the trailing dynamic-root operand, if present)
+  // each produce one result; the root operand is not reduced.
+  int64_t numResults = operandValues.size();
+  if (adaptor.getHasDynamicRoot()) {
+    if (operandValues.size() < 2)
+      return emitOptionalError(
+          location,
+          "CollectiveReduce with has_dynamic_root must have at least one data "
+          "operand followed by a root operand");
+    numResults = operandValues.size() - 1;
+    auto rootType = mlir::dyn_cast<RankedTensorType>(
+        operandValues[operandValues.size() - 1].getType());
+    if (!rootType || rootType.getRank() != 1 ||
+        !rootType.getElementType().isSignlessInteger(32) ||
+        rootType.getDimSize(0) != numResults)
+      return emitOptionalError(
+          location,
+          "CollectiveReduce dynamic-root operand must be a 1-D i32 tensor with "
+          "one element per data operand");
+  }
+
+  for (int64_t i = 0; i < numResults; ++i) {
+    auto operandType = mlir::dyn_cast<ShapedType>(operandValues[i].getType());
+    if (!operandType)
+      return emitOptionalError(location,
+                               "CollectiveReduce operand must be a tensor");
+    if (auto rankedType = mlir::dyn_cast<RankedTensorType>(operandType))
+      inferredReturnShapes.emplace_back(rankedType.getShape(),
+                                        rankedType.getElementType(),
+                                        rankedType.getEncoding());
+    else
+      inferredReturnShapes.emplace_back(operandType.getElementType());
+  }
   return success();
 }
 
@@ -4458,6 +4578,11 @@ LogicalResult ScanOp::inferReturnTypeComponents(
     SmallVector<int64_t> shape(resultType.getShape().begin(),
                                resultType.getShape().end());
     if (i < numOuputs) {
+      if (dim < 0 || dim > static_cast<int64_t>(shape.size())) {
+        return emitOptionalError(
+            location, "scan dimension is out of bounds for terminator operand ",
+            i);
+      }
       shape.insert(std::next(shape.begin(), dim), dimSize);
     }
     inferredReturnShapes.emplace_back(shape, resultType.getElementType());
@@ -6271,7 +6396,10 @@ LogicalResult CompareOp::inferReturnTypeComponents(
     mlir::PropertyRef properties, RegionRange regions,
     SmallVectorImpl<ShapedTypeComponents>& inferredReturnShapes) {
   CompareOp::Adaptor adaptor(operands, attributes, properties, regions);
-  return hlo::inferCompareOp(context, location, adaptor.getLhs(),
+  std::optional<StringRef> compareType;
+  if (auto attr = adaptor.getCompareType())
+    compareType = stringifyComparisonType(*attr);
+  return hlo::inferCompareOp(context, location, adaptor.getLhs(), compareType,
                              inferredReturnShapes);
 }
 
@@ -6368,6 +6496,12 @@ OpFoldResult CompareOp::fold(FoldAdaptor adaptor) {
   }
 
   if (!operands[0] || !operands[1]) {
+    return {};
+  }
+
+  if (isa<FloatType>(opElType) && getCompareType() &&
+      *getCompareType() != ComparisonType::NOTYPE &&
+      *getCompareType() != ComparisonType::FLOAT) {
     return {};
   }
 
@@ -6472,8 +6606,8 @@ static llvm::SmallVector<Attribute, 4> evaluateMhloRegion(
     llvm::SmallVector<OpFoldResult, 4> results;
     if (failed(op.fold(inputs, results))) return {};
     for (auto it : llvm::zip(op.getResults(), results)) {
-      if (!std::get<1>(it).is<Attribute>()) return {};
-      values.insert({std::get<0>(it), std::get<1>(it).get<Attribute>()});
+      if (!isa<Attribute>(std::get<1>(it))) return {};
+      values.insert({std::get<0>(it), cast<Attribute>(std::get<1>(it))});
     }
   }
   return {};
@@ -7038,11 +7172,9 @@ static void printStruct(AsmPrinter& printer, StringRef name,
   printer << "<";
   StringRef separator = "";
   // Fold expression to print each entry in the parameter pack.
-  // TODO(mhlo-team): this can be simplified when TF moves to C++17.
-  using unused = int[];
-  (void)unused{0, (printField(printer, std::get<0>(printFields),
-                              std::get<1>(printFields), separator),
-                   0)...};
+  (printField(printer, std::get<0>(printFields), std::get<1>(printFields),
+              separator),
+   ...);
   printer << ">";
 }
 

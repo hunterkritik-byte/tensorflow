@@ -14,6 +14,8 @@ limitations under the License.
 ==============================================================================*/
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
+#include <memory>
+
 #include <gtest/gtest.h>
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -58,12 +60,11 @@ constexpr absl::string_view kGpuTargetConfig =
     cuda_compute_capability { major: 6 }
   }
   platform_name: "CUDA"
-  dnn_version_info {}
   device_description_str: "sm_6.0 with 17071734784B RAM, 56 cores, 1480500KHz clock, 715000KHz mem clock, 4194304B L2$"
     )pb";
 
 absl::StatusOr<std::unique_ptr<Graph>> SampleGraphAddXY() {
-  std::unique_ptr<Graph> graph(new Graph(OpRegistry::Global()));
+  std::unique_ptr<Graph> graph = std::make_unique<Graph>(OpRegistry::Global());
   Scope scope = Scope::NewRootScope().ExitOnError();
   auto a = ops::_Arg(scope.WithOpName("A"), DT_INT32, 0);
   auto b = ops::_Arg(scope.WithOpName("B"), DT_INT32, 1);

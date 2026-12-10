@@ -25,6 +25,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "third_party/gpus/cuda/extras/CUPTI/include/cupti_activity.h"
 #include "third_party/gpus/cuda/extras/CUPTI/include/cupti_callbacks.h"
 #include "third_party/gpus/cuda/extras/CUPTI/include/cupti_driver_cbid.h"
@@ -34,6 +35,7 @@ limitations under the License.
 #include "xla/backends/profiler/gpu/cupti_collector.h"
 #include "xla/backends/profiler/gpu/cupti_interface.h"
 #include "xla/backends/profiler/gpu/cupti_pm_sampler.h"
+#include "xla/stream_executor/cuda/cuda_graph_annotation_registry.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 
 namespace xla {
@@ -67,6 +69,10 @@ struct CuptiTracerOptions {
   // This currently can not run second session with HES enabled, so do not turn
   // on this. TODO(b/466437495): Remove this comment once the bug is fixed.
   bool enable_activity_hardware_tracing = false;
+  // Whether to enable scope range tracking. Can be disabled to save CPU and
+  // memory overhead when hierarchical scope trees are not needed (e.g., during
+  // aggregated tracing).
+  bool enable_scope_range_tracking = true;
 };
 
 class CuptiTracer;
@@ -99,6 +105,9 @@ class CuptiTracer {
   // Only one profile session can be live in the same time.
   bool IsAvailable() const;
   bool NeedRootAccess() const { return need_root_access_; }
+  bool IsScopeRangeTrackingEnabled() const {
+    return !option_.has_value() || option_->enable_scope_range_tracking;
+  }
 
   // Enables the CUPTI tracer. XPlanes vector is optional and only needed when
   // PM sampling is enabled to store sample metrics.
@@ -145,10 +154,19 @@ class CuptiTracer {
   // Selects and prepares the subscriber for the next profiling session before
   // the profiler takes its GPU timestamp anchor.
   absl::Status PrepareForProfilerStart(const CuptiTracerOptions& option);
-  uint64_t GetTimestampForSubscriber() const;
+  absl::StatusOr<uint64_t> GetTimestampForSubscriber() const;
   static int NumGpus();
   // Returns the error (if any) when using libcupti.
   static std::string ErrorIfAny();
+
+  // Enables activity hardware events tracing using HES (Hardware Event System).
+  // Once enabled, it stays enabled for the process lifetime.
+  static absl::Status EnableHES();
+
+  // Whether profile stop can disable concurrent-kernel activity. When false
+  // (CUDA runtime or driver < 13.0, b/422262733), only cuptiFinalize() stops
+  // it, so callers must not skip cuptiFinalize().
+  static bool CanDisableConcurrentKernelActivity();
 
   // Returns true if the number of annotation strings is too large. The input
   // count is the per-thread count.
@@ -201,6 +219,7 @@ class CuptiTracer {
   absl::Status Finalize();
   // Clears local bookkeeping without unsubscribing from CUPTI.
   void ClearSubscriberState();
+  void ResetSessionState();
   absl::Status UnsubscribeAndClearSubscriber();
   void ConfigureActivityUnifiedMemoryCounter(bool enable);
   absl::Status HandleNVTXCallback(CUpti_CallbackId cbid,
@@ -214,6 +233,12 @@ class CuptiTracer {
   std::unique_ptr<xla::profiler::CuptiPmSampler> cupti_pm_sampler_;
   CuptiInterface* cupti_interface_ = nullptr;
   CuptiTraceCollector* collector_ = nullptr;
+  // Held from Enable() until Disable() has handed the session's records to
+  // `collector_`, which resolves command buffer node annotations only then.
+  // Meanwhile CudaGraphAnnotationRegistry keeps the annotations of CUDA
+  // graphs destroyed during the session instead of erasing them.
+  std::optional<stream_executor::gpu::CudaGraphAnnotationRegistry::HarvestHold>
+      annotation_harvest_hold_;
 
   // CUPTI 10.1 and higher need root access to profile.
   bool need_root_access_ = false;

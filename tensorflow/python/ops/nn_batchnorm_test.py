@@ -16,6 +16,9 @@
 
 import numpy as np
 
+from tensorflow.python.eager import backprop
+from tensorflow.python.eager import context
+from tensorflow.python.eager import def_function
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import ops
@@ -27,6 +30,7 @@ from tensorflow.python.ops import gradients_impl
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import nn_impl
 import tensorflow.python.ops.nn_grad  # pylint: disable=unused-import
+from tensorflow.python.ops import variables
 from tensorflow.python.platform import test
 
 
@@ -340,8 +344,78 @@ class BatchNormalizationTest(test.TestCase):
         (2, 3, 2, 4, 5), (1, 1, 1, 4, 5), atol=0.005)
 
   def testBatchNormMixedPrecision(self):
-    self._testBatchNormArbitraryShapes((3, 3), (1, 3), dtype=dtypes.float16,
-                                       param_dtype=dtypes.float32, atol=0.001)
+    self._testBatchNormArbitraryShapes(
+        (3, 3),
+        (1, 3),
+        dtype=dtypes.float16,
+        param_dtype=dtypes.float32,
+        atol=0.001,
+    )
+
+  def testBatchNormBackwardDoesNotRetainExtraActivation(self):
+    """Backward pass must not retain an intermediate full-size activation.
+
+    Structural proxy: no gradient op may consume a full-size tensor produced
+    inside the `batchnorm` scope. Relies on fully static shapes.
+    """
+    x_shape = [2, 4, 4, 3]
+
+    with context.eager_mode():
+
+      @def_function.function
+      def step(x, mean, variance, offset, scale):
+        with backprop.GradientTape() as tape:
+          tape.watch([x, mean, variance, offset, scale])
+          y = nn_impl.batch_normalization(
+              x, mean, variance, offset, scale, 1e-3
+          )
+          loss = math_ops.reduce_sum(y)
+        return tape.gradient(loss, [x, mean, variance, offset, scale])
+
+      x = constant_op.constant(1.0, shape=x_shape, dtype=dtypes.float32)
+      mean = constant_op.constant([0.1, 0.2, 0.3], dtype=dtypes.float32)
+      variance = constant_op.constant([0.5, 1.0, 2.0], dtype=dtypes.float32)
+      offset = constant_op.constant([0.1, 0.2, 0.3], dtype=dtypes.float32)
+      scale = constant_op.constant([1.5, 2.5, 3.5], dtype=dtypes.float32)
+
+      concrete = step.get_concrete_function(x, mean, variance, offset, scale)
+      grad_ops = [
+          op
+          for op in concrete.graph.get_operations()
+          if op.name.startswith("gradient_tape/")
+      ]
+      self.assertNotEmpty(grad_ops)
+      batchnorm_ops = [
+          op
+          for op in concrete.graph.get_operations()
+          if op.name.startswith("batchnorm/")
+      ]
+      self.assertNotEmpty(batchnorm_ops)
+      retained_full_size_tensors = set()
+      for op in grad_ops:
+        for inp in op.inputs:
+          if inp.op.name.startswith("batchnorm/") and inp.shape == x.shape:
+            retained_full_size_tensors.add(inp.name)
+      retained_full_size_tensors = sorted(retained_full_size_tensors)
+      self.assertEmpty(
+          retained_full_size_tensors,
+          "Backward pass retained intermediate full-size activation tensor(s) "
+          f"from batchnorm: {retained_full_size_tensors}",
+      )
+
+  def testBatchNormGraphKeepsFoldableTopology(self):
+    """Graph keeps `AddV2(Mul(x, inv), Sub(offset, mean * inv))`."""
+    with ops.Graph().as_default():
+      x = array_ops.placeholder(dtypes.float32, shape=[2, 3])
+      mean = constant_op.constant([1.0, 2.0, 3.0])
+      variance = constant_op.constant([0.5, 1.0, 2.0])
+      offset = constant_op.constant([0.1, 0.2, 0.3])
+      scale = constant_op.constant([1.5, 2.5, 3.5])
+      bn = nn_impl.batch_normalization(x, mean, variance, offset, scale, 1e-3)
+      self.assertEqual("AddV2", bn.op.type)
+      self.assertEqual("Mul", bn.op.inputs[0].op.type)
+      self.assertEqual(x.name, bn.op.inputs[0].op.inputs[0].name)
+      self.assertEqual("Sub", bn.op.inputs[1].op.type)
 
 
 class SufficientStatisticsTest(test.TestCase):
@@ -402,6 +476,122 @@ class SufficientStatisticsTest(test.TestCase):
           self._testSuffStats([2, 3], [1], shift, keep_dims, has_shape)
           self._testSuffStats([2, 3], [0], shift, keep_dims, has_shape)
           self._testSuffStats([1, 2, 3], [0, 2], shift, keep_dims, has_shape)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testTensorAndNumpyAxes(self):
+    """`axes` accepts a tensor, a NumPy array or a scalar.
+
+    `sufficient_statistics` starts with `axes = list(set(axes))`, so a tensor
+    `axes` failed with `TypeError: Tensor is unhashable` and a NumPy array
+    relied on NumPy scalars being hashable at all. A scalar `axes` is accepted
+    by `tf.nn.moments` but failed here, because `set()` cannot iterate an int.
+    """
+    x = constant_op.constant(np.arange(6, dtype=np.float32).reshape(2, 3))
+    expected = self.evaluate(
+        list(
+            nn_impl.sufficient_statistics(x, [0, 1], None, keep_dims=False)[:3]
+        )
+    )
+    for axes in (
+        constant_op.constant([0, 1], dtype=dtypes.int32),
+        np.array([0, 1]),
+        np.array([0, 1], dtype=np.int64),
+        # Iterables that are neither lists nor tuples must keep working.
+        range(2),
+        (a for a in [0, 1]),
+    ):
+      actual = self.evaluate(
+          list(
+              nn_impl.sufficient_statistics(x, axes, None, keep_dims=False)[:3]
+          )
+      )
+      self.assertAllClose(expected, actual)
+
+    expected_scalar = self.evaluate(
+        list(nn_impl.sufficient_statistics(x, [0], None, keep_dims=False)[:3])
+    )
+    for axes in (
+        0,
+        np.int64(0),
+        np.array(0),
+        constant_op.constant(0, dtype=dtypes.int32),
+    ):
+      actual = self.evaluate(
+          list(
+              nn_impl.sufficient_statistics(x, axes, None, keep_dims=False)[:3]
+          )
+      )
+      self.assertAllClose(expected_scalar, actual)
+
+    # Negative and empty reduction axes keep the meaning they have in the
+    # `tf.reduce_*` ops, whichever form they are passed in.
+    expected_neg = self.evaluate(
+        list(nn_impl.sufficient_statistics(x, [-1], None, keep_dims=False)[:3])
+    )
+    for axes in (
+        -1,
+        np.int64(-1),
+        np.array(-1),
+        constant_op.constant(-1, dtype=dtypes.int32),
+    ):
+      actual = self.evaluate(
+          list(
+              nn_impl.sufficient_statistics(x, axes, None, keep_dims=False)[:3]
+          )
+      )
+      self.assertAllClose(expected_neg, actual)
+
+    expected_empty = self.evaluate(
+        list(nn_impl.sufficient_statistics(x, [], None, keep_dims=False)[:3])
+    )
+    for axes in (
+        np.array([], dtype=np.int32),
+        constant_op.constant([], dtype=dtypes.int32),
+    ):
+      actual = self.evaluate(
+          list(
+              nn_impl.sufficient_statistics(x, axes, None, keep_dims=False)[:3]
+          )
+      )
+      self.assertAllClose(expected_empty, actual)
+
+    # A `tf.Variable` takes the same branch as a `Tensor`; in graph mode it has
+    # no readable value until the session runs, so it has to be rejected.
+    var_axes = variables.Variable([0, 1], dtype=dtypes.int32)
+    if context.executing_eagerly():
+      actual_var = self.evaluate(
+          list(
+              nn_impl.sufficient_statistics(x, var_axes, None, keep_dims=False)[
+                  :3
+              ]
+          )
+      )
+      self.assertAllClose(expected, actual_var)
+    else:
+      with self.assertRaisesRegex(
+          ValueError, "`axes` must be statically known"
+      ):
+        nn_impl.sufficient_statistics(x, var_axes, None, keep_dims=False)
+
+  def testDynamicTensorAxesRaises(self):
+    """An `axes` tensor with no known value cannot be normalized."""
+    with ops.Graph().as_default():
+      x = array_ops.zeros([2, 3])
+      axes = array_ops.placeholder(dtypes.int32, shape=[2])
+      with self.assertRaisesRegex(
+          ValueError, "`axes` must be statically known"
+      ):
+        nn_impl.sufficient_statistics(x, axes)
+
+    @def_function.function
+    def dynamic_axes_fn(t, dynamic_axes):
+      return nn_impl.sufficient_statistics(t, dynamic_axes)
+
+    x_eager = constant_op.constant([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    with self.assertRaisesRegex(ValueError, "`axes` must be statically known"):
+      dynamic_axes_fn.get_concrete_function(
+          x_eager, constant_op.constant([0, 1], dtype=dtypes.int32)
+      )
 
 
 class NormalizeMomentsTest(test.TestCase):
@@ -619,6 +809,31 @@ class MomentsTest(test.TestCase):
         self.assertEqual(mean_v.shape, (1, 1, 4))
         self.assertEqual(var_v.shape, (1, 1, 4))
 
+  @test_util.run_in_graph_and_eager_modes
+  def testNumpyAxes(self):
+    """NumPy arrays are valid `axes`.
+
+    `axes` is documented as an "array of ints", so a NumPy array must behave
+    like a Python list. Before the fix, `keep_dims=False` raised
+    `TypeError: Expected list for 'axis' argument to 'squeeze' Op` because the
+    arrays were forwarded to `tf.squeeze` unchanged. See GitHub issue #129819;
+    #101580 fixed the same problem in `tf.nn.weighted_moments`.
+    """
+    x = np.arange(120, dtype=np.float32).reshape(4, 5, 6)
+    expected_mean, expected_var = self.evaluate(
+        self._unweighted_moments(x, [0, 1], keep_dims=False)
+    )
+    for axes in (
+        np.array([0, 1]),
+        np.array([0, 1], dtype=np.int64),
+        np.int32([0, 1]),
+    ):
+      mean, var = self._unweighted_moments(x, axes, keep_dims=False)
+      mean_v, var_v = self.evaluate([mean, var])
+      self.assertAllEqual(mean_v.shape, expected_mean.shape)
+      self.assertAllClose(expected_mean, mean_v)
+      self.assertAllClose(expected_var, var_v)
+
 
 class WeightedMomentsTest(MomentsTest):
   """Tests for nn.weighted_moments.
@@ -639,7 +854,6 @@ class WeightedMomentsTest(MomentsTest):
      non-constant weights and varying broadcasting situations. (It
      also continues to call MomentsTest.Run(Weighted)?MomentsTest as
      well.)
-
   """
 
   def _unweighted_moments(self, x, axes, keep_dims=False, extra_out_grads=None):
@@ -800,6 +1014,7 @@ class WeightedMomentsTest(MomentsTest):
         x, axes, weights, keep_dims=False)
     self.assertAllClose(mean, np.zeros(shape=[4]))
     self.assertAllClose(var, np.zeros(shape=[4]))
+
 
 if __name__ == "__main__":
   test.main()

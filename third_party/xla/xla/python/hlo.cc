@@ -24,13 +24,13 @@ limitations under the License.
 #include "absl/base/casts.h"
 #include "absl/hash/hash.h"
 #include "absl/log/check.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "include/dlpack/dlpack.h"
-#include "xla/tsl/platform/status_macros.h"
+#include "dlpack/dlpack.h"
 #include "mlir/Support/LLVM.h"
 #include "nanobind/nanobind.h"
 #include "nanobind/ndarray.h"
@@ -60,6 +60,7 @@ limitations under the License.
 #include "xla/python/nb_absl_span.h"
 #include "xla/python/nb_numpy.h"
 #include "xla/python/types.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_graph_dumper.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/spmd/shardy/stablehlo_round_trip/stablehlo_import.h"
@@ -104,11 +105,19 @@ absl::StatusOr<nb::bytes> GetComputationSerializedProto(
 }
 
 // Converts a hlo module to a serialized HloModuleProto.
-absl::StatusOr<nb::bytes> GetHloModuleSerializedProto(const HloModule& module) {
+absl::StatusOr<nb::bytes> GetHloModuleSerializedProto(
+    const HloModule& module, bool deduplicate_backend_config = false,
+    int64_t min_backend_config_size = 0) {
+  if (min_backend_config_size < 0) {
+    return InvalidArgument("min_backend_config_size must be non-negative.");
+  }
   std::string result;
   tsl::protobuf::Arena arena;
   HloModuleProto* proto = tsl::protobuf::Arena::Create<HloModuleProto>(&arena);
-  module.ToProto(proto);
+  HloProtoOptions options;
+  options.deduplicate_backend_config = deduplicate_backend_config;
+  options.min_backend_config_size = min_backend_config_size;
+  module.ToProto(proto, options);
   if (!tsl::SerializeToStringDeterministic(*proto, &result)) {
     return Unknown("Failed to serialize the HloModuleProto.");
   }
@@ -383,6 +392,7 @@ NB_MODULE(_hlo, m) {
       .value("F8E4M3FNUZ", F8E4M3FNUZ)
       .value("F8E5M2", F8E5M2)
       .value("F8E5M2FNUZ", F8E5M2FNUZ)
+      .value("F8E5M3FNU", F8E5M3FNU)
       .value("F8E8M0FNU", F8E8M0FNU)
       .value("BF16", BF16)
       .value("F32", F32)
@@ -540,6 +550,7 @@ NB_MODULE(_hlo, m) {
           "Constructs a scalar shape.", nb::arg("type"))
       .def("dimensions",
            [](const Shape& shape) { return SpanToNbTuple(shape.dimensions()); })
+      .def("has_layout", &Shape::has_layout)
       .def("layout",
            [](const Shape& shape) -> Layout { return shape.layout(); })
       .def("xla_element_type", &Shape::element_type)
@@ -737,6 +748,7 @@ NB_MODULE(_hlo, m) {
     absl::string_view name() const { return inst_->name(); }
     std::string to_string() const { return inst_->ToString(); }
     xla::HloOpcode opcode() const { return inst_->opcode(); }
+    const Shape& shape() const { return inst_->shape(); }
     std::vector<std::shared_ptr<InstructionWrapper>> users() const {
       std::vector<std::shared_ptr<InstructionWrapper>> users;
       for (const HloInstruction* user : inst_->users()) {
@@ -751,6 +763,15 @@ NB_MODULE(_hlo, m) {
             std::make_shared<InstructionWrapper>(operand, module_));
       }
       return operands;
+    }
+    std::vector<std::shared_ptr<InstructionWrapper>> control_predecessors()
+        const {
+      std::vector<std::shared_ptr<InstructionWrapper>> predecessors;
+      for (const HloInstruction* predecessor : inst_->control_predecessors()) {
+        predecessors.push_back(
+            std::make_shared<InstructionWrapper>(predecessor, module_));
+      }
+      return predecessors;
     }
 
     const HloInstruction* inst() const { return inst_; }
@@ -781,10 +802,7 @@ NB_MODULE(_hlo, m) {
       return inst_->get_frontend_attribute(key);
     }
     void set_frontend_attribute(std::string key, std::string value) {
-      xla::FrontendAttributes proto = inst_->frontend_attributes();
-      (*proto.mutable_map())[std::move(key)] = std::move(value);
-      const_cast<HloInstruction*>(inst_)->set_frontend_attributes(
-          std::move(proto));
+      const_cast<HloInstruction*>(inst_)->set_frontend_attribute(key, value);
     }
     void set_core_assignment(std::vector<int64_t> core_ids) {
       xla::ThrowIfError(
@@ -796,6 +814,14 @@ NB_MODULE(_hlo, m) {
         return {};
       }
       return *cores;
+    }
+    nb::bytes as_serialized_proto() const {
+      std::string result;
+      HloInstructionProto proto = inst_->ToProto();
+      if (!tsl::SerializeToStringDeterministic(proto, &result)) {
+        throw XlaRuntimeError("Failed to serialize the HloInstructionProto.");
+      }
+      return nb::bytes(result.data(), result.size());
     }
     Py_hash_t hash() const { return AbslHashToPythonHash(absl::HashOf(inst_)); }
     bool operator==(const InstructionWrapper& other) const {
@@ -811,8 +837,10 @@ NB_MODULE(_hlo, m) {
   hlo_instruction_class.def_prop_ro("name", &InstructionWrapper::name)
       .def("to_string", &InstructionWrapper::to_string)
       .def_prop_ro("opcode", &InstructionWrapper::opcode)
+      .def_prop_ro("shape", &InstructionWrapper::shape)
       .def("users", &InstructionWrapper::users)
       .def("operands", &InstructionWrapper::operands)
+      .def("control_predecessors", &InstructionWrapper::control_predecessors)
       .def("async_wrapped_root", &InstructionWrapper::async_wrapped_root)
       .def("get_frontend_attribute",
            &InstructionWrapper::get_frontend_attribute, nb::arg("key"))
@@ -822,6 +850,7 @@ NB_MODULE(_hlo, m) {
       .def("set_core_assignment", &InstructionWrapper::set_core_assignment,
            nb::arg("core_ids"))
       .def("core_assignment", &InstructionWrapper::core_assignment)
+      .def("as_serialized_proto", &InstructionWrapper::as_serialized_proto)
       .def("__hash__", &InstructionWrapper::hash)
       .def("__eq__", &InstructionWrapper::operator==);
 
@@ -858,6 +887,12 @@ NB_MODULE(_hlo, m) {
   nb::class_<ComputationWrapper> hlo_computation_class(m, "HloComputation");
   hlo_computation_class.def_prop_ro("name", &ComputationWrapper::name)
       .def("render_html", &ComputationWrapper::render_html)
+      .def("root_instruction",
+           [](const std::shared_ptr<ComputationWrapper> c)
+               -> std::shared_ptr<InstructionWrapper> {
+             return std::make_shared<InstructionWrapper>(
+                 c->comp()->root_instruction(), c->module());
+           })
       .def("instructions",
            [](const std::shared_ptr<ComputationWrapper> c)
                -> std::vector<std::shared_ptr<InstructionWrapper>> {
@@ -977,7 +1012,9 @@ NB_MODULE(_hlo, m) {
              return ScheduleWrapper(xla::HloSchedule(m.get()), m);
            })
       .def("as_serialized_hlo_module_proto",
-           xla::ValueOrThrowWrapper(GetHloModuleSerializedProto))
+           xla::ValueOrThrowWrapper(GetHloModuleSerializedProto),
+           nb::arg("deduplicate_backend_config") = false,
+           nb::arg("min_backend_config_size") = 0)
       .def("from_serialized_hlo_module_proto",
            xla::ValueOrThrowWrapper(HloModuleFromSerializedProto))
       .def("computations",

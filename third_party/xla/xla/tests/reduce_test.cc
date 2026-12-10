@@ -31,6 +31,7 @@ limitations under the License.
 #include <array>
 #include <cfloat>
 #include <cmath>
+#include <concepts>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -74,7 +75,7 @@ using FuncGeneratorForType = XlaComputation (*)(PrimitiveType, XlaBuilder*);
 using FuncGenerator = XlaComputation (*)(XlaBuilder*);
 
 class ReduceTest : public ClientLibraryTestRunnerMixin<
-                       HloPjRtInterpreterReferenceMixin<HloTestBase>> {
+                       HloInterpreterReferenceMixin<HloTestBase>> {
  protected:
   ReduceTest() {
     // Implementation note: laid out z >> y >> x by default.
@@ -260,21 +261,19 @@ class ReduceTest : public ClientLibraryTestRunnerMixin<
   }
 
   template <typename NativeT>
-  void ComputeAndCompareGeneric(
-      typename std::enable_if<std::is_floating_point<NativeT>::value,
-                              XlaBuilder>::type* builder,
-      absl::Span<const NativeT> expected,
-      absl::Span<GlobalData* const> arguments) {
+    requires std::floating_point<NativeT>
+  void ComputeAndCompareGeneric(XlaBuilder* builder,
+                                absl::Span<const NativeT> expected,
+                                absl::Span<GlobalData* const> arguments) {
     ComputeAndCompareR1<NativeT>(builder, expected, arguments,
                                  ErrorSpec(0.01, 1e-4));
   }
 
   template <typename NativeT>
-  void ComputeAndCompareGeneric(
-      typename std::enable_if<std::is_integral<NativeT>::value,
-                              XlaBuilder>::type* builder,
-      absl::Span<const NativeT> expected,
-      absl::Span<GlobalData* const> arguments) {
+    requires std::integral<NativeT>
+  void ComputeAndCompareGeneric(XlaBuilder* builder,
+                                absl::Span<const NativeT> expected,
+                                absl::Span<GlobalData* const> arguments) {
     ComputeAndCompareR1<NativeT>(builder, expected, arguments);
   }
 
@@ -977,7 +976,7 @@ TEST_F(ReduceTest, R0ReduceInDisguise) {
                              ErrorSpec(0.001));
 }
 
-class ReduceHloTest : public HloPjRtInterpreterReferenceMixin<HloTestBase> {};
+class ReduceHloTest : public HloInterpreterReferenceMixin<HloTestBase> {};
 
 TEST_F(ReduceHloTest, HandleReductionToVectorAndOtherReduction) {
   absl::string_view hlo_string = R"(
@@ -1054,8 +1053,7 @@ TEST_F(ReduceHloTest, ReduceWithEpilogueMultiOutputFusion) {
   EXPECT_TRUE(RunAndCompare(hlo_string, ErrorSpec{1e-5, 1e-5}));
 }
 
-class VariadicReduceTest
-    : public HloPjRtInterpreterReferenceMixin<HloTestBase> {};
+class VariadicReduceTest : public HloInterpreterReferenceMixin<HloTestBase> {};
 
 TEST_F(VariadicReduceTest, Reduce_R3x2_to_R2x2_simple) {
   absl::string_view hlo_string = R"(

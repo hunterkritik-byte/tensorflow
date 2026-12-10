@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -24,13 +25,12 @@
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
-#include "absl/functional/bind_front.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/pjrt/host_callback.h"
 #include "xla/python/ifrt/client.h"
 #include "xla/python/ifrt/host_callback.h"
@@ -132,7 +132,7 @@ RemoteLoadedHostCallback::RemoteLoadedHostCallback(
             xla_host_callback->operands = std::move(operands);
             xla_host_callback->results = std::move(results);
             xla_host_callback->callback =
-                absl::bind_front(&RemoteLoadedHostCallback::Execute, this);
+                std::bind_front(&RemoteLoadedHostCallback::Execute, this);
             return xla_host_callback;
           }()),
       queue_(std::move(queue)) {}
@@ -142,6 +142,8 @@ RemoteLoadedHostCallback::~RemoteLoadedHostCallback() {
     queue_->Close();
   }
 }
+
+char RemoteLoadedHostCallback::ID = 0;
 
 absl::Status RemoteLoadedHostCallback::Execute(void** result_ptrs,
                                                void** operand_ptrs) {

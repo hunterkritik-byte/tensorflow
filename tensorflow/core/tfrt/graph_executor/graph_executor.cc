@@ -291,6 +291,8 @@ absl::StatusOr<std::unique_ptr<RequestInfo>> CreateRequestInfo(
       run_options.rpc_deadline_for_batching_task_cancellation);
   fallback_request_state.set_is_rpc_cancelled_callback(
       run_options.is_rpc_cancelled_callback);
+  fallback_request_state.set_latency_priority(run_options.latency_priority);
+  fallback_request_state.set_admission_order(run_options.admission_order);
 
   // Set priority in the builder.
   tfrt::RequestOptions request_options;
@@ -709,6 +711,7 @@ GraphExecutor::ImportAndCompileClientGraph(
   // compilation.
   auto context = std::make_unique<mlir::MLIRContext>(
       registry, mlir::MLIRContext::Threading::DISABLED);
+  context->enableThreadSafeLocking();
   context->loadAllAvailableDialects();
   ASSIGN_OR_RETURN_IN_IMPORT(
       auto flib_def_and_module,
@@ -1013,6 +1016,8 @@ absl::Status GraphExecutor::RunWithSyncInterpreter(
       &loaded_client_graph.resource_array(),
       /*user_intra_op_threadpool=*/nullptr, /*model_metadata=*/std::nullopt,
       &loaded_client_graph.process_function_library_runtime());
+  kernel_fallback_state.set_client_graph_resource_context(
+      &executable_context->resource_context);
 
   auto tf_context = std::make_unique<tensorflow::tf_mlrt::Context>(
       &kernel_fallback_state, resource_context_.get());

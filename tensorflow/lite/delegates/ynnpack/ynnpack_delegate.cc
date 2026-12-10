@@ -21,21 +21,22 @@ limitations under the License.
 #include <cstring>
 #include <limits>
 #include <memory>
-#include <utility>
 #include <vector>
 
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
+#include "slinky/base/ref_count.h"  // from @slinky
 #include "slinky/base/thread_pool.h"  // from @slinky
 #include "slinky/base/thread_pool_impl.h"  // from @slinky
 #include "tensorflow/lite/builtin_ops.h"
 #include "tensorflow/lite/core/c/builtin_op_data.h"
 #include "tensorflow/lite/core/c/common.h"
 #include "tensorflow/lite/core/subgraph.h"
-#include "tensorflow/lite/delegates/utils/simple_delegate.h"
 #include "tensorflow/lite/delegates/ynnpack/attention.h"
 #include "tensorflow/lite/delegates/ynnpack/copy.h"
 #include "tensorflow/lite/delegates/ynnpack/dot.h"
 #include "tensorflow/lite/delegates/ynnpack/elementwise.h"
+#include "tensorflow/lite/delegates/ynnpack/gated_delta.h"
+#include "tensorflow/lite/delegates/ynnpack/moe.h"
 #include "tensorflow/lite/delegates/ynnpack/pooling.h"
 #include "tensorflow/lite/delegates/ynnpack/reduction.h"
 #include "tensorflow/lite/delegates/ynnpack/softmax.h"
@@ -45,7 +46,7 @@ limitations under the License.
 namespace tflite {
 namespace ynnpack {
 
-class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
+class YNNPackDelegateKernel {
  public:
   explicit YNNPackDelegateKernel(const TfLiteYNNPackDelegateOptions& options,
                                  slinky::thread_pool* thread_pool)
@@ -54,38 +55,54 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
         subgraph_(nullptr),
         runtime_(nullptr) {}
 
-  ~YNNPackDelegateKernel() override {
+  YNNPackDelegateKernel(const YNNPackDelegateKernel&) = delete;
+  YNNPackDelegateKernel& operator=(const YNNPackDelegateKernel&) = delete;
+
+  ~YNNPackDelegateKernel() {
+    if (init_task_) {
+      thread_pool_->wait_for(&*init_task_);
+    }
     if (runtime_) ynn_delete_runtime(runtime_);
     if (subgraph_) ynn_delete_subgraph(subgraph_);
   }
 
   TfLiteStatus BuildSubgraphAndRuntime(TfLiteContext* context) {
-    if (runtime_) {
-      ynn_delete_runtime(runtime_);
-      runtime_ = nullptr;
+    if (init_task_) {
+      thread_pool_->wait_for(&*init_task_);
+      init_task_ = nullptr;
     }
+    // The constants folded by the previous runtime (e.g. the packed weights)
+    // are only reused by the new subgraph's constant folding while that
+    // runtime is alive, so keep it until the new subgraph is optimized.
+    std::unique_ptr<ynn_runtime, decltype(&ynn_delete_runtime)> old_runtime(
+        runtime_, ynn_delete_runtime);
+    runtime_ = nullptr;
     if (subgraph_) {
       ynn_delete_subgraph(subgraph_);
       subgraph_ = nullptr;
     }
     tensor_to_value_id_.clear();
     inputs_.clear();
-
     outputs_.clear();
     dummy_inputs_.clear();
     input_shapes_.clear();
+    moe_dispatches_.clear();
 
-    int num_dummy_inputs = 0;
+    int num_extra_external_inputs = 0;
     for (const auto& node : nodes_info_) {
-      if (IsRuntimeBmm(context, node.node_index) && node.inputs.size() >= 3) {
-        num_dummy_inputs += 2;
-      } else if (IsSdpa(context, node.node_index)) {
-        num_dummy_inputs += 4;
+      if (node.composite_op_type == CompositeOpType::kRuntimeBmm &&
+          node.inputs.size() >= 3) {
+        num_extra_external_inputs += 2;
+      } else if (node.composite_op_type == CompositeOpType::kSdpa) {
+        num_extra_external_inputs += 4;
+      } else if (node.composite_op_type == CompositeOpType::kMoe) {
+        num_extra_external_inputs += kNumMoeDispatchExternalValues;
       }
     }
 
     int external_value_ids = input_tensor_indices_.size() +
-                             output_tensor_indices_.size() + num_dummy_inputs;
+                             output_tensor_indices_.size() +
+                             num_extra_external_inputs;
     uint32_t subgraph_flags = 0;
     if (options_.fast_math) {
       subgraph_flags |= YNN_FLAG_FAST_MATH;
@@ -167,7 +184,8 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
     }
 
     // Now define internal nodes.
-    for (const auto& node : nodes_info_) {
+    for (size_t i = 0; i < nodes_info_.size(); ++i) {
+      const auto& node = nodes_info_[i];
       if (IsUnaryOp(node.builtin_code)) {
         TF_LITE_ENSURE_STATUS(
             DefineUnaryNode(context, subgraph_, tensor_to_value_id_, node));
@@ -221,14 +239,14 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
       } else if (node.builtin_code == kTfLiteBuiltinDepthToSpace) {
         TF_LITE_ENSURE_STATUS(DefineDepthToSpaceNode(
             context, subgraph_, tensor_to_value_id_, node));
-      } else if (IsRuntimeBmm(context, node.node_index)) {
+      } else if (node.composite_op_type == CompositeOpType::kRuntimeBmm) {
         TF_LITE_ENSURE_STATUS(DefineRuntimeBatchedMatMulNode(
             context, subgraph_, tensor_to_value_id_, next_external_id,
             dummy_inputs_, node));
-      } else if (IsSdpa(context, node.node_index)) {
+      } else if (node.composite_op_type == CompositeOpType::kSdpa) {
         TF_LITE_ENSURE_STATUS(
             DefineSdpaNode(context, subgraph_, tensor_to_value_id_,
-                           next_external_id, dummy_inputs_, node));
+                           next_external_id, dummy_inputs_, node, options_));
       } else if (node.builtin_code == kTfLiteBuiltinBatchMatmul) {
         TF_LITE_ENSURE_STATUS(DefineBatchMatMulNode(context, subgraph_,
                                                     tensor_to_value_id_, node));
@@ -256,22 +274,45 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
       } else if (node.builtin_code == kTfLiteBuiltinDequantize) {
         TF_LITE_ENSURE_STATUS(DefineDequantizeNode(context, subgraph_,
                                                    tensor_to_value_id_, node));
+      } else if (node.composite_op_type == CompositeOpType::kMoe) {
+        TF_LITE_ENSURE(context, node.inputs.size() >= 3);
+        MoeDispatch& dispatch = moe_dispatches_.emplace_back();
+        TF_LITE_ENSURE_STATUS(DefineMoeNode(context, subgraph_,
+                                            tensor_to_value_id_,
+                                            next_external_id, dispatch, node));
+      } else if (node.composite_op_type == CompositeOpType::kGatedDeltaBlock ||
+                 node.composite_op_type == CompositeOpType::kGatedDeltaUpdate) {
+        TF_LITE_ENSURE_STATUS(DefineGatedDeltaNode(context, subgraph_,
+                                                   tensor_to_value_id_, node));
       } else {
         TF_LITE_ENSURE_MSG(context, false, "Unsupported op: %d",
                            node.builtin_code);
       }
     }
 
-    ynn_threadpool_t ynn_tp = reinterpret_cast<ynn_threadpool_t>(thread_pool_);
-    TF_LITE_ENSURE_YNN_STATUS(ynn_optimize_subgraph(subgraph_, ynn_tp, 0));
-    TF_LITE_ENSURE_YNN_STATUS(
-        ynn_create_runtime(subgraph_, ynn_tp, 0, &runtime_));
+    auto init_subgraph = [this, old_runtime = old_runtime.release()]() {
+      ynn_threadpool_t ynn_tp =
+          reinterpret_cast<ynn_threadpool_t>(thread_pool_);
+      init_status_ = ynn_optimize_subgraph(subgraph_, ynn_tp, 0);
+      ynn_delete_runtime(old_runtime);
+      if (init_status_ == ynn_status_success) {
+        init_status_ = ynn_create_runtime(subgraph_, ynn_tp, 0, &runtime_);
+      }
+      ynn_delete_subgraph(subgraph_);
+      subgraph_ = nullptr;
+    };
+    if (thread_pool_) {
+      init_task_ = thread_pool_->enqueue(init_subgraph);
+    } else {
+      init_subgraph();
+      TF_LITE_ENSURE_YNN_STATUS(init_status_);
+    }
 
     return kTfLiteOk;
   }
 
   TfLiteStatus Init(TfLiteContext* context,
-                    const TfLiteDelegateParams* params) override {
+                    const TfLiteDelegateParams* params) {
     input_tensor_indices_.assign(
         params->input_tensors->data,
         params->input_tensors->data + params->input_tensors->size);
@@ -296,13 +337,26 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
       node_info.outputs.assign(node->outputs->data,
                                node->outputs->data + node->outputs->size);
       node_info.activation = GetFusedActivation(reg, node);
+      node_info.builtin_data = node->builtin_data;
+      node_info.custom_name = reg->custom_name;
+      node_info.custom_initial_data = node->custom_initial_data;
+      node_info.custom_initial_data_size = node->custom_initial_data_size;
+      if (IsRuntimeBmm(reg, node)) {
+        node_info.composite_op_type = CompositeOpType::kRuntimeBmm;
+      } else if (IsSdpa(reg, node)) {
+        node_info.composite_op_type = CompositeOpType::kSdpa;
+      } else if (IsMoe(reg, node)) {
+        node_info.composite_op_type = CompositeOpType::kMoe;
+      } else {
+        node_info.composite_op_type = ClassifyGatedDeltaOp(reg, node);
+      }
       nodes_info_.push_back(node_info);
     }
 
     return BuildSubgraphAndRuntime(context);
   }
 
-  TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) override {
+  TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     bool rebuild_required = false;
     for (size_t i = 0; i < input_tensor_indices_.size(); ++i) {
       const TfLiteTensor& tensor = context->tensors[input_tensor_indices_[i]];
@@ -326,6 +380,12 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
       TF_LITE_ENSURE_STATUS(BuildSubgraphAndRuntime(context));
     }
 
+    if (init_task_) {
+      thread_pool_->wait_for(&*init_task_);
+      init_task_ = nullptr;
+      TF_LITE_ENSURE_YNN_STATUS(init_status_);
+    }
+
     // Set input shapes in YNNPACK.
     for (const auto& input : inputs_) {
       const TfLiteTensor& tensor = context->tensors[input.tensor_index];
@@ -338,6 +398,10 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
     for (const auto& dummy : dummy_inputs_) {
       TF_LITE_ENSURE_YNN_STATUS(ynn_set_external_value_shape(
           runtime_, dummy.dummy_val_id, dummy.rank, dummy.full_dims));
+    }
+
+    for (MoeDispatch& dispatch : moe_dispatches_) {
+      TF_LITE_ENSURE_STATUS(SetMoeDispatchShapes(context, runtime_, dispatch));
     }
 
     TF_LITE_ENSURE_YNN_STATUS(ynn_reshape_runtime(runtime_));
@@ -363,7 +427,7 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
     return kTfLiteOk;
   }
 
-  TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) override {
+  TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     if (!dummy_inputs_.empty()) {
       // Set shape for dummy inputs based on param_tensor data at each
       // invocation.
@@ -397,7 +461,6 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
         TF_LITE_ENSURE_YNN_STATUS(ynn_set_external_value_shape(
             runtime_, dummy.dummy_val_id, dummy.rank, dims));
       }
-
       TF_LITE_ENSURE_YNN_STATUS(ynn_reshape_runtime(runtime_));
     }
 
@@ -406,6 +469,10 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
       TfLiteTensor& tensor = context->tensors[input.tensor_index];
       TF_LITE_ENSURE_YNN_STATUS(
           ynn_set_external_value_data(runtime_, input.val_id, tensor.data.raw));
+    }
+
+    for (MoeDispatch& dispatch : moe_dispatches_) {
+      TF_LITE_ENSURE_STATUS(SetupMoeDispatch(context, runtime_, dispatch));
     }
 
     // Set output buffers.
@@ -422,6 +489,8 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
  private:
   const TfLiteYNNPackDelegateOptions options_;
   slinky::thread_pool* thread_pool_ = nullptr;
+  slinky::ref_count<slinky::thread_pool::task> init_task_;
+  ynn_status init_status_ = ynn_status_success;
   ynn_subgraph_t subgraph_;
   ynn_runtime_t runtime_;
 
@@ -438,9 +507,10 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
   std::vector<std::vector<size_t>> input_shapes_;
   TensorToValueIdMap tensor_to_value_id_;
   std::vector<DummyInputInfo> dummy_inputs_;
+  std::vector<MoeDispatch> moe_dispatches_;
 };
 
-class YNNPackDelegate : public SimpleDelegateInterface {
+class YNNPackDelegate {
  public:
   explicit YNNPackDelegate(const TfLiteYNNPackDelegateOptions& options)
       : options_(options) {
@@ -450,9 +520,12 @@ class YNNPackDelegate : public SimpleDelegateInterface {
     }
   }
 
+  YNNPackDelegate(const YNNPackDelegate&) = delete;
+  YNNPackDelegate& operator=(const YNNPackDelegate&) = delete;
+
   bool IsNodeSupportedByDelegate(const TfLiteRegistration* registration,
                                  const TfLiteNode* node,
-                                 TfLiteContext* context) const override {
+                                 TfLiteContext* context) const {
     int builtin_code = registration->builtin_code;
     if (IsUnaryOp(builtin_code)) {
       return IsUnaryOpSupported(registration, node, context, options_) ==
@@ -490,9 +563,10 @@ class YNNPackDelegate : public SimpleDelegateInterface {
     } else if (builtin_code == kTfLiteBuiltinDepthToSpace) {
       return IsDepthToSpaceSupported(registration, node, context) == kTfLiteOk;
     } else if (builtin_code == kTfLiteBuiltinBatchMatmul) {
-      return IsBatchMatMulSupported(registration, node, context) == kTfLiteOk;
+      return IsBatchMatMulSupported(registration, node, context, options_) ==
+             kTfLiteOk;
     } else if (builtin_code == kTfLiteBuiltinFullyConnected) {
-      return IsFullyConnectedSupported(registration, node, context) ==
+      return IsFullyConnectedSupported(registration, node, context, options_) ==
              kTfLiteOk;
     } else if (builtin_code == kTfLiteBuiltinConv2d) {
       return IsConvSupported(registration, node, context) == kTfLiteOk;
@@ -518,10 +592,16 @@ class YNNPackDelegate : public SimpleDelegateInterface {
     } else if (builtin_code == kTfLiteBuiltinDequantize) {
       return IsDequantizeSupported(registration, node, context) == kTfLiteOk;
     } else if (IsRuntimeBmm(registration, node)) {
-      return IsRuntimeBatchedMatMulSupported(registration, node, context) ==
-             kTfLiteOk;
+      return IsRuntimeBatchedMatMulSupported(registration, node, context,
+                                             options_) == kTfLiteOk;
     } else if (IsSdpa(registration, node)) {
-      return IsSdpaSupported(registration, node, context) == kTfLiteOk;
+      return IsSdpaSupported(registration, node, context, options_) ==
+             kTfLiteOk;
+    } else if (IsMoe(registration, node)) {
+      return IsMoeSupported(registration, node, context) == kTfLiteOk;
+    } else if (ClassifyGatedDeltaOp(registration, node) !=
+               CompositeOpType::kNone) {
+      return IsGatedDeltaSupported(registration, node, context) == kTfLiteOk;
     }
     return false;
   }
@@ -533,46 +613,190 @@ class YNNPackDelegate : public SimpleDelegateInterface {
   // this, we need to inline all the composite ops we don't support first.
   // TODO: b/541012735 - This might break other delegates that would have
   // supported the composite op without inlining.
-  TfLiteStatus Initialize(TfLiteContext* context) override {
+  TfLiteStatus Initialize(TfLiteContext* context) {
     auto* subgraph = reinterpret_cast<tflite::Subgraph*>(context->impl_);
-    if (subgraph != nullptr) {
-      auto filter = [context](const TfLiteNode* node,
-                              const TfLiteRegistration* reg) -> bool {
-        if (IsRuntimeBmm(reg, node) &&
-            IsRuntimeBatchedMatMulSupported(reg, node, context) == kTfLiteOk) {
-          // Don't inline this supported runtime_bmm.
-          return false;
-        } else if (IsSdpa(reg, node) &&
-                   IsSdpaSupported(reg, node, context) == kTfLiteOk) {
-          // Don't inline this supported sdpa.
+    if (subgraph == nullptr) {
+      return kTfLiteOk;
+    }
+    auto filter = [context, this](const TfLiteNode* node,
+                                  const TfLiteRegistration* reg) -> bool {
+      if (IsNodeSupportedByDelegate(reg, node, context)) {
+        return false;
+      }
+      // TODO: b/541012735, b/594081087 - Leave QSA composites intact for
+      // downstream delegates (e.g. XNNPACK's QsaDelegateKernel) until composite
+      // inlining is deferred past all delegates and the QSA default
+      // decompositions are fixed. Float `odml.cache_update` (used by Gemma 3 /
+      // Qwen 3) still relies on inlining.
+      if (reg == nullptr || node == nullptr ||
+          reg->builtin_code != kTfLiteBuiltinStablehloComposite ||
+          node->builtin_data == nullptr) {
+        return true;
+      }
+      const auto* params = static_cast<const TfLiteStablehloCompositeParams*>(
+          node->builtin_data);
+      if (params->name == nullptr) {
+        return true;
+      }
+      if (std::strcmp(params->name, "odml.qsa_indexer_update") == 0 ||
+          std::strcmp(params->name, "odml.sparse_sdpa_transposed") == 0) {
+        return false;
+      }
+      if (std::strcmp(params->name, "odml.cache_update") == 0 &&
+          node->inputs != nullptr && node->inputs->size > 3) {
+        const int cache_k_idx = node->inputs->data[3];
+        if (cache_k_idx >= 0 &&
+            static_cast<size_t>(cache_k_idx) < context->tensors_size &&
+            context->tensors[cache_k_idx].type == kTfLiteInt8) {
           return false;
         }
-        return true;
-      };
-      TF_LITE_ENSURE_STATUS(subgraph->InlineCompositeNodes(filter));
-    }
-    return kTfLiteOk;
+      }
+      return true;
+    };
+    return subgraph->InlineCompositeNodes(filter);
   }
 
-  const char* Name() const override {
+  const char* Name() const {
     static constexpr char kName[] = "YNNPackDelegate";
     return kName;
   }
 
-  std::unique_ptr<SimpleDelegateKernelInterface> CreateDelegateKernelInterface()
-      override {
+  std::unique_ptr<YNNPackDelegateKernel> CreateDelegateKernel() {
     return std::make_unique<YNNPackDelegateKernel>(options_,
                                                    thread_pool_.get());
   }
 
-  SimpleDelegateInterface::Options DelegateOptions() const override {
-    return SimpleDelegateInterface::Options();
+  std::unique_ptr<GatedDeltaDelegateKernel> CreateGatedDeltaKernel() {
+    return CreateGatedDeltaDelegateKernel(options_, thread_pool_.get());
   }
 
  private:
   const TfLiteYNNPackDelegateOptions options_;
   std::unique_ptr<slinky::thread_pool_impl> thread_pool_;
 };
+
+namespace {
+
+// Builds a delegate kernel registration whose `init` creates a `KernelT` via
+// `(delegate->*kCreate)()`.
+template <typename KernelT,
+          std::unique_ptr<KernelT> (YNNPackDelegate::*kCreate)()>
+TfLiteRegistration MakeKernelRegistration(YNNPackDelegate* delegate) {
+  TfLiteRegistration reg{};
+  reg.builtin_code = kTfLiteBuiltinDelegate;
+  reg.custom_name = delegate->Name();
+  reg.version = 1;
+  reg.free = [](TfLiteContext* context, void* buffer) {
+    delete reinterpret_cast<KernelT*>(buffer);
+  };
+  reg.init = [](TfLiteContext* context, const char* buffer,
+                size_t length) -> void* {
+    const auto* params = reinterpret_cast<const TfLiteDelegateParams*>(buffer);
+    if (params == nullptr) {
+      return TfLiteKernelInitFailed();
+    }
+    auto* ynnpack = reinterpret_cast<YNNPackDelegate*>(params->delegate->data_);
+    std::unique_ptr<KernelT> kernel = (ynnpack->*kCreate)();
+    if (kernel->Init(context, params) != kTfLiteOk) {
+      return TfLiteKernelInitFailed();
+    }
+    return kernel.release();
+  };
+  reg.prepare = [](TfLiteContext* context, TfLiteNode* node) -> TfLiteStatus {
+    if (node->user_data == nullptr) {
+      return kTfLiteError;
+    }
+    return reinterpret_cast<KernelT*>(node->user_data)->Prepare(context, node);
+  };
+  reg.invoke = [](TfLiteContext* context, TfLiteNode* node) -> TfLiteStatus {
+    return reinterpret_cast<KernelT*>(node->user_data)->Eval(context, node);
+  };
+  return reg;
+}
+
+TfLiteStatus DelegatePrepare(TfLiteContext* context,
+                             TfLiteDelegate* base_delegate) {
+  auto* delegate = reinterpret_cast<YNNPackDelegate*>(base_delegate->data_);
+  TF_LITE_ENSURE_STATUS(delegate->Initialize(context));
+
+  TfLiteIntArray* execution_plan = nullptr;
+  TF_LITE_ENSURE_STATUS(context->GetExecutionPlan(context, &execution_plan));
+  TF_LITE_ENSURE(context, execution_plan != nullptr);
+
+  std::vector<int> grouped_nodes;
+  std::vector<int> moe_nodes;
+  std::vector<int> gated_delta_nodes;
+  grouped_nodes.reserve(execution_plan->size);
+  for (int i = 0; i < execution_plan->size; ++i) {
+    const int node_id = execution_plan->data[i];
+    TfLiteNode* node = nullptr;
+    TfLiteRegistration* reg = nullptr;
+    TF_LITE_ENSURE_STATUS(
+        context->GetNodeAndRegistration(context, node_id, &node, &reg));
+    if (!delegate->IsNodeSupportedByDelegate(reg, node, context)) {
+      continue;
+    }
+    // Delegate each MoE op in its own partition so TFLite allocates and
+    // populates `expert_indices` before `SetupMoeDispatch` reads it on the
+    // host. Isolate gated delta nodes with `T > 1` or a dynamic sequence
+    // (`dims_signature[seq_axis] == -1`) into dedicated
+    // `GatedDeltaDelegateKernel` partitions for parallel compilation and
+    // host-looped windowed prefill.
+    if (IsMoe(reg, node)) {
+      moe_nodes.push_back(node_id);
+    } else if (ShouldIsolateGatedDeltaPartition(reg, node, context)) {
+      gated_delta_nodes.push_back(node_id);
+    } else {
+      grouped_nodes.push_back(node_id);
+    }
+  }
+
+  auto replace_singletons = [&](const std::vector<int>& node_ids,
+                                const TfLiteRegistration& reg) -> TfLiteStatus {
+    for (int node_id : node_ids) {
+      std::unique_ptr<TfLiteIntArray, void (*)(TfLiteIntArray*)> singleton(
+          TfLiteIntArrayCreate(1), TfLiteIntArrayFree);
+      TF_LITE_ENSURE(context, singleton != nullptr);
+      singleton->data[0] = node_id;
+      TF_LITE_ENSURE_STATUS(context->ReplaceNodeSubsetsWithDelegateKernels(
+          context, reg, singleton.get(), base_delegate));
+    }
+    return kTfLiteOk;
+  };
+
+  TfLiteRegistration kernel_reg =
+      MakeKernelRegistration<YNNPackDelegateKernel,
+                             &YNNPackDelegate::CreateDelegateKernel>(delegate);
+  if (!grouped_nodes.empty()) {
+    std::unique_ptr<TfLiteIntArray, void (*)(TfLiteIntArray*)> nodes(
+        TfLiteIntArrayCreate(grouped_nodes.size()), TfLiteIntArrayFree);
+    TF_LITE_ENSURE(context, nodes != nullptr);
+    for (size_t i = 0; i < grouped_nodes.size(); ++i) {
+      nodes->data[i] = grouped_nodes[i];
+    }
+    TF_LITE_ENSURE_STATUS(context->ReplaceNodeSubsetsWithDelegateKernels(
+        context, kernel_reg, nodes.get(), base_delegate));
+  }
+  TF_LITE_ENSURE_STATUS(replace_singletons(moe_nodes, kernel_reg));
+  // Isolated gated delta nodes get their own kernel type. A
+  // `YNNPackDelegateKernel` compiles a partition into one YNNPACK runtime and
+  // runs it with a single invoke over the whole sequence. A long Gated DeltaNet
+  // prefill instead compiles a runtime for a fixed `T_win`-token window and
+  // invokes it in a host loop over the sequence: it slides input/output views,
+  // ping-pongs the recurrent state buffer, and skips all-padded windows.
+  // `GatedDeltaDelegateKernel` owns that loop and its buffer-binding
+  // lifecycle, keeping it out of the shared `YNNPackDelegateKernel`.
+  if (!gated_delta_nodes.empty()) {
+    TF_LITE_ENSURE_STATUS(replace_singletons(
+        gated_delta_nodes,
+        MakeKernelRegistration<GatedDeltaDelegateKernel,
+                               &YNNPackDelegate::CreateGatedDeltaKernel>(
+            delegate)));
+  }
+  return kTfLiteOk;
+}
+
+}  // namespace
 
 }  // namespace ynnpack
 }  // namespace tflite
@@ -584,18 +808,24 @@ TfLiteYNNPackDelegateOptions TfLiteYNNPackDelegateOptionsDefault() {
   options.fast_math = false;
   options.consistent_arithmetic = false;
   options.no_excess_precision = false;
+  options.enable_blockwise_quantization = false;
+  options.sdpa_dot_type = kTfLiteNoType;
   return options;
 }
 
 TfLiteDelegate* TfLiteYNNPackDelegateCreate(
     const TfLiteYNNPackDelegateOptions* options) {
-  std::unique_ptr<tflite::ynnpack::YNNPackDelegate> ynnpack(
-      new tflite::ynnpack::YNNPackDelegate(
-          options ? *options : TfLiteYNNPackDelegateOptionsDefault()));
-  return tflite::TfLiteDelegateFactory::CreateSimpleDelegate(
-      std::move(ynnpack), kTfLiteDelegateFlagsAllowDynamicTensors);
+  auto ynnpack = std::make_unique<tflite::ynnpack::YNNPackDelegate>(
+      options ? *options : TfLiteYNNPackDelegateOptionsDefault());
+  auto* delegate = new TfLiteDelegate{};
+  delegate->Prepare = &tflite::ynnpack::DelegatePrepare;
+  delegate->flags = kTfLiteDelegateFlagsAllowDynamicTensors;
+  delegate->data_ = ynnpack.release();
+  return delegate;
 }
 
 void TfLiteYNNPackDelegateDelete(TfLiteDelegate* delegate) {
-  tflite::TfLiteDelegateFactory::DeleteSimpleDelegate(delegate);
+  if (!delegate) return;
+  delete reinterpret_cast<tflite::ynnpack::YNNPackDelegate*>(delegate->data_);
+  delete delegate;
 }

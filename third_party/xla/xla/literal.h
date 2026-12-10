@@ -19,6 +19,7 @@ limitations under the License.
 #include <algorithm>
 #include <climits>
 #include <complex>
+#include <concepts>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -38,9 +39,9 @@ limitations under the License.
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/array.h"
 #include "xla/array2d.h"
 #include "xla/array3d.h"
@@ -64,6 +65,7 @@ limitations under the License.
 #include "xla/types.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/platform.h"
 
 namespace xla {
 
@@ -85,7 +87,6 @@ class LiteralBase {
   bool operator==(const LiteralBase& other) const {
     return Equal(other, false);
   }
-  bool operator!=(const LiteralBase& other) const { return !(*this == other); }
 
   // Compares two literals with optional layout sensitivity. If you use
   // literals in a hash map, together with AbslHashValue or Hash defined below,
@@ -104,20 +105,27 @@ class LiteralBase {
   // ShapeIndex is not array. See primitive_util.h for the mapping from XLA type
   // to native type.
   template <typename NativeT>
-  absl::Span<const NativeT> data(const ShapeIndex& shape_index = {}) const;
+  absl::Span<const NativeT> data() const;
+  template <typename NativeT>
+  absl::Span<const NativeT> data(const ShapeIndex& shape_index) const;
 
   // Returns a const pointer to (or size of) the underlying buffer holding the
   // array at the given shape index. CHECKs if the subshape of the literal at
   // the given ShapeIndex is not array.
-  const void* untyped_data(const ShapeIndex& shape_index = {}) const;
-  int64_t size_bytes(const ShapeIndex& shape_index = {}) const;
+  const void* untyped_data() const;
+  const void* untyped_data(const ShapeIndex& shape_index) const;
+  int64_t size_bytes() const;
+  int64_t size_bytes(const ShapeIndex& shape_index) const;
   // total size in bytes of the literal (including pre-allocated dynamic
   // metadata)
-  int64_t total_size_bytes(const ShapeIndex& shape_index = {}) const;
+  int64_t total_size_bytes() const;
+  int64_t total_size_bytes(const ShapeIndex& shape_index) const;
 
   // Computes the size in bytes of the output of the Serialize method.
-  absl::StatusOr<int64_t> SerializedSize() const {
-    return ShapeUtil::SerializedSize(shape());
+  // If `pack_pred` is true, PRED elements are bit-packed (8 elements per byte);
+  // if false, each PRED element occupies 1 byte.
+  absl::StatusOr<int64_t> SerializedSize(bool pack_pred = true) const {
+    return ShapeUtil::SerializedSize(shape(), pack_pred);
   }
 
   // Serialize the Literal into the given output iterator, whose value_type must
@@ -130,18 +138,22 @@ class LiteralBase {
   // The serialization format should not be relied on for forward/backward
   // compatibility.  If compatibility is required, you should use protobuf
   // serialization instead.
+  // If `pack_pred` is true, PRED elements are bit-packed (8 elements per byte).
+  // If false, each PRED element is serialized as 1 byte (preserving the full
+  // 8-bit storage, e.g. from bitcast-convert).
   template <typename OutputIterator>
-  absl::Status Serialize(OutputIterator output) const {
-    return SerializeWithShapeProto(shape().ToProto(), output);
+  absl::Status Serialize(OutputIterator output, bool pack_pred = true) const {
+    return SerializeWithShapeProto(shape().ToProto(), output, pack_pred);
   }
 
   // Serialize the Literal into the given string.  This method has the same
   // caveats as the Serialize() method above.
-  absl::Status SerializeToString(std::string* output) const;
+  absl::Status SerializeToString(std::string* output,
+                                 bool pack_pred = true) const;
 
   // Serialize the Literal into a string and return it.  This method has the
   // same caveats as the Serialize() method above.
-  absl::StatusOr<std::string> SerializeAsString() const;
+  absl::StatusOr<std::string> SerializeAsString(bool pack_pred = true) const;
 
   // Returns this literal's data as a string. This literal must be a rank-1 U8
   // array.
@@ -241,8 +253,8 @@ class LiteralBase {
   //
   // Precondition: must be an array.
   template <typename T>
-  typename std::enable_if<std::numeric_limits<T>::is_specialized, bool>::type
-  IsEqualAt(absl::Span<const int64_t> multi_index, T value) const {
+    requires std::numeric_limits<T>::is_specialized
+  bool IsEqualAt(absl::Span<const int64_t> multi_index, T value) const {
     if (auto as_s64 = GetIntegralAsS64(multi_index)) {
       return *as_s64 == value;
     }
@@ -374,13 +386,8 @@ class LiteralBase {
 
   // Returns the count of the elements in the array at the given shape index in
   // this literal.
-  int64_t element_count(const ShapeIndex& index = {}) const {
-    if (index.empty()) {
-      // Common case, avoid GetSubshape().
-      return ShapeUtil::ElementsIn(shape());
-    }
-    return ShapeUtil::ElementsIn(ShapeUtil::GetSubshape(shape(), index));
-  }
+  int64_t element_count() const;
+  int64_t element_count(const ShapeIndex& index) const;
 
   // This definition is here to ensure that nobody accidentally implements this
   // function which would lead to inconsistencies. Use Hash instead.
@@ -430,7 +437,7 @@ class LiteralBase {
       absl::Span<const int64_t> minor_to_major =
           subshape.layout().minor_to_major();
       DimensionVector elem_index(subshape.dimensions().size());
-      absl::Span<int64_t> elem_index_span(elem_index.data(), elem_index.size());
+      absl::Span<int64_t> elem_index_span = absl::MakeSpan(elem_index);
       int64_t bytes_hashed = 0;
       while (bytes_hashed < bytes_to_hash) {
         int64_t offset =
@@ -468,6 +475,11 @@ class LiteralBase {
   // Converts this literal to another primitive type. Returns an error if the
   // conversion is not possible. This literal must be array-shaped.
   absl::StatusOr<Literal> Convert(PrimitiveType primitive_dest_type) const;
+
+  // Returns whether this literal can be converted to `primitive_dest_type` and
+  // back to its original type without losing any information. Returns false for
+  // non-array literals.
+  bool IsLosslesslyConvertibleTo(PrimitiveType primitive_dest_type) const;
 
   // Clones the underlying buffers into a new Literal.
   Literal Clone() const;
@@ -581,13 +593,15 @@ class LiteralBase {
 
   template <typename OutputIterator>
   absl::Status SerializeWithShapeProto(const ShapeProto& proto,
-                                       OutputIterator output) const;
+                                       OutputIterator output,
+                                       bool pack_pred = true) const;
 
   template <typename OutputIterator>
   class SerializeState {
    public:
-    SerializeState(const ShapeProto& shape, OutputIterator output)
-        : output_(output) {
+    SerializeState(const ShapeProto& shape, OutputIterator output,
+                   bool pack_pred = true)
+        : output_(output), pack_pred_(pack_pred) {
       WriteShape(shape);
     }
 
@@ -597,14 +611,14 @@ class LiteralBase {
     void WriteElement(NativeT element) {
       constexpr PrimitiveType primitive_type =
           primitive_util::NativeToPrimitiveType<NativeT>();
-      static_assert(primitive_util::BitWidth(primitive_type) % 8 == 0);
+      static_assert(primitive_util::StorageBitWidth(primitive_type) % 8 == 0);
       if constexpr (primitive_util::IsComplexType(primitive_type)) {
         WriteElement(element.real());
         WriteElement(element.imag());
       } else {
         constexpr PrimitiveType unsigned_type =
             primitive_util::UnsignedIntegralTypeForBitWidth(
-                primitive_util::BitWidth(primitive_type));
+                primitive_util::StorageBitWidth(primitive_type));
         using UnsignedT = primitive_util::NativeTypeOf<unsigned_type>;
         UnsignedT unsigned_element = absl::bit_cast<UnsignedT>(element);
         if constexpr (sizeof(UnsignedT) == 1) {
@@ -626,6 +640,17 @@ class LiteralBase {
           primitive_util::NativeToPrimitiveType<NativeT>();
       constexpr int bits_per_element = primitive_util::BitWidth(primitive_type);
       if constexpr (bits_per_element < 8) {
+        static_assert(sizeof(NativeT) == 1);
+        const uint8_t* raw_bytes =
+            reinterpret_cast<const uint8_t*>(elements.data());
+        if constexpr (primitive_type == PRED) {
+          if (!pack_pred_) {
+            for (size_t i = 0; i < elements.size(); ++i) {
+              WriteElement(raw_bytes[i]);
+            }
+            return;
+          }
+        }
         static_assert(!primitive_util::IsComplexType(primitive_type));
         static_assert(8 % bits_per_element == 0);
 
@@ -634,8 +659,7 @@ class LiteralBase {
         for (int64_t i = 0; i < bytes; ++i) {
           uint8_t byte = 0;
           for (int b = 0; b < elements_per_byte; ++b) {
-            uint8_t src = Eigen::numext::bit_cast<uint8_t>(
-                              elements[i * elements_per_byte + b]) &
+            uint8_t src = raw_bytes[i * elements_per_byte + b] &
                           LsbMask<uint8_t>(bits_per_element);
             byte |= src << (b * bits_per_element);
           }
@@ -645,8 +669,7 @@ class LiteralBase {
         if (rest != 0) {
           uint8_t byte = 0;
           for (int64_t b = 0; b < rest; ++b) {
-            uint8_t src = Eigen::numext::bit_cast<uint8_t>(
-                              elements[bytes * elements_per_byte + b]) &
+            uint8_t src = raw_bytes[bytes * elements_per_byte + b] &
                           LsbMask<uint8_t>(bits_per_element);
             byte |= src << (b * bits_per_element);
           }
@@ -674,21 +697,23 @@ class LiteralBase {
 
     OutputIterator output_;
     int64_t num_written_ = 0;
+    bool pack_pred_ = true;
   };
 
   template <typename InputIterator>
   class DeserializeState {
    public:
-    DeserializeState(InputIterator input, InputIterator end)
-        : input_(input), end_(end) {}
+    DeserializeState(InputIterator input, InputIterator end,
+                     bool pack_pred = true)
+        : input_(input), end_(end), pack_pred_(pack_pred) {}
 
     int64_t num_read() const { return num_read_; }
 
     template <typename NativeT>
-    ABSL_MUST_USE_RESULT bool ReadElement(NativeT& element) {
+    [[nodiscard]] bool ReadElement(NativeT& element) {
       constexpr PrimitiveType primitive_type =
           primitive_util::NativeToPrimitiveType<NativeT>();
-      static_assert(primitive_util::BitWidth(primitive_type) % 8 == 0);
+      static_assert(primitive_util::StorageBitWidth(primitive_type) % 8 == 0);
       if constexpr (primitive_util::IsComplexType(primitive_type)) {
         using ComponentT =
             primitive_util::NativeTypeOf<primitive_util::ComplexComponentType(
@@ -705,7 +730,7 @@ class LiteralBase {
       } else {
         constexpr PrimitiveType unsigned_type =
             primitive_util::UnsignedIntegralTypeForBitWidth(
-                primitive_util::BitWidth(primitive_type));
+                primitive_util::StorageBitWidth(primitive_type));
         using UnsignedT = primitive_util::NativeTypeOf<unsigned_type>;
         if constexpr (sizeof(UnsignedT) == 1) {
           if (at_end()) {
@@ -732,11 +757,22 @@ class LiteralBase {
     }
 
     template <typename NativeT>
-    ABSL_MUST_USE_RESULT bool ReadElements(absl::Span<NativeT> elements) {
+    [[nodiscard]] bool ReadElements(absl::Span<NativeT> elements) {
       constexpr PrimitiveType primitive_type =
           primitive_util::NativeToPrimitiveType<NativeT>();
       constexpr int bits_per_element = primitive_util::BitWidth(primitive_type);
       if constexpr (bits_per_element < 8) {
+        if constexpr (primitive_type == PRED) {
+          if (!pack_pred_) {
+            uint8_t* raw_bytes = reinterpret_cast<uint8_t*>(elements.data());
+            for (size_t i = 0; i < elements.size(); ++i) {
+              if (!ReadElement(raw_bytes[i])) {
+                return false;
+              }
+            }
+            return true;
+          }
+        }
         static_assert(!primitive_util::IsComplexType(primitive_type));
         static_assert(8 % bits_per_element == 0);
 
@@ -811,6 +847,7 @@ class LiteralBase {
     InputIterator input_;
     InputIterator end_;
     int64_t num_read_ = 0;
+    bool pack_pred_ = true;
   };
 
   // Array literals could be in one of the following three states:
@@ -1278,7 +1315,9 @@ class MutableLiteralBase : public LiteralBase {
   // given ShapeIndex is not array. See primitive_util.h for the mapping from
   // XLA type to native type.
   template <typename NativeT>
-  absl::Span<NativeT> data(const ShapeIndex& shape_index = {});
+  absl::Span<NativeT> data();
+  template <typename NativeT>
+  absl::Span<NativeT> data(const ShapeIndex& shape_index);
   // Unhide const method from parent class.
   using LiteralBase::data;
 
@@ -1294,7 +1333,8 @@ class MutableLiteralBase : public LiteralBase {
   // Returns a pointer to the underlying buffer holding the array at the given
   // shape index. CHECKs if the subshape of the literal at the given ShapeIndex
   // is not array.
-  void* untyped_data(const ShapeIndex& shape_index = {});
+  void* untyped_data();
+  void* untyped_data(const ShapeIndex& shape_index);
   // Unhide const method from parent class.
   using LiteralBase::untyped_data;
 
@@ -1379,56 +1419,22 @@ class MutableLiteralBase : public LiteralBase {
   template <typename NativeT>
   void PopulateR4FromArray4D(const Array4D<NativeT>& values);
 
-  // Collection of type aliases for static type checking Literal::Populate(.*)
-  // functions defined below. We rely on templates to be able to inline
-  // generator and populator functions into the call sites.
-
-  template <typename NativeT, typename Generator>
-  using IsGenerator = std::enable_if_t<std::is_convertible_v<
-      NativeT, std::invoke_result_t<Generator, absl::Span<const int64_t>>>>;
-
-  template <typename NativeT, typename Generator>
-  using IsParallelGenerator = std::enable_if_t<std::is_convertible_v<
-      NativeT,
-      std::invoke_result_t<Generator, absl::Span<const int64_t>, int>>>;
-
-  template <typename Populator>
-  using IsPopulator = std::enable_if_t<
-      std::is_invocable_v<Populator, void*, absl::Span<const int64_t>>>;
-
-  template <typename Populator>
-  using IsParallelPopulator = std::enable_if_t<
-      std::is_invocable_v<Populator, void*, absl::Span<const int64_t>, int>>;
-
-  template <typename NativeT, typename Generator>
-  using IsLinearGenerator = std::enable_if_t<
-      std::is_convertible_v<NativeT, std::invoke_result_t<Generator, int64_t>>>;
-
-  template <typename NativeT, typename Generator>
-  using IsLinearParallelGenerator = std::enable_if_t<std::is_convertible_v<
-      NativeT, std::invoke_result_t<Generator, int64_t, int>>>;
-
-  template <typename Populator>
-  using IsLinearPopulator =
-      std::enable_if_t<std::is_invocable_v<Populator, void*, int64_t>>;
-
-  template <typename Populator>
-  using IsLinearParallelPopulator =
-      std::enable_if_t<std::is_invocable_v<Populator, void*, int64_t, int>>;
-
   // Populates literal values by calling the generator function for every cell
   // in this literal object.
   //
   // This literal must have a dense layout.
-  template <typename NativeT, typename Generator,
-            IsGenerator<NativeT, Generator>* = nullptr>
+  template <typename NativeT, typename Generator>
+    requires std::is_convertible_v<
+        NativeT, std::invoke_result_t<Generator, absl::Span<const int64_t>>>
   absl::Status Populate(Generator&& generator);
 
   // A parallel version of Populate(). This can be used if the generator is
   // thread-safe and the values for the shape's different elements are
   // independent.
-  template <typename NativeT, typename Generator,
-            IsParallelGenerator<NativeT, Generator>* = nullptr>
+  template <typename NativeT, typename Generator>
+    requires std::is_convertible_v<
+        NativeT,
+        std::invoke_result_t<Generator, absl::Span<const int64_t>, int>>
   absl::Status PopulateParallel(Generator&& generator);
 
   // Similar to Populate() but takes a populator function that allows caller
@@ -1438,31 +1444,37 @@ class MutableLiteralBase : public LiteralBase {
   // that we can avoid templatizing the method for better code size.
   //
   // This literal must have a dense layout.
-  template <typename Populator, IsPopulator<Populator>* = nullptr>
+  template <typename Populator>
+    requires std::invocable<Populator, void*, absl::Span<const int64_t>>
   absl::Status PopulateInplace(Populator&& populator);
 
   // A parallel version of PopulateInplace(). This can be used if the generator
   // is thread-safe and the values for the shape's different elements are
   // independent.
-  template <typename Populator, IsParallelPopulator<Populator>* = nullptr>
+  template <typename Populator>
+    requires std::invocable<Populator, void*, absl::Span<const int64_t>, int>
   absl::Status PopulateInplaceParallel(Populator&& populator);
 
   // Overload of Populate() that takes a linear index generator.
-  template <typename NativeT, typename Generator,
-            IsLinearGenerator<NativeT, Generator>* = nullptr>
+  template <typename NativeT, typename Generator>
+    requires std::is_convertible_v<NativeT,
+                                   std::invoke_result_t<Generator, int64_t>>
   absl::Status PopulateLinear(Generator&& generator);
 
   // Overload of PopulateParallel() that takes a linear index generator.
-  template <typename NativeT, typename Generator,
-            IsLinearParallelGenerator<NativeT, Generator>* = nullptr>
+  template <typename NativeT, typename Generator>
+    requires std::is_convertible_v<
+        NativeT, std::invoke_result_t<Generator, int64_t, int>>
   absl::Status PopulateLinearParallel(Generator&& generator);
 
   // Overload of PopulateInplace() that takes a linear index generator.
-  template <typename Populator, IsLinearPopulator<Populator>* = nullptr>
+  template <typename Populator>
+    requires std::invocable<Populator, void*, int64_t>
   absl::Status PopulateLinearInplace(Populator&& populator);
 
   // Overload of PopulateInplaceParallel() that takes a linear index generator.
-  template <typename Populator, IsLinearParallelPopulator<Populator>* = nullptr>
+  template <typename Populator>
+    requires std::invocable<Populator, void*, int64_t, int>
   absl::Status PopulateLinearInplaceParallel(Populator&& populator);
 
   // Fills this literal with the given value.
@@ -1507,16 +1519,17 @@ class MutableLiteralBase : public LiteralBase {
   // Implementation details shared between Populate() and PopulateParallel().
   template <typename NativeT, typename Generator>
   absl::Status PopulateInternal(Generator&& generator, bool parallel);
-  void PopulateInplaceInternal(
+  absl::Status PopulateInplaceInternal(
       absl::FunctionRef<void(void*, absl::Span<const int64_t>, int)> populator,
-      bool parallel);
+      bool parallel, PrimitiveType element_type = PRIMITIVE_TYPE_INVALID);
 
   // Implementation details shared between PopulateLinear() and
   // PopulateLinearParallel().
   template <typename NativeT, typename Generator>
   absl::Status PopulateLinearInternal(Generator&& generator, bool parallel);
-  void PopulateLinearInplaceInternal(
-      absl::FunctionRef<void(void*, int64_t, int)> populator, bool parallel);
+  absl::Status PopulateLinearInplaceInternal(
+      absl::FunctionRef<void(void*, int64_t, int)> populator, bool parallel,
+      PrimitiveType element_type = PRIMITIVE_TYPE_INVALID);
 
   friend class LiteralBase;
   friend class MutableBorrowingLiteral;
@@ -1589,12 +1602,15 @@ class Literal : public MutableLiteralBase {
 
   // Deserialize a Literal from the given iterator range, whose value type must
   // be char.  See the comments on the Serialize() method for caveats.
+  // `pack_pred` must match the value used when serializing the data.
   template <typename InputIterator>
   static absl::StatusOr<Literal> Deserialize(InputIterator begin,
-                                             InputIterator end);
+                                             InputIterator end,
+                                             bool pack_pred = true);
 
-  static absl::StatusOr<Literal> DeserializeFromString(absl::string_view data) {
-    return Deserialize(data.data(), data.data() + data.size());
+  static absl::StatusOr<Literal> DeserializeFromString(absl::string_view data,
+                                                       bool pack_pred = true) {
+    return Deserialize(data.data(), data.data() + data.size(), pack_pred);
   }
 
  private:
@@ -1757,13 +1773,15 @@ bool LiteralBase::Piece::DeserializeData(
 //
 // - If a piece is dynamic, we first write the sizes of the dynamic dimensions.
 //
-// - The elements of the piece are then written.  Elements smaller than a single
-//   byte (PRED, S4, U4) are packed into bytes.  Otherwise, they are written in
-//   little-endian byte order.
+// - The elements of the piece are then written.  Sub-byte elements (e.g. S4,
+//   U4) are packed into bytes.  PRED elements are packed 8 per byte when
+//   `pack_pred` is true, or written as 1 byte per element when `pack_pred` is
+//   false.  Otherwise, elements are written in little-endian byte order.
 template <typename OutputIterator>
 absl::Status LiteralBase::SerializeWithShapeProto(const ShapeProto& shape_proto,
-                                                  OutputIterator output) const {
-  SerializeState<OutputIterator> state(shape_proto, output);
+                                                  OutputIterator output,
+                                                  bool pack_pred) const {
+  SerializeState<OutputIterator> state(shape_proto, output, pack_pred);
   ABSL_RETURN_IF_ERROR(root_piece().ForEachSubpieceWithStatus(
       [&](const ShapeIndex& shape_index, const Piece& piece) -> absl::Status {
         const Shape& subshape = piece.subshape();
@@ -1782,15 +1800,18 @@ absl::Status LiteralBase::SerializeWithShapeProto(const ShapeProto& shape_proto,
             subshape.element_type());
         return absl::OkStatus();
       }));
-  DCHECK_EQ(state.num_written(), SerializedSize().value())
-      << shape().ToString();
+  if constexpr (tsl::kIsDebugBuild) {
+    ABSL_ASSIGN_OR_RETURN(int64_t expected_size, SerializedSize(pack_pred));
+    DCHECK_EQ(state.num_written(), expected_size) << shape().ToString();
+  }
   return absl::OkStatus();
 }
 
 template <typename InputIterator>
 absl::StatusOr<Literal> Literal::Deserialize(InputIterator begin,
-                                             InputIterator end) {
-  DeserializeState<InputIterator> state(begin, end);
+                                             InputIterator end,
+                                             bool pack_pred) {
+  DeserializeState<InputIterator> state(begin, end, pack_pred);
   uint64_t shape_size;
   if (!state.ReadElement(shape_size)) {
     return InvalidArgument("Failed to read shape size");
@@ -1821,8 +1842,11 @@ absl::StatusOr<Literal> Literal::Deserialize(InputIterator begin,
             }
             return absl::OkStatus();
           }));
-  DCHECK_EQ(state.num_read(), ShapeUtil::SerializedSize(shape).value())
-      << shape.ToString();
+  if constexpr (tsl::kIsDebugBuild) {
+    ABSL_ASSIGN_OR_RETURN(int64_t expected_size,
+                     ShapeUtil::SerializedSize(shape, pack_pred));
+    DCHECK_EQ(state.num_read(), expected_size) << shape.ToString();
+  }
   if (!state.at_end()) {
     return InvalidArgument("Did not consume all input data");
   }
@@ -1887,25 +1911,37 @@ template <typename NativeT>
 NativeT LiteralBase::Piece::GetLinear(int64_t linear_index) const {
   DCHECK(subshape().IsArray())
       << __func__ << " is only supported for dense arrays: " << subshape();
-  DCHECK_LT(linear_index, element_count()) << "linear_index out of bounds";
-  if (subshape().element_type() == PRED) {
-    return static_cast<NativeT>(buffer()[linear_index] ? true : false);
+  DCHECK_LT(linear_index, data<NativeT>().size())
+      << "linear_index out of bounds";
+  if constexpr (std::is_same_v<NativeT, bool>) {
+    return buffer()[linear_index] != 0;
   }
-  return data<NativeT>().data()[linear_index];
+  return tsl::safe_reinterpret_cast<const NativeT*>(buffer())[linear_index];
 }
 
 template <typename NativeT>
 void LiteralBase::Piece::SetLinear(int64_t linear_index, NativeT value) {
   DCHECK(subshape().IsArray())
       << __func__ << " is only supported for dense arrays: " << subshape();
-  DCHECK_LT(linear_index, element_count()) << "linear_index out of bounds";
-  data<NativeT>().data()[linear_index] = value;
+  DCHECK_LT(linear_index, data<NativeT>().size())
+      << "linear_index out of bounds";
+  tsl::safe_reinterpret_cast<NativeT*>(buffer())[linear_index] = value;
+}
+
+template <typename NativeT>
+absl::Span<const NativeT> LiteralBase::data() const {
+  return root_piece().data<NativeT>();
 }
 
 template <typename NativeT>
 absl::Span<const NativeT> LiteralBase::data(
     const ShapeIndex& shape_index) const {
   return piece(shape_index).data<NativeT>();
+}
+
+template <typename NativeT>
+absl::Span<NativeT> MutableLiteralBase::data() {
+  return mutable_root_piece().data<NativeT>();
 }
 
 template <typename NativeT>
@@ -2132,128 +2168,93 @@ void MutableLiteralBase::PopulateR4FromArray4D(const Array4D<NativeT>& values) {
 template <typename NativeT, typename Generator>
 absl::Status MutableLiteralBase::PopulateInternal(Generator&& generator,
                                                   bool parallel) {
-  const Shape& this_shape = shape();
-  DCHECK(this_shape.IsArray());
-  TF_RET_CHECK(this_shape.element_type() ==
-               primitive_util::NativeToPrimitiveType<NativeT>())
-      << "Failing to populate literal with element type "
-      << primitive_util::LowercasePrimitiveTypeName(this_shape.element_type())
-      << " using data of type "
-      << primitive_util::LowercasePrimitiveTypeName(
-             primitive_util::NativeToPrimitiveType<NativeT>());
-  PopulateInplaceInternal(
+  return PopulateInplaceInternal(
       [&](void* dest, absl::Span<const int64_t> indices, int thread_id) {
         *static_cast<NativeT*>(dest) = generator(indices, thread_id);
       },
-      parallel);
-  return absl::OkStatus();
+      parallel, primitive_util::NativeToPrimitiveType<NativeT>());
 }
 
-template <typename NativeT, typename Generator,
-          MutableLiteralBase::IsGenerator<NativeT, Generator>*>
+template <typename NativeT, typename Generator>
+  requires std::is_convertible_v<
+      NativeT, std::invoke_result_t<Generator, absl::Span<const int64_t>>>
 absl::Status MutableLiteralBase::Populate(Generator&& generator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
   return PopulateInternal<NativeT>(
       [&](absl::Span<const int64_t> indexes, int /*thread_id*/) {
         return generator(indexes);
       },
       /*parallel=*/false);
 }
-template <typename NativeT, typename Generator,
-          MutableLiteralBase::IsParallelGenerator<NativeT, Generator>*>
+template <typename NativeT, typename Generator>
+  requires std::is_convertible_v<
+      NativeT, std::invoke_result_t<Generator, absl::Span<const int64_t>, int>>
 absl::Status MutableLiteralBase::PopulateParallel(Generator&& generator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
-  return PopulateInternal<NativeT>(generator,
-                                   /*parallel=*/data<NativeT>().size() > 32);
+  return PopulateInternal<NativeT>(std::forward<Generator>(generator),
+                                   /*parallel=*/true);
 }
 
 template <typename NativeT, typename Generator>
 absl::Status MutableLiteralBase::PopulateLinearInternal(Generator&& generator,
                                                         bool parallel) {
-  const Shape& this_shape = shape();
-  DCHECK(this_shape.IsArray());
-  TF_RET_CHECK(this_shape.element_type() ==
-               primitive_util::NativeToPrimitiveType<NativeT>())
-      << "Failing to populate literal with element type "
-      << primitive_util::LowercasePrimitiveTypeName(this_shape.element_type())
-      << " using data of type "
-      << primitive_util::LowercasePrimitiveTypeName(
-             primitive_util::NativeToPrimitiveType<NativeT>());
-  PopulateLinearInplaceInternal(
+  return PopulateLinearInplaceInternal(
       [&](void* dest, int64_t linear_index, int thread_id) {
         *static_cast<NativeT*>(dest) = generator(linear_index, thread_id);
       },
-      parallel);
-  return absl::OkStatus();
+      parallel, primitive_util::NativeToPrimitiveType<NativeT>());
 }
 
-template <typename NativeT, typename Generator,
-          MutableLiteralBase::IsLinearGenerator<NativeT, Generator>*>
+template <typename NativeT, typename Generator>
+  requires std::is_convertible_v<NativeT,
+                                 std::invoke_result_t<Generator, int64_t>>
 absl::Status MutableLiteralBase::PopulateLinear(Generator&& generator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
   return PopulateLinearInternal<NativeT>(
       [&](int64_t linear_index, int /*thread_id*/) {
         return generator(linear_index);
       },
       /*parallel=*/false);
 }
-template <typename NativeT, typename Generator,
-          MutableLiteralBase::IsLinearParallelGenerator<NativeT, Generator>*>
+template <typename NativeT, typename Generator>
+  requires std::is_convertible_v<NativeT,
+                                 std::invoke_result_t<Generator, int64_t, int>>
 absl::Status MutableLiteralBase::PopulateLinearParallel(Generator&& generator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
-  return PopulateLinearInternal<NativeT>(
-      std::forward<Generator>(generator),
-      /*parallel=*/data<NativeT>().size() > 32);
+  return PopulateLinearInternal<NativeT>(std::forward<Generator>(generator),
+                                         /*parallel=*/true);
 }
 
-template <typename Populator, MutableLiteralBase::IsPopulator<Populator>*>
+template <typename Populator>
+  requires std::invocable<Populator, void*, absl::Span<const int64_t>>
 absl::Status MutableLiteralBase::PopulateInplace(Populator&& populator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
-  PopulateInplaceInternal(
+  return PopulateInplaceInternal(
       [&](void* dest, absl::Span<const int64_t> indexes, int /*thread_id*/) {
         return populator(dest, indexes);
       },
       /*parallel=*/false);
-  return absl::OkStatus();
 }
 
-template <typename Populator,
-          MutableLiteralBase::IsParallelPopulator<Populator>*>
+template <typename Populator>
+  requires std::invocable<Populator, void*, absl::Span<const int64_t>, int>
 absl::Status MutableLiteralBase::PopulateInplaceParallel(
     Populator&& populator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
-  PopulateInplaceInternal(std::forward<Populator>(populator),
-                          /*parallel=*/element_count() > 32);
-  return absl::OkStatus();
+  return PopulateInplaceInternal(std::forward<Populator>(populator),
+                                 /*parallel=*/true);
 }
 
-template <typename Populator, MutableLiteralBase::IsLinearPopulator<Populator>*>
+template <typename Populator>
+  requires std::invocable<Populator, void*, int64_t>
 absl::Status MutableLiteralBase::PopulateLinearInplace(Populator&& populator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
-  PopulateLinearInplaceInternal(
+  return PopulateLinearInplaceInternal(
       [&](void* dest, int64_t linear_index, int /*thread_id*/) {
         return populator(dest, linear_index);
       },
       /*parallel=*/false);
-  return absl::OkStatus();
 }
 
-template <typename Populator,
-          MutableLiteralBase::IsLinearParallelPopulator<Populator>*>
+template <typename Populator>
+  requires std::invocable<Populator, void*, int64_t, int>
 absl::Status MutableLiteralBase::PopulateLinearInplaceParallel(
     Populator&& populator) {
-  TF_RET_CHECK(shape().IsArray())
-      << __func__ << " is only supported for dense arrays: " << shape();
-  PopulateLinearInplaceInternal(std::forward<Populator>(populator),
-                                /*parallel=*/element_count() > 32);
-  return absl::OkStatus();
+  return PopulateLinearInplaceInternal(std::forward<Populator>(populator),
+                                       /*parallel=*/true);
 }
 
 template <typename NativeT>

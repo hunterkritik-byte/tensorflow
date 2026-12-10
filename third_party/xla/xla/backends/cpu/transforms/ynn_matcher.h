@@ -23,10 +23,11 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
-#include "xla/backends/cpu/transforms/library_fusion_kinds.h"
+#include "xla/backends/cpu/custom_fusion_configs.h"
 #include "xla/backends/cpu/transforms/library_matcher.h"
 #include "xla/backends/cpu/ynn_support.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/shape.h"
 #include "tsl/platform/protobuf.h"
@@ -50,7 +51,7 @@ class YnnMatcher : public LibraryMatcher {
               HloOpcode::kConvolution,  HloOpcode::kReshape,
               HloOpcode::kBitcast,      HloOpcode::kBroadcast,
               HloOpcode::kTranspose,    HloOpcode::kPad,
-              HloOpcode::kIota};
+              HloOpcode::kCopy,         HloOpcode::kIota};
           for (const auto& [op, _] : GetYnnUnaryOpMap()) {
             supported_ops.insert(op);
           }
@@ -84,6 +85,9 @@ class YnnMatcher : public LibraryMatcher {
     }
     if (instr->opcode() == HloOpcode::kPad) {
       return IsPadOpSupportedByYnn(instr);
+    }
+    if (instr->opcode() == HloOpcode::kCopy) {
+      return IsCopyOpSupportedByYnn(instr);
     }
     if (!IsInstructionPreferredByYnn(instr)) {
       // TODO: It might make sense sometimes that even though an instruction is
@@ -129,19 +133,15 @@ class YnnMatcher : public LibraryMatcher {
     return fuse_eltwise_ && instr->IsElementwise();
   }
 
-  PrimitiveType LibraryOpOutputType(const HloInstruction* instr) override {
-    auto out_type = instr->shape().element_type();
-    if (instr->opcode() != HloOpcode::kDot) {
-      return out_type;
-    }
-    return out_type == BF16 ? F32 : out_type;
-  }
-
   // Returns a prefix string for the fusion op's name.
   std::string fusion_prefix() const override { return "ynn_"; }
 
   // Returns a string for FusionBackendConfig's fusion kind.
   absl::string_view fusion_kind() const override { return kYnnFusionKind; }
+
+  void PostFusion(HloFusionInstruction* fusion) override {
+    MarkConstantYnnFusionOperands(fusion);
+  }
 
  private:
   absl::flat_hash_set<DebugOptions::LibraryFusionType> fusion_types_;

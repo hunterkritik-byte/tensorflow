@@ -69,8 +69,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_original_value.h"
 #include "xla/hlo/ir/hlo_sharding.h"
-#include "xla/hlo/ir/hlo_sharding_metadata.h"
 #include "xla/hlo/translate/hlo_to_mhlo/async_importer.h"
 #include "xla/hlo/translate/hlo_to_mhlo/attribute_importer.h"
 #include "xla/hlo/translate/hlo_to_mhlo/custom_call_importer.h"
@@ -85,8 +85,6 @@ limitations under the License.
 #include "xla/service/hlo.pb.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
-#include "xla/tsl/platform/errors.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -121,6 +119,10 @@ std::string SanitizeFunctionName(llvm::StringRef name) {
 // Default operations have lhs_contracting dimension is 1 (or zero for vector)
 // and the rhs_contracting dimension is zero, and there are no batch dimensions.
 bool DotIsDefault(const HloInstruction* instruction) {
+  if (instruction->opcode() != HloOpcode::kDot ||
+      instruction->operand_count() > 2) {
+    return false;
+  }
   // If LHS/RHS has rank greater than 2, not default dot
   const auto& operands = instruction->operands();
   if (operands[0]->shape().dimensions().size() > 2 ||
@@ -224,6 +226,18 @@ Operation* GetTupleElementOp(mlir::OpBuilder* builder, Value value,
 // %1 = set_dimension_size %c, %0, bounded_dim={0}
 //
 // Note: Currently this only supports a single bounded dimension.
+// OpBuilder::getZeroAttr returns null for ComplexType; build a (0, 0) splat.
+mlir::Attribute getZeroConstantAttr(mlir::RankedTensorType type,
+                                    mlir::OpBuilder* builder) {
+  if (auto complex_type =
+          mlir::dyn_cast<mlir::ComplexType>(type.getElementType())) {
+    mlir::Attribute zero = builder->getZeroAttr(complex_type.getElementType());
+    return mlir::DenseElementsAttr::get(type,
+                                        builder->getArrayAttr({zero, zero}));
+  }
+  return builder->getZeroAttr(type);
+}
+
 absl::StatusOr<mlir::Value> createConstantZeroLike(mlir::Value operand,
                                                    Shape input_shape,
                                                    mlir::OpBuilder* builder,
@@ -235,8 +249,8 @@ absl::StatusOr<mlir::Value> createConstantZeroLike(mlir::Value operand,
   LLVM_DEBUG(llvm::dbgs() << "CreateConstantZeroLike: " << operand << ", "
                           << type << '\n');
   if (type.hasStaticShape()) {
-    return mlir::stablehlo::ConstantOp::create(*builder, loc,
-                                               builder->getZeroAttr(type))
+    return mlir::stablehlo::ConstantOp::create(
+               *builder, loc, getZeroConstantAttr(type, builder))
         ->getResult(0);
   }
 
@@ -257,7 +271,7 @@ absl::StatusOr<mlir::Value> createConstantZeroLike(mlir::Value operand,
   auto padded_type =
       mlir::RankedTensorType::get(padded_dims, type.getElementType());
   auto padded_constant = mlir::stablehlo::ConstantOp::create(
-      *builder, loc, builder->getZeroAttr(padded_type));
+      *builder, loc, getZeroConstantAttr(padded_type, builder));
 
   // Get or Set the dimensions size based on the operand type.
   auto dim_size = mlir::stablehlo::GetDimensionSizeOp::create(
@@ -449,37 +463,60 @@ absl::StatusOr<FuncOp> HloFunctionImporter::ImportAsFunc(
         return Internal("Expected %d leaf parameters but got %d",
                         flattened_shardings.size(), leaf_count);
       }
-
-      for (int i = 0; i < leaf_count; ++i) {
-        mlir::NamedAttrList argAttrs(function.getArgAttrDict(arg_index));
-        if (!flattened_shardings.empty()) {
-          argAttrs.set(xla::kMhloSharding,
-                       ConvertSharding(flattened_shardings[i], builder_));
-        }
-        if (frontend_attributes) {
-          if (leaf_count > 1) {
-            return InvalidArgument(
-                "A tuple parameter that is being flattened shouldn't have "
-                "frontend attributes");
-          }
-          argAttrs.set(xla::kMhloFrontendAttributes, frontend_attributes);
-        }
-        if (parameter->parameter_replicated_at_leaf_buffers() &&
-            parameter->parameter_replicated_at_leaf_buffers()->at(i)) {
-          argAttrs.set(xla::kMhloParameterReplication,
-                       builder_->getBoolArrayAttr({true}));
-        }
-        // NOTE: since we are flattening args, all arguments will share the same
-        // location as the tuple parameter instruction.
-        function.getArgument(arg_index).setLoc(
-            mlir::hlo::GenerateInstructionLocation(instruction, context_));
-        funcArgAttrs[arg_index++] = argAttrs.getDictionary(context_);
+      if (frontend_attributes && leaf_count > 1) {
+        return InvalidArgument(
+            "A tuple parameter that is being flattened shouldn't have "
+            "frontend attributes");
       }
+
+      int i = 0;
+      ShapeUtil::ForEachLeafShape(
+          parameter->shape(),
+          [&](const Shape& subshape, const ShapeIndex& index) {
+            mlir::NamedAttrList argAttrs(function.getArgAttrDict(arg_index));
+            if (!flattened_shardings.empty()) {
+              argAttrs.set(xla::kMhloSharding,
+                           ConvertSharding(flattened_shardings[i], builder_));
+            }
+            if (frontend_attributes) {
+              argAttrs.set(xla::kMhloFrontendAttributes, frontend_attributes);
+            }
+            if (parameter->parameter_replicated_at_leaf_buffers() &&
+                parameter->parameter_replicated_at_leaf_buffers()->at(i)) {
+              argAttrs.set(xla::kMhloParameterReplication,
+                           builder_->getBoolArrayAttr({true}));
+            }
+            if (parameter->original_value()) {
+              // Parameter instructions are not call instructions, so they never
+              // carry a call_hierarchy (or is_synthetic_call). Each flattened
+              // argument only needs the leaf OriginalArray at `index`.
+              const auto& orig_array =
+                  parameter->original_value()->original_array(index);
+              if (orig_array.has_value()) {
+                OriginalValue leaf_ov(subshape);
+                *leaf_ov.mutable_original_array({}) = *orig_array;
+                argAttrs.set(xla::kMhloOriginalValueAttr,
+                             ConvertOriginalValue(leaf_ov, builder_));
+              }
+            }
+            // NOTE: since we are flattening args, all arguments will share the
+            // same location as the tuple parameter instruction.
+            function.getArgument(arg_index).setLoc(
+                mlir::hlo::GenerateInstructionLocation(instruction, context_,
+                                                       &frame_locations_));
+            funcArgAttrs[arg_index++] = argAttrs.getDictionary(context_);
+            ++i;
+          });
     } else {
       mlir::NamedAttrList argAttrs(function.getArgAttrDict(arg_index));
       if (parameter->has_sharding()) {
         argAttrs.set(xla::kMhloSharding,
                      ConvertSharding(parameter->sharding(), builder_));
+      }
+      if (parameter->original_value()) {
+        argAttrs.set(
+            xla::kMhloOriginalValueAttr,
+            ConvertOriginalValue(*parameter->original_value(), builder_));
       }
       if (frontend_attributes) {
         argAttrs.set(
@@ -500,7 +537,8 @@ absl::StatusOr<FuncOp> HloFunctionImporter::ImportAsFunc(
         }
       }
       function.getArgument(arg_index).setLoc(
-          mlir::hlo::GenerateInstructionLocation(instruction, context_));
+          mlir::hlo::GenerateInstructionLocation(instruction, context_,
+                                                 &frame_locations_));
       funcArgAttrs[arg_index++] = argAttrs.getDictionary(context_);
     }
   }
@@ -592,17 +630,9 @@ absl::StatusOr<Value> HloFunctionImporter::ImportInstructionsImpl(
   // Setup the input parameters.
   const int num_parameters = computation.num_parameters();
 
-  FuncOp func = llvm::dyn_cast<FuncOp>(builder->getBlock()->getParentOp());
   for (int i = 0; i < num_parameters; i++) {
     auto* hlo_parameter = computation.parameter_instruction(i);
     instruction_value_map_[hlo_parameter] = arguments[i];
-    // Only add original value attributes to parameters in functions. Skip
-    // regions.
-    if (hlo_parameter->original_value() && func) {
-      func.setArgAttr(
-          i, kMhloOriginalValueAttr,
-          ConvertOriginalValue(*hlo_parameter->original_value(), builder_));
-    }
   }
 
   for (auto instruction : computation.MakeInstructionPostOrder()) {
@@ -741,7 +771,7 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
   ABSL_ASSIGN_OR_RETURN(auto result_type,
                    ConvertShapeToType<RankedTensorType>(shape, *builder_));
   mlir::Location loc = mlir::hlo::GenerateInstructionLocation(
-      instruction, func_builder->getContext());
+      instruction, func_builder->getContext(), &frame_locations_);
 
   llvm::SmallVector<NamedAttribute, 10> attributes;
   if (instruction->has_sharding()) {
@@ -845,8 +875,8 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
           return async_done.getOperation();
         }
       }
-      ABSL_ASSIGN_OR_RETURN(FuncOp function,
-                       ImportAsFunc(*called_computation, /*is_main=*/false));
+      ABSL_ASSIGN_OR_RETURN(FuncOp function, ImportAsFunc(*called_computation,
+                                                     /*is_main=*/false));
       attributes.push_back(builder_->getNamedAttr(
           "called_computation",
           mlir::FlatSymbolRefAttr::get(builder_->getContext(),
@@ -930,16 +960,24 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
         return CreateTupleFromOpResults(func_builder, loc, op, result_type);
       }
 
-    case HloOpcode::kDot: {
+    case HloOpcode::kDot:
+    case HloOpcode::kDotGeneral: {
+      // HLO pads the precision config to one entry per operand; StableHLO only
+      // models lhs and rhs.
+      PrecisionConfig precision_config = instruction->precision_config();
+      if (precision_config.operand_precision_size() > 2) {
+        precision_config.mutable_operand_precision()->Truncate(2);
+      }
       attributes.push_back(builder_->getNamedAttr(
-          "precision_config", stablehlo::ConvertPrecisionConfig(
-                                  &instruction->precision_config(), builder_)));
+          "precision_config",
+          stablehlo::ConvertPrecisionConfig(&precision_config, builder_)));
       if (instruction->precision_config().algorithm() !=
           PrecisionConfig::ALG_UNSET) {
-        attributes.push_back(builder_->getNamedAttr(
-            "algorithm",
+        ABSL_ASSIGN_OR_RETURN(
+            mlir::stablehlo::DotAlgorithmAttr algorithm,
             stablehlo::ConvertDotAlgorithm(
-                instruction->precision_config().algorithm(), builder_)));
+                instruction->precision_config().algorithm(), builder_));
+        attributes.push_back(builder_->getNamedAttr("algorithm", algorithm));
       }
       // Consider consolidating DotOps together.
       if (DotIsDefault(instruction)) {
@@ -952,6 +990,36 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
           "dot_dimension_numbers",
           stablehlo::ConvertDotDimensionNumbers(
               instruction->dot_dimension_numbers(), builder_)));
+      const BlockScalingConfig& bs = instruction->block_scaling_config();
+      if (bs.has_lhs() || bs.has_rhs()) {
+        auto convert_side =
+            [&](const BlockScalingConfig::TensorBlockScalingConfig& s) {
+              std::optional<int64_t> zero_idx =
+                  s.has_zero_idx() ? std::optional<int64_t>(s.zero_idx())
+                                   : std::nullopt;
+              return mlir::stablehlo::TensorBlockScalingConfigAttr::get(
+                  context_, s.scale_idx(), zero_idx, s.strides(), s.steps(),
+                  s.block_sizes());
+            };
+        attributes.push_back(builder_->getNamedAttr(
+            "block_scaling_config",
+            mlir::stablehlo::BlockScalingConfigAttr::get(
+                context_, bs.has_lhs() ? convert_side(bs.lhs()) : nullptr,
+                bs.has_rhs() ? convert_side(bs.rhs()) : nullptr)));
+      }
+      const SparsityConfig& sp = instruction->sparsity_config();
+      if (sp.has_lhs() || sp.has_rhs()) {
+        auto convert_side = [&](const SparsityConfig::TensorSparsityConfig& s) {
+          return mlir::stablehlo::TensorSparsityConfigAttr::get(
+              context_, s.num_non_zero(), s.block_size(), s.dimension(),
+              s.stride(), s.idx());
+        };
+        attributes.push_back(builder_->getNamedAttr(
+            "sparsity_config",
+            mlir::stablehlo::SparsityConfigAttr::get(
+                context_, sp.has_lhs() ? convert_side(sp.lhs()) : nullptr,
+                sp.has_rhs() ? convert_side(sp.rhs()) : nullptr)));
+      }
       return mlir::stablehlo::DotGeneralOp::create(
                  *func_builder, loc, result_type, operands, attributes)
           .getOperation();
@@ -1101,12 +1169,17 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
           .getDefiningOp();
     }
     case HloOpcode::kCollectiveBroadcast: {
-      auto collective_broadcast = Cast<HloChannelInstruction>(instruction);
+      auto collective_broadcast =
+          Cast<HloCollectiveBroadcastInstruction>(instruction);
       attributes.push_back(ConvertReplicaGroups(collective_broadcast,
                                                 &symbol_table_, func_builder));
       if (collective_broadcast->channel_id().has_value()) {
         attributes.push_back(stablehlo::ConvertChannelHandle(
             collective_broadcast->channel_id().value(), builder_));
+      }
+      if (collective_broadcast->has_dynamic_root()) {
+        attributes.push_back(builder_->getNamedAttr("has_dynamic_root",
+                                                    builder_->getUnitAttr()));
       }
       return mlir::stablehlo::CollectiveBroadcastOp::create(
                  *func_builder, loc, result_type, operands, attributes)
@@ -1256,7 +1329,9 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
         // we don't want to expose this implementation detail to MHLO/StableHLO
         // users.
         if (!custom_call->IsCustomCall(kPinCustomCallTarget) &&
-            !custom_call->IsCustomCall(kUnpinCustomCallTarget)) {
+            !custom_call->IsCustomCall(kUnpinCustomCallTarget) &&
+            !custom_call->IsCustomCall(kFanOutCustomCallTarget) &&
+            !custom_call->IsCustomCall(kFanInCustomCallTarget)) {
           attributes.push_back(builder_->getNamedAttr(
               "output_operand_aliases",
               ConvertOutputOperandAliasing(
@@ -1276,7 +1351,9 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
           "api_version", mlir::stablehlo::CustomCallApiVersionAttr::get(
                              builder_->getContext(), mlir_api_version)));
       if (!custom_call->IsCustomCall(kPinCustomCallTarget) &&
-          !custom_call->IsCustomCall(kUnpinCustomCallTarget)) {
+          !custom_call->IsCustomCall(kUnpinCustomCallTarget) &&
+          !custom_call->IsCustomCall(kFanOutCustomCallTarget) &&
+          !custom_call->IsCustomCall(kFanInCustomCallTarget)) {
         attributes.push_back(builder_->getNamedAttr(
             "output_operand_aliases",
             stablehlo::ConvertOutputOperandAliasing(
@@ -1289,10 +1366,10 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
     case HloOpcode::kCompare: {
       auto compare = Cast<HloCompareInstruction>(instruction);
       attributes.push_back(ConvertComparisonDirection(compare->direction()));
-      auto default_type = Comparison::DefaultComparisonType(
+      auto default_order = Comparison::DefaultOrdering(
           compare->operand(0)->shape().element_type());
-      if (compare->type() != default_type) {
-        attributes.push_back(ConvertComparisonType(compare->type()));
+      if (compare->order() != default_order) {
+        attributes.push_back(ConvertComparisonOrder(compare->order()));
       }
       return mlir::stablehlo::CompareOp::create(*func_builder, loc, result_type,
                                                 operands, attributes)
@@ -1304,6 +1381,11 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
           builder_->getBoolAttr(instruction->cholesky_options().lower())));
       return mlir::stablehlo::CholeskyOp::create(
                  *func_builder, loc, result_type, operands, attributes)
+          .getOperation();
+    }
+    case HloOpcode::kFma: {
+      return mlir::stablehlo::FmaOp::create(*func_builder, loc, result_type,
+                                            operands, attributes)
           .getOperation();
     }
     case HloOpcode::kGather: {
@@ -1749,6 +1831,38 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
       return ImportAsyncOpDone(instruction, loc, operands, attributes,
                                result_type, func_builder);
     }
+    case HloOpcode::kCollectiveReduce: {
+      auto collective_reduce =
+          Cast<HloCollectiveReduceInstruction>(instruction);
+      auto result_tuple_ty = mlir::dyn_cast<mlir::TupleType>(result_type);
+
+      llvm::SmallVector<Type> result_types = {result_type};
+      if (result_tuple_ty) {
+        result_types = llvm::to_vector(result_tuple_ty.getTypes());
+      }
+
+      attributes.push_back(ConvertReplicaGroups(collective_reduce,
+                                                &symbol_table_, func_builder));
+      if (collective_reduce->channel_id().has_value()) {
+        attributes.push_back(stablehlo::ConvertChannelHandle(
+            collective_reduce->channel_id().value(), builder_));
+      }
+      if (collective_reduce->use_global_device_ids()) {
+        attributes.push_back(ConvertUseGlobalDeviceIds(builder_));
+      }
+      if (collective_reduce->has_dynamic_root()) {
+        attributes.push_back(builder_->getNamedAttr("has_dynamic_root",
+                                                    builder_->getUnitAttr()));
+      }
+      auto collective_reduce_op = mlir::stablehlo::CollectiveReduceOp::create(
+          *func_builder, loc, result_types, operands, attributes);
+      ABSL_RETURN_IF_ERROR(ImportAsRegion(*collective_reduce->to_apply(),
+                                     &collective_reduce_op.getComputation()));
+      if (result_tuple_ty) {
+        return WrapInTuple(func_builder, collective_reduce_op);
+      }
+      return collective_reduce_op.getOperation();
+    }
     case HloOpcode::kAllToAll: {
       auto all_to_all = Cast<HloAllToAllInstruction>(instruction);
 
@@ -1854,6 +1968,9 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
       }
       return op.getOperation();
     }
+    // TODO(b/565684884): Add conversion when Shuffle is supported in StableHLO.
+    case HloOpcode::kShuffle:
+      return InvalidArgument("Shuffle is not supported in StableHLO.");
     case HloOpcode::kRng: {
       auto shape = mlir::stablehlo::ConstantOp::create(
           *func_builder, loc,
@@ -2104,16 +2221,19 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
                                   &instruction->precision_config(), builder_)));
 
       // If the element types of the operands for convolution are different,
-      // insert a convert op to convert the operands to the common element type
-      // while preserving the values.
+      // insert a convert op to convert the operands to the common element
+      // type while preserving the values.
       auto lhs = operands[0];
       auto rhs = operands[1];
       auto lhs_element_type = instruction->operand(0)->shape().element_type();
       auto rhs_element_type = instruction->operand(1)->shape().element_type();
       if (lhs_element_type != rhs_element_type) {
-        // Cast LHS or RHS to the common element type.
-        if (primitive_util::CastPreservesValues(lhs_element_type,
-                                                rhs_element_type)) {
+        if (primitive_util::IsF8Type(lhs_element_type) &&
+            primitive_util::IsF8Type(rhs_element_type)) {
+          // Allow mixed FP8 without conversion.
+        } else if (primitive_util::CastPreservesValues(lhs_element_type,
+                                                       rhs_element_type)) {
+          // Cast LHS to the common element type.
           auto convert_op_return_type =
               mlir::cast<mlir::ShapedType>(lhs.getType())
                   .clone(mlir::getElementTypeOrSelf(rhs));
@@ -2121,6 +2241,7 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
                                                    convert_op_return_type, lhs);
         } else if (primitive_util::CastPreservesValues(rhs_element_type,
                                                        lhs_element_type)) {
+          // Cast RHS to the common element type.
           auto convert_op_return_type =
               mlir::cast<mlir::ShapedType>(rhs.getType())
                   .clone(mlir::getElementTypeOrSelf(lhs));
@@ -2159,10 +2280,10 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
     }
 
     case HloOpcode::kAdd: {
-      // HLO add ops on PRED elements are actually boolean or, but MHLO dialect
-      // AddOps on i1 are just addition with overflow; so, we have to implement
-      // the special behavior of HLO add ops on PRED here by creating an
-      // arith::OrIOp instead.
+      // HLO add ops on PRED elements are actually boolean or, but MHLO
+      // dialect AddOps on i1 are just addition with overflow; so, we have to
+      // implement the special behavior of HLO add ops on PRED here by
+      // creating an arith::OrIOp instead.
       if (instruction->shape().element_type() == PRED) {
         return mlir::stablehlo::OrOp::create(*func_builder, loc, result_type,
                                              operands, attributes)
@@ -2186,8 +2307,8 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
     }
 
     case HloOpcode::kConvert: {
-      // Convert to boolean is special, it requires a comparison to 0 instead of
-      // a truncation to i1, otherwise it is a 1-1 translation.
+      // Convert to boolean is special, it requires a comparison to 0 instead
+      // of a truncation to i1, otherwise it is a 1-1 translation.
       auto ranked_type = mlir::dyn_cast<mlir::RankedTensorType>(result_type);
       mlir::IntegerType integer_type =
           (ranked_type)
@@ -2225,40 +2346,6 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
 
       return CreateTupleFromOpResults(func_builder, loc, op.getOperation(),
                                       operands[0].getType());
-    }
-    case HloOpcode::kDomain: {
-      auto domain_kind = mlir::mhlo::symbolizeDomainKind(
-          ToStringRef(instruction->user_side_metadata().Kind()));
-      if (!domain_kind || *domain_kind != mlir::mhlo::DomainKind::sharding) {
-        return InvalidArgument(
-            "Invalid domain kind in hlo -> mhlo import. Only 'sharding' is "
-            "supported");
-      }
-      attributes.push_back(builder_->getNamedAttr(
-          "kind", mlir::mhlo::DomainKindAttr::get(func_builder->getContext(),
-                                                  *domain_kind)));
-
-      // In XLA, DomainMetadata is open-world, but in the proto, it is hardcoded
-      // to be ShardingMetadata. Thankfully, the only other implementation of
-      // DomainMetadata is OpName, which is generally used for debugging and
-      // never for compiling production models.
-      //
-      // Since this is hardcoded as such in the proto, we must follow suit.
-      auto exit_metadata = ShardingMetadata::ToShardingMetadata(
-          &instruction->operand_side_metadata());
-      auto entry_metadata = ShardingMetadata::ToShardingMetadata(
-          &instruction->user_side_metadata());
-      attributes.push_back(builder_->getNamedAttr(
-          "exit_metadata",
-          ConvertSharding(*(*exit_metadata)->sharding(), builder_)));
-      attributes.push_back(builder_->getNamedAttr(
-          "entry_metadata",
-          ConvertSharding(*(*entry_metadata)->sharding(), builder_)));
-
-      // XLA Feature -- MHLO Only
-      return mlir::mhlo::DomainOp::create(*func_builder, loc, result_type,
-                                          operands, attributes)
-          .getOperation();
     }
 
 #define NO_ATTRIBUTE_CASE(hlo_op_code, mlir_op)                              \
@@ -2362,6 +2449,7 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
       NO_ATTRIBUTE_CASE_MHLO(kCosh, CoshOp);
       NO_ATTRIBUTE_CASE_MHLO(kCopy, CopyOp);
       NO_ATTRIBUTE_CASE_MHLO(kErf, ErfOp);
+      NO_ATTRIBUTE_CASE_MHLO(kMulhi, MulhiOp);
       NO_ATTRIBUTE_CASE_MHLO(kSinh, SinhOp);
       NO_ATTRIBUTE_CASE_MHLO(kStochasticConvert, StochasticConvertOp);
 
@@ -2382,9 +2470,11 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
       RESULT_ACCURACY_CASE(kCbrt, CbrtOp);
       RESULT_ACCURACY_CASE(kCos, CosineOp);
       RESULT_ACCURACY_CASE(kExp, ExpOp);
+      RESULT_ACCURACY_CASE(kExp2, Exp2Op);
       RESULT_ACCURACY_CASE(kExpm1, Expm1Op);
       RESULT_ACCURACY_CASE(kLog, LogOp);
       RESULT_ACCURACY_CASE(kLog1p, Log1pOp);
+      RESULT_ACCURACY_CASE(kLog2, Log2Op);
       RESULT_ACCURACY_CASE(kLogistic, LogisticOp);
       RESULT_ACCURACY_CASE(kRsqrt, RsqrtOp);
       RESULT_ACCURACY_CASE(kSin, SineOp);
@@ -2551,14 +2641,26 @@ mlir::NamedAttribute HloFunctionImporter::ConvertComparisonDirection(
                                       .value()));
 }
 
-mlir::NamedAttribute HloFunctionImporter::ConvertComparisonType(
-    Comparison::Type type) {
-  return builder_->getNamedAttr(
-      "compare_type",
-      mlir::stablehlo::ComparisonTypeAttr::get(
-          builder_->getContext(),
-          mlir::stablehlo::symbolizeComparisonType(ComparisonTypeToString(type))
-              .value()));
+mlir::NamedAttribute HloFunctionImporter::ConvertComparisonOrder(
+    ComparisonOrder order) {
+  switch (order) {
+    case ComparisonOrder::kPartial:
+      return builder_->getNamedAttr(
+          "compare_type",
+          mlir::stablehlo::ComparisonTypeAttr::get(
+              builder_->getContext(), mlir::stablehlo::ComparisonType::FLOAT));
+    case ComparisonOrder::kTotal:
+      return builder_->getNamedAttr(
+          "compare_type", mlir::stablehlo::ComparisonTypeAttr::get(
+                              builder_->getContext(),
+                              mlir::stablehlo::ComparisonType::TOTALORDER));
+    case ComparisonOrder::kWeak:
+      return builder_->getNamedAttr(
+          "compare_type", mlir::stablehlo::ComparisonTypeAttr::get(
+                              builder_->getContext(),
+                              mlir::stablehlo::ComparisonType::WEAKORDER));
+  }
+  LOG(FATAL) << "Unhandled comparison order: " << static_cast<int>(order);
 }
 
 mlir::DenseIntElementsAttr HloFunctionImporter::ConvertDimensions(

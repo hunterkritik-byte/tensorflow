@@ -17,10 +17,10 @@ load("@flatbuffers//:build_defs.bzl", "flatbuffer_py_library")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("@xla//third_party/rules_python/python:py_binary.bzl", "py_binary")
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_contrib_test", "pytype_strict_library")
 load("//tensorflow:tensorflow.bzl", "py_test")
 load("//tensorflow:tensorflow.default.bzl", "get_compatible_with_portable", "pywrap_binaries", "pywrap_library")
 load("//tensorflow/core/platform:build_config_root.bzl", "if_pywrap")
+load("//tensorflow/lite:api_visibility.bzl", "TFLITE_PYTHON_CLIENTS_VISIBILITY")
 load("//tensorflow/lite:build_def.bzl", "tflite_exec_properties")
 load("//tensorflow/lite:special_rules.bzl", "internal_visibility_allowlist")
 
@@ -31,7 +31,6 @@ package(
         "//tensorflow:internal",
         "//third_party/odml/infra/genai/conversion:__subpackages__",
         "//third_party/odml/litert:__subpackages__",
-        "//third_party/odml/model_customization/quantization:__subpackages__",
         "//third_party/py/ai_edge_torch:__subpackages__",
         "//third_party/py/litert_torch:__subpackages__",
         "//third_party/py/tensorflow_federated:__subpackages__",
@@ -64,7 +63,7 @@ py_library(
     ],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
-    visibility = ["//visibility:public"],
+    visibility = TFLITE_PYTHON_CLIENTS_VISIBILITY,
     deps = [
         "//tensorflow/lite/python/interpreter_wrapper:_pywrap_tensorflow_interpreter_wrapper",
         "//tensorflow/lite/python/metrics",
@@ -226,7 +225,7 @@ py_library(
         ":util",
         "//tensorflow/compiler/mlir/quantization/stablehlo:quantization_config_proto_py",
         "//tensorflow/compiler/mlir/quantization/tensorflow/python:representative_dataset",
-        "//tensorflow/core:protos_all_py",
+        "//tensorflow/core/framework:graph_proto_py_proto",
         "//tensorflow/lite/experimental/microfrontend:audio_microfrontend_py",
         "//tensorflow/lite/profiling/proto:model_runtime_info_py",
         "//tensorflow/lite/profiling/proto:profiling_info_py",
@@ -283,7 +282,7 @@ py_test(
         ":util",
         #internal proto upb dep
         "//third_party/py/numpy",
-        "//tensorflow:tensorflow_py",
+        "//tensorflow:tensorflow_py_no_contrib",
         "//tensorflow/python/client:session",
         "//tensorflow/python/eager:context",
         "//tensorflow/python/eager:def_function",
@@ -495,9 +494,10 @@ py_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "convert",
     srcs = ["convert.py"],
+    type_checking = True,
     visibility = ["//visibility:public"],
     deps = [
         ":convert_phase",
@@ -540,12 +540,13 @@ py_library(
     ],
 )
 
-pytype_strict_contrib_test(
+py_test(
     name = "convert_test",
     srcs = ["convert_test.py"],
     data = [
         "//tensorflow/compiler/mlir/lite:flatbuffer_translate",
     ],
+    type_checking = True,
     deps = [
         ":convert",
         ":interpreter",

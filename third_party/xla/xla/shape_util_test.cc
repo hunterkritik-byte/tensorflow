@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -27,6 +28,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
@@ -45,7 +47,10 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::ElementsAreArray;
+using ::testing::HasSubstr;
 
 TEST(ShapeUtilTest, GetDimensionHelperCanNegativeIndex) {
   Shape matrix = ShapeUtil::MakeShape(F32, {2, 3});
@@ -393,6 +398,49 @@ TEST(ShapeUtilTest, ByteSizeOfElementsRecursive) {
             ShapeUtil::ByteSizeOfElementsRecursive(ShapeUtil::MakeTupleShape(
                 {ShapeUtil::MakeShape(S32, {16, 32, 64}),
                  ShapeUtil::MakeShape(S8, {16, 32, 64})})));
+}
+
+// Tests that ByteSizeOfElements aborts on integer overflow (b/333842830).
+TEST(ShapeUtilTest, ByteSizeOfElementsOverflowWithElementSizeInBits) {
+  // Case A: Element count fits in int64_t but total bits overflows.
+  Shape shape_custom = ShapeUtil::MakeShape(S8, {1000000000, 1000000000});
+  shape_custom.mutable_layout()->set_element_size_in_bits(64);
+  EXPECT_DEATH(ShapeUtil::ByteSizeOfElements(shape_custom), "");
+
+  // Case B: Sub-byte 4-bit element size where element count fits in int64_t but
+  // total bits overflows.
+  Shape shape_subbyte = ShapeUtil::MakeShape(S4, {1000000000, 3000000000LL});
+  shape_subbyte.mutable_layout()->set_element_size_in_bits(4);
+  EXPECT_DEATH(ShapeUtil::ByteSizeOfElements(shape_subbyte), "");
+}
+
+// Tests calculation of byte size for shapes with custom element_size_in_bits.
+TEST(ShapeUtilTest, ByteSizeOfElementsWithElementSizeInBits) {
+  // 4-bit sub-byte elements with total bits divisible by 8.
+  Shape shape = ShapeUtil::MakeShape(S4, {10, 20});
+  shape.mutable_layout()->set_element_size_in_bits(4);
+  EXPECT_EQ(ShapeUtil::ByteSizeOfElements(shape), 100);
+
+  // 3-bit sub-byte elements with total bits NOT divisible by 8 (verifies
+  // ceiling division).
+  Shape shape_odd = ShapeUtil::MakeShape(S4, {5});
+  shape_odd.mutable_layout()->set_element_size_in_bits(3);
+  EXPECT_EQ(ShapeUtil::ByteSizeOfElements(shape_odd), 2);
+
+  // 1-bit elements: 17 elements -> 17 bits -> requires 3 bytes.
+  Shape shape_1bit = ShapeUtil::MakeShape(PRED, {17});
+  shape_1bit.mutable_layout()->set_element_size_in_bits(1);
+  EXPECT_EQ(ShapeUtil::ByteSizeOfElements(shape_1bit), 3);
+
+  // 2-bit elements: 7 elements -> 14 bits -> requires 2 bytes.
+  Shape shape_2bit = ShapeUtil::MakeShape(S2, {7});
+  shape_2bit.mutable_layout()->set_element_size_in_bits(2);
+  EXPECT_EQ(ShapeUtil::ByteSizeOfElements(shape_2bit), 2);
+
+  // 4-bit single element: 1 element -> 4 bits -> requires 1 byte.
+  Shape shape_single = ShapeUtil::MakeShape(S4, {1});
+  shape_single.mutable_layout()->set_element_size_in_bits(4);
+  EXPECT_EQ(ShapeUtil::ByteSizeOfElements(shape_single), 1);
 }
 
 TEST(ShapeUtilTest, UnpackedByteStrides) {
@@ -1232,30 +1280,6 @@ TEST(ShapeUtilTest, InsertDimensionsAtIndex) {
                                                 {4, 3, 2, 1, 0}));
 }
 
-TEST(ShapeUtilTest, MoveDimToMajor) {
-  Shape shape = ShapeUtil::MakeShape(F32, {10, 10, 10});  // implicit {2, 1, 0}
-  Shape new_shape = ShapeUtil::MoveDimToMajor(shape, 0);
-  EXPECT_EQ(shape, new_shape);
-
-  new_shape = ShapeUtil::MoveDimToMajor(shape, 1);
-  EXPECT_EQ(new_shape,
-            ShapeUtil::MakeShapeWithDenseLayout(F32, {10, 10, 10}, {2, 0, 1}));
-
-  shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {10, 10, 10}, {0, 2, 1});
-  new_shape = ShapeUtil::MoveDimToMajor(shape, 0);
-  EXPECT_EQ(new_shape,
-            ShapeUtil::MakeShapeWithDenseLayout(F32, {10, 10, 10}, {2, 1, 0}));
-
-  shape = ShapeUtil::MakeTupleShape(
-      {ShapeUtil::MakeShape(F32, {10, 10, 10}),
-       ShapeUtil::MakeShapeWithDenseLayout(F32, {10, 10, 10}, {0, 2, 1})});
-  new_shape = ShapeUtil::MoveDimToMajor(shape, 0);
-  EXPECT_EQ(new_shape,
-            ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(F32, {10, 10, 10}),
-                                       ShapeUtil::MakeShapeWithDenseLayout(
-                                           F32, {10, 10, 10}, {2, 1, 0})}));
-}
-
 TEST(ShapeUtilTest, DeleteDimensions) {
   Shape shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {5, 3, 2}, {2, 0, 1});
   Shape new_shape = ShapeUtil::DeleteDimensions({1}, shape);
@@ -1792,6 +1816,28 @@ void BM_MakeValidatedShape(::testing::benchmark::State& state) {
 
 BENCHMARK(BM_MakeValidatedShape);
 
+void BM_MakeValidatedShapeR4(::testing::benchmark::State& state) {
+  for (auto s : state) {
+    tsl::testing::DoNotOptimize(
+        ShapeUtil::MakeValidatedShape(F32, {8, 16, 32, 64}));
+  }
+}
+
+// NOLINTNEXTLINE(misc-include-cleaner)
+BENCHMARK(BM_MakeValidatedShapeR4);
+
+void BM_MakeValidatedShapeWithDescendingLayout(
+    ::testing::benchmark::State& state) {
+  for (auto s : state) {
+    tsl::testing::DoNotOptimize(
+        ShapeUtil::MakeValidatedShapeWithDescendingLayout(F32,
+                                                          {8, 16, 32, 64}));
+  }
+}
+
+// NOLINTNEXTLINE(misc-include-cleaner)
+BENCHMARK(BM_MakeValidatedShapeWithDescendingLayout);
+
 Shape ShapeForBenchmark(::testing::benchmark::State& state) {
   Shape shape;
   switch (state.range(0)) {
@@ -1841,171 +1887,158 @@ void BM_ForEachIndexNoStatus(::testing::benchmark::State& state) {
 
 BENCHMARK(BM_ForEachIndexNoStatus)->Arg(0)->Arg(1)->Arg(2);
 
-TEST(ShapeUtilTest, GetNormalizedLogicalTransposeShape) {
-  Shape output_shape = ShapeUtil::MakeShape(F32, {32, 1, 10, 11});
-  Shape input_shape = ShapeUtil::MakeShape(F32, {10, 1, 11, 32});
-  absl::InlinedVector<int64_t, 3> dimensions = {3, 1, 0, 2};
-  absl::InlinedVector<int64_t, 3> permutation;
-  ASSERT_OK_AND_ASSIGN(auto normalized_shape,
-                       ShapeUtil::GetNormalizedLogicalTransposeShape(
-                           input_shape, output_shape, dimensions, permutation));
+struct MakeValidatedShapeArrayTestCase {
+  std::string test_name;
+  std::vector<int64_t> dimensions;
+  std::vector<bool> expected_dynamic_dimensions;
+  std::vector<int64_t> expected_minor_to_major;
+};
 
-  EXPECT_THAT(normalized_shape, ElementsAre(32, 110));
-  EXPECT_THAT(permutation, ElementsAre(1, 0));
+using MakeValidatedShapeArrayTest =
+    ::testing::TestWithParam<MakeValidatedShapeArrayTestCase>;
+
+TEST_P(MakeValidatedShapeArrayTest, CreatesValidatedShapeWithDescendingLayout) {
+  const MakeValidatedShapeArrayTestCase& tc = GetParam();
+
+  ASSERT_OK_AND_ASSIGN(Shape shape,
+                       ShapeUtil::MakeValidatedShape(F32, tc.dimensions));
+  EXPECT_EQ(shape.element_type(), F32);
+  EXPECT_THAT(shape.dimensions(), ElementsAreArray(tc.dimensions));
+  EXPECT_THAT(shape.dynamic_dimensions(),
+              ElementsAreArray(tc.expected_dynamic_dimensions));
+  ASSERT_TRUE(shape.has_layout());
+  EXPECT_THAT(shape.layout().minor_to_major(),
+              ElementsAreArray(tc.expected_minor_to_major));
+
+  ASSERT_OK_AND_ASSIGN(
+      Shape descending_shape,
+      ShapeUtil::MakeValidatedShapeWithDescendingLayout(F32, tc.dimensions));
+  EXPECT_EQ(descending_shape, shape);
+  EXPECT_EQ(descending_shape,
+            ShapeUtil::MakeShapeWithDescendingLayout(F32, tc.dimensions));
 }
 
-TEST(ShapeUtilTest, GetNormalizedLogicalTransposeShape2) {
-  Shape output_shape = ShapeUtil::MakeShape(F32, {20, 30, 50});
-  Shape input_shape = ShapeUtil::MakeShape(F32, {50, 20, 30});
-  absl::InlinedVector<int64_t, 3> dimensions = {1, 2, 0};
-  absl::InlinedVector<int64_t, 3> permutation;
-  ASSERT_OK_AND_ASSIGN(auto normalized_shape,
-                       ShapeUtil::GetNormalizedLogicalTransposeShape(
-                           input_shape, output_shape, dimensions, permutation));
+INSTANTIATE_TEST_SUITE_P(
+    MakeValidatedShapeArrayTests, MakeValidatedShapeArrayTest,
+    ::testing::ValuesIn<MakeValidatedShapeArrayTestCase>({
+        {"StaticRank3", {2, 3, 4}, {false, false, false}, {2, 1, 0}},
+        {"UnboundedDynamic",
+         {2, Shape::kUnboundedSize, 4},
+         {false, true, false},
+         {2, 1, 0}},
+        {"Rank8",
+         {1, 2, 3, 4, 5, 6, 7, 8},
+         {false, false, false, false, false, false, false, false},
+         {7, 6, 5, 4, 3, 2, 1, 0}},
+        {"Scalar", {}, {}, {}},
+    }),
+    [](const ::testing::TestParamInfo<MakeValidatedShapeArrayTest::ParamType>&
+           info) { return info.param.test_name; });
 
-  EXPECT_THAT(normalized_shape, ElementsAre(600, 50));
-  EXPECT_THAT(permutation, ElementsAre(1, 0));
-}
+TEST(ShapeUtilTest, MakeValidatedShapeNonArrayAndInvalidInputs) {
+  ASSERT_OK_AND_ASSIGN(Shape token_shape,
+                       ShapeUtil::MakeValidatedShape(TOKEN, {}));
+  EXPECT_TRUE(token_shape.IsToken());
 
-TEST(ShapeUtilTest, GetNormalizedLogicalTransposeShape_NoTranspose) {
-  Shape output_shape = ShapeUtil::MakeShape(F32, {64, 1, 128});
-  Shape input_shape = ShapeUtil::MakeShape(F32, {64, 128, 1});
-  absl::InlinedVector<int64_t, 3> dimensions = {0, 2, 1};
-  absl::InlinedVector<int64_t, 3> permutation;
-  ASSERT_OK_AND_ASSIGN(auto normalized_shape,
-                       ShapeUtil::GetNormalizedLogicalTransposeShape(
-                           input_shape, output_shape, dimensions, permutation));
+  ASSERT_OK_AND_ASSIGN(Shape opaque_shape,
+                       ShapeUtil::MakeValidatedShape(OPAQUE_TYPE, {}));
+  EXPECT_TRUE(opaque_shape.IsOpaque());
 
-  EXPECT_THAT(normalized_shape, ElementsAre(8192));
-  EXPECT_THAT(permutation, ElementsAre(0));
-}
+  EXPECT_THAT(ShapeUtil::MakeValidatedShape(TOKEN, {1}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid dimensions size")));
+  EXPECT_THAT(ShapeUtil::MakeValidatedShape(TUPLE, {}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Unsupported element type: TUPLE")));
+  EXPECT_THAT(ShapeUtil::MakeValidatedShape(BUFFER, {}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Unsupported element type: BUFFER")));
+  EXPECT_THAT(
+      ShapeUtil::MakeValidatedShape(PRIMITIVE_TYPE_INVALID, {}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Unsupported element type: PRIMITIVE_TYPE_INVALID")));
+  EXPECT_THAT(
+      ShapeUtil::MakeValidatedShape(static_cast<PrimitiveType>(9999), {}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Unsupported element type: 9999")));
 
-TEST(ShapeUtilTest, GetNormalizedLogicalTransposeShape_IdentityWithMerges) {
-  Shape output_shape = ShapeUtil::MakeShape(F32, {10, 20});
-  Shape input_shape = ShapeUtil::MakeShape(F32, {20, 10});
-  // Identity transpose that allows merging dimensions.
-  absl::InlinedVector<int64_t, 3> dimensions = {0, 1};
-  absl::InlinedVector<int64_t, 3> permutation;
-  ASSERT_OK_AND_ASSIGN(auto normalized_shape,
-                       ShapeUtil::GetNormalizedLogicalTransposeShape(
-                           input_shape, output_shape, dimensions, permutation));
-  EXPECT_THAT(normalized_shape, ElementsAre(200));
-  EXPECT_THAT(permutation, ElementsAre(0));
-}
+  ASSERT_OK_AND_ASSIGN(Shape token_dynamic_shape,
+                       ShapeUtil::MakeValidatedShape(TOKEN, {}, {}));
+  EXPECT_TRUE(token_dynamic_shape.IsToken());
+  EXPECT_THAT(ShapeUtil::MakeValidatedShape(F32, {2, 3}, {false}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("dynamic dimensions size")));
+  EXPECT_THAT(ShapeUtil::MakeValidatedShape(F32, {-2}, {true}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid dimension size")));
+  EXPECT_THAT(ShapeUtil::MakeValidatedShape(TOKEN, {1}, {false}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Invalid dimensions size")));
+  EXPECT_THAT(ShapeUtil::MakeValidatedShape(TUPLE, {}, {}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Unsupported element type: TUPLE")));
 
-TEST(ShapeUtilTest, GetNormalizedLogicalTransposeShape_Simple2D) {
-  Shape output_shape = ShapeUtil::MakeShape(F32, {64, 128});
-  Shape input_shape = ShapeUtil::MakeShape(F32, {128, 64});
-  absl::InlinedVector<int64_t, 3> dimensions = {1, 0};
-  absl::InlinedVector<int64_t, 3> permutation;
-  ASSERT_OK_AND_ASSIGN(auto normalized_shape,
-                       ShapeUtil::GetNormalizedLogicalTransposeShape(
-                           input_shape, output_shape, dimensions, permutation));
-
-  EXPECT_THAT(normalized_shape, ElementsAre(64, 128));
-  EXPECT_THAT(permutation, ElementsAre(1, 0));
-}
-
-TEST(ShapeUtilTest, GetNormalizedLogicalTransposeShape_Simple3D_021) {
-  Shape output_shape = ShapeUtil::MakeShape(F32, {8, 16, 32768});
-  Shape input_shape = ShapeUtil::MakeShape(F32, {8, 32768, 16});
-  absl::InlinedVector<int64_t, 3> dimensions = {0, 2, 1};
-  absl::InlinedVector<int64_t, 3> permutation;
-  ASSERT_OK_AND_ASSIGN(auto normalized_shape,
-                       ShapeUtil::GetNormalizedLogicalTransposeShape(
-                           input_shape, output_shape, dimensions, permutation));
-
-  EXPECT_THAT(normalized_shape, ElementsAre(8, 16, 32768));
-  EXPECT_THAT(permutation, ElementsAre(0, 2, 1));
-}
-
-TEST(ShapeUtilTest, GetNormalizedLogicalTransposeShape_Simple3D_210) {
-  Shape output_shape = ShapeUtil::MakeShape(F32, {16, 32768, 8});
-  Shape input_shape = ShapeUtil::MakeShape(F32, {8, 32768, 16});
-  absl::InlinedVector<int64_t, 3> dimensions = {2, 1, 0};
-  absl::InlinedVector<int64_t, 3> permutation;
-  ASSERT_OK_AND_ASSIGN(auto normalized_shape,
-                       ShapeUtil::GetNormalizedLogicalTransposeShape(
-                           input_shape, output_shape, dimensions, permutation));
-
-  EXPECT_THAT(normalized_shape, ElementsAre(16, 32768, 8));
-  EXPECT_THAT(permutation, ElementsAre(2, 1, 0));
-}
-
-TEST(ShapeUtilTest, GetNormalizedLogicalTransposeShape_Simple4D) {
-  Shape output_shape = ShapeUtil::MakeShape(F32, {16, 32768, 8, 4});
-  Shape input_shape = ShapeUtil::MakeShape(F32, {32768, 4, 16, 8});
-  absl::InlinedVector<int64_t, 3> dimensions = {2, 0, 3, 1};
-  absl::InlinedVector<int64_t, 3> permutation;
-  ASSERT_OK_AND_ASSIGN(auto normalized_shape,
-                       ShapeUtil::GetNormalizedLogicalTransposeShape(
-                           input_shape, output_shape, dimensions, permutation));
-
-  EXPECT_THAT(normalized_shape, ElementsAre(16, 32768, 8, 4));
-  EXPECT_THAT(permutation, ElementsAre(2, 0, 3, 1));
-}
-
-TEST(ShapeUtilTest, GetNormalizedLogicalTransposeShape_NormalizeTo3D) {
-  Shape output_shape = ShapeUtil::MakeShape(F32, {8, 16, 32, 32, 32});
-  Shape input_shape = ShapeUtil::MakeShape(F32, {8, 32, 32, 32, 16});
-  absl::InlinedVector<int64_t, 3> dimensions = {0, 4, 1, 2, 3};
-  absl::InlinedVector<int64_t, 3> permutation;
-  ASSERT_OK_AND_ASSIGN(auto normalized_shape,
-                       ShapeUtil::GetNormalizedLogicalTransposeShape(
-                           input_shape, output_shape, dimensions, permutation));
-
-  EXPECT_THAT(normalized_shape, ElementsAre(8, 16, 32768));
-  EXPECT_THAT(permutation, ElementsAre(0, 2, 1));
-}
-
-TEST(ShapeUtilTest, GetNormalizedLogicalTransposeShape_LargeShapeSizeOverflow) {
-  Shape output_shape = ShapeUtil::MakeShape(F32, {16, 4096, 4096, 128});
-  Shape input_shape = ShapeUtil::MakeShape(F32, {4096, 4096, 128, 16});
-  absl::InlinedVector<int64_t, 3> dimensions = {3, 0, 1, 2};
-  absl::InlinedVector<int64_t, 3> permutation;
-  ASSERT_OK_AND_ASSIGN(auto normalized_shape,
-                       ShapeUtil::GetNormalizedLogicalTransposeShape(
-                           input_shape, output_shape, dimensions, permutation));
-
-  EXPECT_THAT(normalized_shape, ElementsAre(16, 2147483648));
-  EXPECT_THAT(permutation, ElementsAre(1, 0));
-}
-
-TEST(ShapeUtilTest, GetNormalizedLogicalTransposeShape_DegenerateDims) {
-  Shape output_shape = ShapeUtil::MakeShape(F32, {1, 32, 1, 64, 1, 3, 1});
-  Shape input_shape = ShapeUtil::MakeShape(F32, {1, 32, 1, 3, 1, 64, 1});
-  absl::InlinedVector<int64_t, 3> dimensions = {6, 1, 4, 5, 2, 3, 0};
-  absl::InlinedVector<int64_t, 3> permutation;
-  ASSERT_OK_AND_ASSIGN(auto normalized_shape,
-                       ShapeUtil::GetNormalizedLogicalTransposeShape(
-                           input_shape, output_shape, dimensions, permutation));
-
-  EXPECT_THAT(normalized_shape, ElementsAre(32, 64, 3));
-  EXPECT_THAT(permutation, ElementsAre(0, 2, 1));
-}
-
-TEST(ShapeUtilTest, GetNormalizedLogicalTransposeShape_TransposeWithGrouping) {
-  Shape output_shape = ShapeUtil::MakeShape(F32, {10, 1, 32, 100, 2});
-  Shape input_shape = ShapeUtil::MakeShape(F32, {100, 1, 10, 32, 2});
-  absl::InlinedVector<int64_t, 3> dimensions = {2, 1, 3, 0, 4};
-  absl::InlinedVector<int64_t, 3> permutation;
-  ASSERT_OK_AND_ASSIGN(auto normalized_shape,
-                       ShapeUtil::GetNormalizedLogicalTransposeShape(
-                           input_shape, output_shape, dimensions, permutation));
-
-  EXPECT_THAT(normalized_shape, ElementsAre(320, 100, 2));
-  EXPECT_THAT(permutation, ElementsAre(1, 0, 2));
-}
-
-TEST(ShapeUtilTest, GetNormalizedLogicalTransposeShape_InvalidLayout) {
-  Shape output_shape = ShapeUtil::MakeShape(F32, {32, 10});
-  *output_shape.mutable_layout() = LayoutUtil::MakeLayout({0, 1});
-  Shape input_shape = ShapeUtil::MakeShape(F32, {10, 32});
-  absl::InlinedVector<int64_t, 3> dimensions = {1, 0};
-  absl::InlinedVector<int64_t, 3> permutation;
-  EXPECT_FALSE(ShapeUtil::GetNormalizedLogicalTransposeShape(
-                   input_shape, output_shape, dimensions, permutation)
-                   .ok());
+  EXPECT_THAT(ShapeUtil::MakeValidatedShapeWithDescendingLayout(TOKEN, {}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Unsupported element type: TOKEN")));
+  EXPECT_THAT(
+      ShapeUtil::MakeValidatedShapeWithDescendingLayout(OPAQUE_TYPE, {}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Unsupported element type: OPAQUE_TYPE")));
+  EXPECT_THAT(ShapeUtil::MakeValidatedShapeWithDescendingLayout(TUPLE, {}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Unsupported element type: TUPLE")));
+  EXPECT_THAT(ShapeUtil::MakeValidatedShapeWithDescendingLayout(BUFFER, {}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Unsupported element type: BUFFER")));
+  EXPECT_THAT(
+      ShapeUtil::MakeValidatedShapeWithDescendingLayout(PRIMITIVE_TYPE_INVALID,
+                                                        {}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Unsupported element type: PRIMITIVE_TYPE_INVALID")));
+  EXPECT_THAT(ShapeUtil::MakeValidatedShapeWithDescendingLayout(
+                  static_cast<PrimitiveType>(9999), {}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Unsupported element type: 9999")));
+  EXPECT_THAT(ShapeUtil::MakeValidatedShapeWithDenseLayout(TOKEN, {}, {}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Unsupported element type: TOKEN")));
+  EXPECT_THAT(ShapeUtil::MakeValidatedShapeWithDenseLayout(OPAQUE_TYPE, {}, {}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Unsupported element type: OPAQUE_TYPE")));
+  EXPECT_THAT(ShapeUtil::MakeValidatedShapeWithDenseLayout(BUFFER, {}, {}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Unsupported element type: BUFFER")));
+  EXPECT_THAT(ShapeUtil::MakeValidatedShapeWithDenseLayout(
+                  static_cast<PrimitiveType>(9999), {}, {}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Unsupported element type: 9999")));
+  EXPECT_THAT(
+      ShapeUtil::MakeValidatedShapeWithDescendingLayout(F32, {2, -2, 4}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Invalid dimension size")));
+  EXPECT_THAT(ShapeUtil::MakeValidatedShapeWithDescendingLayout(
+                  F32, {1LL << 31, 1LL << 31}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("overflow in static extent product")));
+  EXPECT_THAT(
+      ShapeUtil::MakeValidatedShapeWithDenseLayout(F32, {2, -2, 4}, {2, 1, 0}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Invalid dimension size")));
+  EXPECT_THAT(ShapeUtil::MakeValidatedShapeWithDenseLayout(
+                  F32, {1LL << 31, 1LL << 31}, {1, 0}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("overflow in static extent product")));
+  ASSERT_OK_AND_ASSIGN(Shape dense_unbounded,
+                       ShapeUtil::MakeValidatedShapeWithDenseLayout(
+                           F32, {2, Shape::kUnboundedSize, 4}, {0, 2, 1}));
+  EXPECT_THAT(dense_unbounded.dynamic_dimensions(),
+              ElementsAre(false, true, false));
+  ASSERT_TRUE(dense_unbounded.has_layout());
+  EXPECT_THAT(dense_unbounded.layout().minor_to_major(), ElementsAre(0, 2, 1));
+  EXPECT_THAT(ShapeUtil::MakeValidatedShapeWithDenseLayout(F32, {2, 3}, {0, 0}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("duplicate values")));
 }
 
 }  // namespace

@@ -18,6 +18,7 @@ limitations under the License.
 // Requires exactly kNumDevices GPUs (>= 2) and CUDA 12.9+ driver/toolkit for
 // CreateChildCommand / UpdateChildCommand support.
 
+#include <atomic>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -26,18 +27,21 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/runtime/all_reduce_thunk.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/collective_thunk_multigpu_test_utils.h"
+#include "xla/backends/gpu/runtime/launch_ordering.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/core/collectives/reduction_kind.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/computation_placer.h"
-#include "xla/service/gpu/buffer_allocations.h"
+#include "xla/service/buffer_allocation.h"
+#include "xla/service/device_assignment.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape_util.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/xla_data.pb.h"
 
@@ -45,10 +49,8 @@ namespace xla::gpu {
 namespace {
 
 static constexpr int kNumDevices = 2;
-static constexpr int64_t kLength = 4;
-static constexpr int64_t kByteLength = sizeof(float) * kLength;
-static_assert(kLength % kNumDevices == 0);
-static constexpr int64_t kReduceScatterLength = kLength / kNumDevices;
+static_assert(kNumElements % kNumDevices == 0);
+static constexpr int64_t kReduceScatterLength = kNumElements / kNumDevices;
 static constexpr int64_t kReduceScatterByteLength =
     sizeof(float) * kReduceScatterLength;
 
@@ -66,6 +68,14 @@ class DirectAllReduceThunk : public AllReduceReduceScatterThunkBase {
 
   bool RequiresRendezvous() const override { return true; }
 
+  absl::StatusOr<bool> SupportsLaunchCompletion(
+      const ExecuteParams& params) const override {
+    return !buffers().empty();
+  }
+
+  // Set once the thunk has been handed a launch event.
+  std::atomic<bool> received_launch_event_{false};
+
  protected:
   absl::Status RunCollective(const ExecuteParams& params,
                              const GpuCliqueKey& /*clique_key*/,
@@ -74,8 +84,15 @@ class DirectAllReduceThunk : public AllReduceReduceScatterThunkBase {
         std::vector<DeviceBufferPair> device_buffers,
         ConvertToDeviceBuffers(params.buffer_allocations, buffers(),
                                config_.config.operand_element_type));
-    return RunAllReduce(config_.reduction_kind, device_buffers, stream, comm,
-                        /*use_symmetric_buffer=*/false);
+    return RunAllReduce(
+        config_.reduction_kind, device_buffers, stream, comm,
+        [&]() -> absl::StatusOr<se::Event*> {
+          ABSL_ASSIGN_OR_RETURN(se::Event * launch_event,
+                           params.TakeLaunchEvent(this, &stream));
+          received_launch_event_.store(launch_event != nullptr,
+                                       std::memory_order_release);
+          return launch_event;
+        });
   }
 };
 
@@ -115,14 +132,14 @@ static DirectAllReduceThunk MakeAllReduceThunk(
     const BufferAllocation& alloc_src, const BufferAllocation& alloc_dst) {
   return DirectAllReduceThunk(
       Thunk::ThunkInfo(), MakeSumConfig(),
-      {MakeBuffer(alloc_src, alloc_dst, kLength, kLength)});
+      {MakeBuffer(alloc_src, alloc_dst, kNumElements, kNumElements)});
 }
 
 static ReduceScatterThunk MakeReduceScatterThunk(
     const BufferAllocation& alloc_src, const BufferAllocation& alloc_dst) {
   return ReduceScatterThunk(
       Thunk::ThunkInfo(), MakeSumConfig(),
-      {MakeBuffer(alloc_src, alloc_dst, kLength, kReduceScatterLength)});
+      {MakeBuffer(alloc_src, alloc_dst, kNumElements, kReduceScatterLength)});
 }
 
 using DeviceTestSlot = CollectiveThunkMultiGpuTestState;
@@ -151,7 +168,7 @@ static float DeviceScaleSum() {
 static std::vector<float> AllReduceInput(int device_ordinal,
                                          float phase_scale) {
   return std::vector<float>(
-      kLength, static_cast<float>(device_ordinal + 1) * phase_scale);
+      kNumElements, static_cast<float>(device_ordinal + 1) * phase_scale);
 }
 
 static std::vector<float> AllReduceExpected(float phase_scale) {
@@ -159,15 +176,15 @@ static std::vector<float> AllReduceExpected(float phase_scale) {
   for (int d = 0; d < kNumDevices; ++d) {
     sum += static_cast<float>(d + 1) * phase_scale;
   }
-  return std::vector<float>(kLength, sum);
+  return std::vector<float>(kNumElements, sum);
 }
 
 static std::vector<float> ReduceScatterInput(int device_ordinal,
                                              float phase_scale) {
   std::vector<float> data;
-  data.reserve(kLength);
+  data.reserve(kNumElements);
   float scale = DeviceScale(device_ordinal) * phase_scale;
-  for (int i = 0; i < kLength; ++i) {
+  for (int i = 0; i < kNumElements; ++i) {
     data.push_back(static_cast<float>(i + 1) * scale);
   }
   return data;
@@ -211,7 +228,7 @@ static std::vector<float> ExpectedValues(CollectiveTestKind kind,
 static int64_t DestinationByteLength(CollectiveTestKind kind) {
   switch (kind) {
     case CollectiveTestKind::kAllReduce:
-      return kByteLength;
+      return kFloatByteLength;
     case CollectiveTestKind::kReduceScatter:
       return kReduceScatterByteLength;
   }
@@ -225,7 +242,7 @@ static absl::Status SetupDeviceSlot(int device_ordinal, DeviceTestSlot& slot,
                                     AllReduceReduceScatterThunkBase& thunk,
                                     const DeviceAssignment& device_assignment,
                                     CollectiveTestKind kind) {
-  std::vector<int64_t> buffer_sizes = {kByteLength,
+  std::vector<int64_t> buffer_sizes = {kFloatByteLength,
                                        DestinationByteLength(kind)};
   return SetupCollectiveThunkDevice(device_ordinal, kNumDevices, buffer_sizes,
                                     thunk, device_assignment, slot);
@@ -309,6 +326,53 @@ static absl::Status RunUpdate(int d, DeviceTestSlot* slots,
 // Tests
 //===----------------------------------------------------------------------===//
 
+static absl::Status RunWithLaunchEvent(
+    int d, DeviceTestSlot* slots, DirectAllReduceThunk* thunk,
+    const DeviceAssignment* device_assignment) {
+  DeviceTestSlot& slot = slots[d];
+  ABSL_RETURN_IF_ERROR(SetupDeviceSlot(d, slot, *thunk, *device_assignment,
+                                  CollectiveTestKind::kAllReduce));
+  ABSL_RETURN_IF_ERROR(FillDeviceBuffer(
+      *slot.stream, slot.create_buffers[0],
+      InputValues(CollectiveTestKind::kAllReduce, d, /*phase_scale=*/1.0f)));
+
+  BufferAllocations allocations =
+      MakeBufferAllocations(slot, slot.create_buffers);
+  Thunk::ExecuteParams params = MakeExecuteParams(slot, allocations);
+
+  se::StreamExecutor* executor = GetGpuExecutor(d);
+  LaunchOrdering launch_ordering(
+      executor->GetOrConstructResource<LaunchEventPool>(executor));
+  params.launch_ordering = &launch_ordering;
+
+  ABSL_RETURN_IF_ERROR(ExecuteOnStreamAndBlock(*thunk, params));
+  if (!thunk->received_launch_event_.load(std::memory_order_acquire)) {
+    return absl::InternalError("Thunk was not handed a launch event");
+  }
+  ABSL_RETURN_IF_ERROR(slot.stream->BlockHostUntilDone());
+
+  return VerifyDeviceBuffer(
+      *slot.stream, slot.create_buffers[1],
+      ExpectedValues(CollectiveTestKind::kAllReduce, d, /*phase_scale=*/1.0f));
+}
+
+TEST(AllReduceThunkMultiGpuTest, LaunchOrderingPreservesResults) {
+  if (!HasEnoughGpus(kNumDevices)) {
+    GTEST_SKIP() << "Test requires at least " << kNumDevices << " GPUs";
+  }
+
+  DeviceAssignment device_assignment = MakeDeviceAssignment(kNumDevices);
+  BufferAllocation alloc_src(/*index=*/0, kFloatByteLength, /*color=*/0);
+  BufferAllocation alloc_dst(/*index=*/1, kFloatByteLength, /*color=*/0);
+  DirectAllReduceThunk thunk = MakeAllReduceThunk(alloc_src, alloc_dst);
+
+  std::vector<DeviceTestSlot> slots(kNumDevices);
+
+  ASSERT_OK(RunOnDevices(kNumDevices, "allreduce_launch_event", [&](int d) {
+    return RunWithLaunchEvent(d, slots.data(), &thunk, &device_assignment);
+  }));
+}
+
 // Records AllReduceThunk into a command buffer on two GPUs, submits it, and
 // verifies that each device's output buffer contains the SUM of all inputs.
 TEST(AllReduceThunkMultiGpuTest, RecordCommandBufferCreate) {
@@ -320,8 +384,8 @@ TEST(AllReduceThunkMultiGpuTest, RecordCommandBufferCreate) {
   }
 
   DeviceAssignment device_assignment = MakeDeviceAssignment(kNumDevices);
-  BufferAllocation alloc_src(/*index=*/0, kByteLength, /*color=*/0);
-  BufferAllocation alloc_dst(/*index=*/1, kByteLength, /*color=*/0);
+  BufferAllocation alloc_src(/*index=*/0, kFloatByteLength, /*color=*/0);
+  BufferAllocation alloc_dst(/*index=*/1, kFloatByteLength, /*color=*/0);
   DirectAllReduceThunk thunk = MakeAllReduceThunk(alloc_src, alloc_dst);
 
   std::vector<DeviceTestSlot> slots(kNumDevices);
@@ -345,8 +409,8 @@ TEST(AllReduceThunkMultiGpuTest, RecordCommandBufferUpdate) {
   }
 
   DeviceAssignment device_assignment = MakeDeviceAssignment(kNumDevices);
-  BufferAllocation alloc_src(/*index=*/0, kByteLength, /*color=*/0);
-  BufferAllocation alloc_dst(/*index=*/1, kByteLength, /*color=*/0);
+  BufferAllocation alloc_src(/*index=*/0, kFloatByteLength, /*color=*/0);
+  BufferAllocation alloc_dst(/*index=*/1, kFloatByteLength, /*color=*/0);
   DirectAllReduceThunk thunk = MakeAllReduceThunk(alloc_src, alloc_dst);
 
   std::vector<DeviceTestSlot> slots(kNumDevices);
@@ -381,7 +445,7 @@ TEST(ReduceScatterThunkMultiGpuTest, RecordCommandBufferCreate) {
   }
 
   DeviceAssignment device_assignment = MakeDeviceAssignment(kNumDevices);
-  BufferAllocation alloc_src(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation alloc_src(/*index=*/0, kFloatByteLength, /*color=*/0);
   BufferAllocation alloc_dst(/*index=*/1, kReduceScatterByteLength,
                              /*color=*/0);
   ReduceScatterThunk thunk = MakeReduceScatterThunk(alloc_src, alloc_dst);
@@ -407,7 +471,7 @@ TEST(ReduceScatterThunkMultiGpuTest, RecordCommandBufferUpdate) {
   }
 
   DeviceAssignment device_assignment = MakeDeviceAssignment(kNumDevices);
-  BufferAllocation alloc_src(/*index=*/0, kByteLength, /*color=*/0);
+  BufferAllocation alloc_src(/*index=*/0, kFloatByteLength, /*color=*/0);
   BufferAllocation alloc_dst(/*index=*/1, kReduceScatterByteLength,
                              /*color=*/0);
   ReduceScatterThunk thunk = MakeReduceScatterThunk(alloc_src, alloc_dst);

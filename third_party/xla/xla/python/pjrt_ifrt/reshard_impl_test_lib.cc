@@ -13,11 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <cstdint>
 #include <functional>
 #include <memory>
-#include <optional>
-#include <ostream>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -25,17 +22,14 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "absl/base/nullability.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
-#include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -50,14 +44,13 @@ limitations under the License.
 #include "xla/python/ifrt/device.h"
 #include "xla/python/ifrt/device_list.h"
 #include "xla/python/ifrt/dtype.h"
-#include "xla/python/ifrt/index.h"
-#include "xla/python/ifrt/index_domain.h"
 #include "xla/python/ifrt/memory.h"
 #include "xla/python/ifrt/shape.h"
 #include "xla/python/ifrt/sharding.h"
 #include "xla/python/ifrt/test_util.h"
 #include "xla/python/ifrt/value.h"
 #include "xla/python/ifrt/value_util.h"
+#include "xla/python/pjrt_ifrt/array_test_util.h"
 #include "xla/python/pjrt_ifrt/pjrt_dtype.h"
 #include "xla/python/pjrt_ifrt/xla_sharding.h"
 #include "xla/shape_util.h"
@@ -111,134 +104,75 @@ absl::StatusOr<std::vector<ArrayRef>> ReshardArrays(
   }
 }
 
-absl::StatusOr<ArrayRef> MakeArrayFromLiteral(Client* absl_nonnull client,
-                                              const xla::LiteralBase& literal,
-                                              const ShardingRef& sharding) {
-  ABSL_ASSIGN_OR_RETURN(const DType dtype, ToDType(literal.shape().element_type()));
-  const Shape shape(literal.shape().dimensions());
-
-  ABSL_ASSIGN_OR_RETURN(const std::vector<IndexDomain> index_domains,
-                   sharding->IndexDomains(
-                       shape, SingleDeviceShardSemantics::kAddressableShards));
-
-  Client::MakeArraysFromHostBufferShardsSpec spec = {
-      /*buffers=*/{},
-      /*array_spec=*/
-      {
-          /*dtype=*/dtype,
-          /*shape=*/shape,
-          /*sharding=*/sharding,
-      },
-  };
-  for (int i = 0; i < index_domains.size(); ++i) {
-    const Index& offset = index_domains[i].origin();
-    const Shape& shard_shape = index_domains[i].shape();
-
-    const Index limit = offset + Index(shard_shape.dims());
-    auto sliced = std::make_shared<xla::Literal>(
-        literal.Slice(offset.elements(), limit.elements()));
-    VLOG(2) << "Slice #" << i << "(" << index_domains[i]
-            << "): " << sliced->ToString();
-
-    Client::HostBuffer host_buffer = {
-        /*data=*/sliced->untyped_data(),
-        /*dtype=*/dtype,
-        /*shape=*/shard_shape,
-        /*byte_strides=*/std::nullopt,
-        /*on_done=*/[sliced]() {},
-    };
-    spec.buffers.push_back({{i}, std::move(host_buffer)});
-  }
-
-  ABSL_ASSIGN_OR_RETURN(
-      std::vector<ArrayRef> arrays,
-      client->MakeArraysFromHostBufferShards(
-          absl::MakeSpan(&spec, 1),
-          Client::HostBufferSemantics::kImmutableUntilTransferCompletes));
-  return arrays[0];
-}
-
-absl::StatusOr<xla::Literal> CopyArrayToLiteral(ArrayRef array) {
-  ABSL_ASSIGN_OR_RETURN(const xla::PrimitiveType element_type,
-                   ToPrimitiveType(array->dtype()));
-  const auto xla_shape =
-      xla::ShapeUtil::MakeShape(element_type, array->shape().dims());
-
-  ABSL_ASSIGN_OR_RETURN(
-      const std::vector<IndexDomain> index_domains,
-      array->sharding().IndexDomains(
-          array->shape(), SingleDeviceShardSemantics::kAddressableShards));
-  ABSL_ASSIGN_OR_RETURN(std::vector<ArrayRef> shards,
-                   array->DisassembleIntoSingleDeviceArrays(
-                       ArrayCopySemantics::kReuseInput,
-                       SingleDeviceShardSemantics::kAddressableShards));
-
-  ABSL_ASSIGN_OR_RETURN(xla::Literal literal, xla::Literal::Make(xla_shape));
-  absl::flat_hash_set<IndexDomain> seen;
-
-  for (int i = 0; i < shards.size(); ++i) {
-    const Index& offset = index_domains[i].origin();
-    const Shape& shard_shape = index_domains[i].shape();
-
-    ABSL_ASSIGN_OR_RETURN(xla::Literal slice,
-                     xla::Literal::Make(xla::ShapeUtil::MakeShape(
-                         element_type, shard_shape.dims())));
-    tsl::Future<> future = shards[i]->CopyToHostBuffer(
-        slice.untyped_data(), std::nullopt, ArrayCopySemantics::kAlwaysCopy);
-    ABSL_RETURN_IF_ERROR(future.Await());
-    VLOG(2) << "Slice #" << i << " (" << index_domains[i]
-            << "): " << slice.ToString();
-
-    if (seen.insert(index_domains[i]).second) {
-      ABSL_RETURN_IF_ERROR(literal.CopySliceFrom(
-          slice, Index::Zeros(shard_shape.dims().size()).elements(),
-          offset.elements(), shard_shape.dims()));
-    } else {
-      Index limits = offset + Index(shard_shape.dims());
-      const xla::Literal expected =
-          literal.Slice(offset.elements(), limits.elements());
-      if (slice != expected) {
-        return absl::InternalError(
-            absl::StrCat("Inconsistent replication in ", index_domains[i], ": ",
-                         slice.ToString(), " vs. ", expected.ToString()));
-      }
-    }
-  }
-  return literal;
-}
-
-absl::StatusOr<xla::Literal> CreateIotaLiteral(xla::PrimitiveType element_type,
-                                               absl::Span<const int64_t> dims) {
-  ABSL_ASSIGN_OR_RETURN(
-      xla::Literal literal,
-      xla::Literal::Make(xla::ShapeUtil::MakeShape(element_type, dims)));
-  ABSL_RETURN_IF_ERROR(xla::primitive_util::IntegralTypeSwitch(
-      [&](auto primitive_type_constant) -> absl::Status {
-        using T = xla::primitive_util::NativeTypeOf<primitive_type_constant>;
-        T value(0);
-        return literal.Populate<T>(
-            [&](absl::Span<const int64_t> indices) { return value++; });
-      },
-      literal.shape().element_type()));
-  return literal;
-}
-
 class ReshardTestBase : public testing::Test {
  protected:
   void SetUp() override {
     TF_ASSERT_OK_AND_ASSIGN(client_, test_util::GetClient());
   }
 
+  absl::StatusOr<ArraySpec> MakeReplicatedArraySpec() {
+    ABSL_ASSIGN_OR_RETURN(const DeviceListRef device_list,
+                     client_->MakeDeviceList(client_->devices()));
+    ShardingRef sharding = HloSharding::Create(device_list, MemoryKind(),
+                                               xla::HloSharding::Replicate());
+    return ArraySpec{
+        /*dtype=*/DType(DType::kS32),
+        /*shape=*/Shape({4, 8}),
+        /*sharding=*/std::move(sharding),
+    };
+  }
+
+  absl::StatusOr<ArrayRef> MakeArbitraryReplicatedArray() {
+    ABSL_ASSIGN_OR_RETURN(const ArraySpec spec, MakeReplicatedArraySpec());
+    ABSL_ASSIGN_OR_RETURN(
+        const xla::Literal literal,
+        test_util::CreateIotaLiteral(xla::PrimitiveType::S32, {4, 8}));
+    return test_util::MakeArrayFromLiteral(client_.get(), literal,
+                                           spec.sharding);
+  }
+
   std::shared_ptr<Client> client_;
 };
 
+TEST_F(ReshardTestBase, ReshardArraysWithEmptyArraysAndNonEmptySpecsFails) {
+  ASSERT_OK_AND_ASSIGN(const ArraySpec dst_spec, MakeReplicatedArraySpec());
+
+  EXPECT_THAT(
+      client_->ReshardArrays({}, {dst_spec}, ArrayCopySemantics::kDonateInput),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(ReshardTestBase, ReshardArraysWithMismatchedSpecsSizeFails) {
+  ASSERT_OK_AND_ASSIGN(ArrayRef src_array, MakeArbitraryReplicatedArray());
+  ASSERT_OK_AND_ASSIGN(const ArraySpec dst_spec, MakeReplicatedArraySpec());
+
+  EXPECT_THAT(client_->ReshardArrays(absl::MakeSpan(&src_array, 1),
+                                     {dst_spec, dst_spec},
+                                     ArrayCopySemantics::kDonateInput),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(ReshardTestBase, BundleReshardArraysWithMismatchedSpecsSizeFails) {
+  ASSERT_OK_AND_ASSIGN(ArrayRef src_array, MakeArbitraryReplicatedArray());
+  ASSERT_OK_AND_ASSIGN(const ArraySpec dst_spec, MakeReplicatedArraySpec());
+  std::vector<ValueRef> values = {src_array};
+  ASSERT_OK_AND_ASSIGN(
+      BundleRef bundle,
+      client_->Bundle(absl::MakeSpan(values), ArrayCopySemantics::kReuseInput));
+
+  EXPECT_THAT(bundle->ReshardArrays({dst_spec, dst_spec},
+                                    ArrayCopySemantics::kDonateInput),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 class ReshardTest : public ReshardTestBase,
-                    public testing::WithParamInterface<ReshardMethod> {};
+                    public testing::WithParamInterface<
+                        std::tuple<ReshardMethod, xla::PrimitiveType>> {};
 
 TEST_P(ReshardTest, BatchedWithDifferentSharding) {
-  const ReshardMethod method = GetParam();
+  const auto [method, primitive_type] = GetParam();
   TF_ASSERT_OK_AND_ASSIGN(const xla::Literal literal,
-                          CreateIotaLiteral(xla::PrimitiveType::S32, {4, 8}));
+                          test_util::CreateIotaLiteral(primitive_type, {4, 8}));
 
   TF_ASSERT_OK_AND_ASSIGN(const DeviceListRef src_device_list,
                           client_->MakeDeviceList(client_->devices()));
@@ -246,7 +180,7 @@ TEST_P(ReshardTest, BatchedWithDifferentSharding) {
   for (int i = 0; i < 2; ++i) {
     TF_ASSERT_OK_AND_ASSIGN(
         src_arrays.emplace_back(),
-        MakeArrayFromLiteral(
+        test_util::MakeArrayFromLiteral(
             client_.get(), literal,
             HloSharding::Create(src_device_list, MemoryKind(),
                                 xla::HloSharding::IotaTile({4, 2}))));
@@ -277,18 +211,18 @@ TEST_P(ReshardTest, BatchedWithDifferentSharding) {
   ASSERT_EQ(dst_arrays.size(), 2);
 
   EXPECT_EQ(dst_arrays[0]->sharding(), *array_specs[0].sharding);
-  EXPECT_THAT(CopyArrayToLiteral(dst_arrays[0]),
+  EXPECT_THAT(test_util::CopyArrayToLiteral(dst_arrays[0]),
               absl_testing::IsOkAndHolds(Eq(std::cref(literal))));
 
   EXPECT_EQ(dst_arrays[1]->sharding(), *array_specs[1].sharding);
-  EXPECT_THAT(CopyArrayToLiteral(dst_arrays[1]),
+  EXPECT_THAT(test_util::CopyArrayToLiteral(dst_arrays[1]),
               absl_testing::IsOkAndHolds(Eq(std::cref(literal))));
 }
 
 TEST_P(ReshardTest, BatchedWithDifferentDeviceLists) {
-  const ReshardMethod method = GetParam();
+  const auto [method, primitive_type] = GetParam();
   TF_ASSERT_OK_AND_ASSIGN(const xla::Literal literal,
-                          CreateIotaLiteral(xla::PrimitiveType::S32, {4, 8}));
+                          test_util::CreateIotaLiteral(primitive_type, {4, 8}));
 
   std::vector<ArrayRef> src_arrays;
   {
@@ -297,7 +231,7 @@ TEST_P(ReshardTest, BatchedWithDifferentDeviceLists) {
         client_->MakeDeviceList(client_->devices().subspan(0, 4)));
     TF_ASSERT_OK_AND_ASSIGN(
         src_arrays.emplace_back(),
-        MakeArrayFromLiteral(
+        test_util::MakeArrayFromLiteral(
             client_.get(), literal,
             HloSharding::Create(src_device_list, MemoryKind(),
                                 xla::HloSharding::IotaTile({2, 2}))));
@@ -308,7 +242,7 @@ TEST_P(ReshardTest, BatchedWithDifferentDeviceLists) {
         client_->MakeDeviceList(client_->devices().subspan(4, 4)));
     TF_ASSERT_OK_AND_ASSIGN(
         src_arrays.emplace_back(),
-        MakeArrayFromLiteral(
+        test_util::MakeArrayFromLiteral(
             client_.get(), literal,
             HloSharding::Create(src_device_list, MemoryKind(),
                                 xla::HloSharding::IotaTile({2, 2}))));
@@ -343,18 +277,19 @@ TEST_P(ReshardTest, BatchedWithDifferentDeviceLists) {
   ASSERT_EQ(dst_arrays.size(), 2);
 
   EXPECT_EQ(dst_arrays[0]->sharding(), *array_specs[0].sharding);
-  EXPECT_THAT(CopyArrayToLiteral(dst_arrays[0]),
+  EXPECT_THAT(test_util::CopyArrayToLiteral(dst_arrays[0]),
               absl_testing::IsOkAndHolds(Eq(std::cref(literal))));
 
   EXPECT_EQ(dst_arrays[1]->sharding(), *array_specs[1].sharding);
-  EXPECT_THAT(CopyArrayToLiteral(dst_arrays[1]),
+  EXPECT_THAT(test_util::CopyArrayToLiteral(dst_arrays[1]),
               absl_testing::IsOkAndHolds(Eq(std::cref(literal))));
 }
 
 TEST_P(ReshardTest, PoisonedInput) {
-  const ReshardMethod method = GetParam();
+  const auto [method, primitive_type] = GetParam();
   TF_ASSERT_OK_AND_ASSIGN(const xla::Literal literal,
-                          CreateIotaLiteral(xla::PrimitiveType::S32, {4, 8}));
+                          test_util::CreateIotaLiteral(primitive_type, {4, 8}));
+  TF_ASSERT_OK_AND_ASSIGN(const DType dtype, ToDType(primitive_type));
   const absl::Status error = absl::InternalError("injected error");
 
   std::vector<ArrayRef> src_arrays;
@@ -364,7 +299,7 @@ TEST_P(ReshardTest, PoisonedInput) {
         client_->MakeDeviceList(client_->devices().subspan(0, 4)));
     TF_ASSERT_OK_AND_ASSIGN(
         src_arrays.emplace_back(),
-        MakeArrayFromLiteral(
+        test_util::MakeArrayFromLiteral(
             client_.get(), literal,
             HloSharding::Create(src_device_list, MemoryKind(),
                                 xla::HloSharding::IotaTile({2, 2}))));
@@ -377,7 +312,7 @@ TEST_P(ReshardTest, PoisonedInput) {
         auto arrays,
         client_->MakeErrorArrays(
             error, {{
-                       /*dtype=*/DType(DType::kS32),
+                       /*dtype=*/dtype,
                        /*shape=*/Shape({4, 8}),
                        /*sharding=*/
                        HloSharding::Create(src_device_list, MemoryKind(),
@@ -415,7 +350,7 @@ TEST_P(ReshardTest, PoisonedInput) {
   ASSERT_EQ(dst_arrays.size(), 2);
 
   EXPECT_EQ(dst_arrays[0]->sharding(), *array_specs[0].sharding);
-  EXPECT_THAT(CopyArrayToLiteral(dst_arrays[0]),
+  EXPECT_THAT(test_util::CopyArrayToLiteral(dst_arrays[0]),
               absl_testing::IsOkAndHolds(Eq(std::cref(literal))));
 
   EXPECT_EQ(dst_arrays[1]->sharding(), *array_specs[1].sharding);
@@ -424,15 +359,19 @@ TEST_P(ReshardTest, PoisonedInput) {
 }
 
 TEST_P(ReshardTest, DifferentDestinationLayout) {
-  const ReshardMethod method = GetParam();
+  if (client_->platform_id() == xla::CpuId()) {
+    GTEST_SKIP() << "PjRt CPU does not support custom layouts";
+  }
+
+  const auto [method, primitive_type] = GetParam();
   TF_ASSERT_OK_AND_ASSIGN(const xla::Literal literal,
-                          CreateIotaLiteral(xla::PrimitiveType::S32, {4, 8}));
+                          test_util::CreateIotaLiteral(primitive_type, {4, 8}));
 
   TF_ASSERT_OK_AND_ASSIGN(const DeviceListRef src_device_list,
                           client_->MakeDeviceList(client_->devices()));
   TF_ASSERT_OK_AND_ASSIGN(
       ArrayRef src_array,
-      MakeArrayFromLiteral(
+      test_util::MakeArrayFromLiteral(
           client_.get(), literal,
           HloSharding::Create(src_device_list, MemoryKind(),
                               xla::HloSharding::IotaTile({4, 2}))));
@@ -445,13 +384,12 @@ TEST_P(ReshardTest, DifferentDestinationLayout) {
       ifrt_topology.ok()) {
     const xla::PjRtTopologyDescription* topology =
         (*ifrt_topology)->description().get();
-    TF_ASSERT_OK_AND_ASSIGN(
-        xla::Shape shape,
-        topology->MakeCanonicalShapeForMemorySpace(
-            topology->GetDefaultMemorySpaceKindId(),
-            xla::ShapeUtil::MakeShape(xla::PrimitiveType::S32,
-                                      src_array->shape().dims()),
-            &layout));
+    TF_ASSERT_OK_AND_ASSIGN(xla::Shape shape,
+                            topology->MakeCanonicalShapeForMemorySpace(
+                                topology->GetDefaultMemorySpaceKindId(),
+                                xla::ShapeUtil::MakeShape(
+                                    primitive_type, src_array->shape().dims()),
+                                &layout));
     layout = shape.layout();
   }
 
@@ -466,8 +404,7 @@ TEST_P(ReshardTest, DifferentDestinationLayout) {
 
   // Make sure that the destination layout is actually different from the source
   // layout in order to ensure the test coverage.
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<const xla::PjRtLayout> src_layout,
-                          src_array->pjrt_layout());
+  std::shared_ptr<const xla::PjRtLayout> src_layout = src_array->pjrt_layout();
   if (src_layout == nullptr) {
     TF_ASSERT_OK_AND_ASSIGN(
         Shape shard_shape,
@@ -490,20 +427,114 @@ TEST_P(ReshardTest, DifferentDestinationLayout) {
   EXPECT_EQ(dst_array->sharding(), *dst_array_spec.sharding);
 
   // Verify that the destination array is created with the user-provided layout.
-  TF_ASSERT_OK_AND_ASSIGN(const auto dst_layout, dst_array->pjrt_layout());
+  const std::shared_ptr<const xla::PjRtLayout> dst_layout =
+      dst_array->pjrt_layout();
   ASSERT_NE(dst_layout, nullptr);
   EXPECT_EQ(dst_layout->xla_layout(), dst_array_spec.layout->xla_layout());
 
-  EXPECT_THAT(CopyArrayToLiteral(dst_array),
+  EXPECT_THAT(test_util::CopyArrayToLiteral(dst_array),
               absl_testing::IsOkAndHolds(Eq(std::cref(literal))));
 }
 
-INSTANTIATE_TEST_SUITE_P(ReshardTest, ReshardTest,
-                         testing::Values(ReshardMethod::kArray,
-                                         ReshardMethod::kBundle),
-                         [](const testing::TestParamInfo<ReshardMethod>& info) {
-                           return absl::StrCat(info.param);
-                         });
+TEST_P(ReshardTest, DifferentSourceLayout) {
+  if (client_->platform_id() == xla::CpuId()) {
+    GTEST_SKIP() << "PjRt CPU does not support custom layouts";
+  }
+
+  const auto [method, primitive_type] = GetParam();
+  ASSERT_OK_AND_ASSIGN(const xla::Literal literal,
+                       test_util::CreateIotaLiteral(primitive_type, {4, 8}));
+
+  ASSERT_OK_AND_ASSIGN(const DeviceListRef src_device_list,
+                       client_->MakeDeviceList(client_->devices()));
+
+  xla::Layout layout = xla::LayoutUtil::MakeAscendingLayout(2);
+  if (auto ifrt_topology = client_->GetTopologyForDevices(src_device_list);
+      ifrt_topology.ok()) {
+    const xla::PjRtTopologyDescription* topology =
+        (*ifrt_topology)->description().get();
+    ASSERT_OK_AND_ASSIGN(xla::Shape shape,
+                         topology->MakeCanonicalShapeForMemorySpace(
+                             topology->GetDefaultMemorySpaceKindId(),
+                             xla::ShapeUtil::MakeShape(
+                                 primitive_type, literal.shape().dimensions()),
+                             &layout));
+    layout = shape.layout();
+  }
+  auto src_layout = std::make_shared<const xla::PjRtLayout>(std::move(layout));
+
+  ASSERT_OK_AND_ASSIGN(ArrayRef src_array,
+                       test_util::MakeArrayFromLiteral(
+                           client_.get(), literal,
+                           HloSharding::Create(src_device_list, MemoryKind(),
+                                               xla::HloSharding::Replicate()),
+                           src_layout));
+
+  ASSERT_OK_AND_ASSIGN(const DeviceListRef dst_device_list,
+                       client_->MakeDeviceList(client_->devices()));
+
+  ArraySpec dst_array_spec = {
+      /*dtype=*/src_array->dtype(),
+      /*shape=*/src_array->shape(),
+      /*sharding=*/
+      HloSharding::Create(dst_device_list, MemoryKind(),
+                          xla::HloSharding::Replicate()),
+      /*layout=*/nullptr,
+  };
+
+  // Make sure that the source layout is actually different from the destination
+  // layout in order to ensure the test coverage.
+  const std::shared_ptr<const xla::PjRtLayout> actual_src_layout =
+      src_array->pjrt_layout();
+  ASSERT_NE(actual_src_layout, nullptr);
+  EXPECT_EQ(actual_src_layout->xla_layout(), src_layout->xla_layout());
+
+  ASSERT_OK_AND_ASSIGN(
+      Shape shard_shape,
+      dst_array_spec.sharding->GetShardShape(dst_array_spec.shape));
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<const xla::PjRtLayout> default_dst_layout,
+      client_->GetDefaultPjRtLayout(
+          dst_array_spec.dtype, shard_shape.dims(),
+          dst_array_spec.sharding->devices()->devices().front(),
+          dst_array_spec.sharding->memory_kind()));
+  ASSERT_NE(actual_src_layout->xla_layout(), default_dst_layout->xla_layout());
+
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<ArrayRef> dst_arrays,
+      ReshardArrays(method, client_.get(), absl::MakeSpan(&src_array, 1),
+                    {dst_array_spec}, ArrayCopySemantics::kDonateInput));
+  ASSERT_EQ(dst_arrays.size(), 1);
+
+  const ArrayRef& dst_array = dst_arrays[0];
+  EXPECT_EQ(dst_array->sharding(), *dst_array_spec.sharding);
+
+  // Verify that the destination array is created with the default layout.
+  std::shared_ptr<const xla::PjRtLayout> dst_layout = dst_array->pjrt_layout();
+  if (dst_layout == nullptr) {
+    ASSERT_OK_AND_ASSIGN(dst_layout,
+                         client_->GetDefaultPjRtLayout(
+                             dst_array->dtype(), shard_shape.dims(),
+                             dst_array->sharding().devices()->devices().front(),
+                             dst_array->sharding().memory_kind()));
+  }
+  EXPECT_EQ(dst_layout->xla_layout(), default_dst_layout->xla_layout());
+
+  EXPECT_THAT(test_util::CopyArrayToLiteral(dst_array),
+              absl_testing::IsOkAndHolds(Eq(std::cref(literal))));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ReshardTest, ReshardTest,
+    testing::Combine(
+        testing::Values(ReshardMethod::kArray, ReshardMethod::kBundle),
+        testing::Values(xla::PrimitiveType::S32, xla::PrimitiveType::S64)),
+    ([](const testing::TestParamInfo<ReshardTest::ParamType>& info) {
+      const auto& [method, primitive_type] = info.param;
+      return absl::StrCat(
+          method, "_",
+          xla::primitive_util::LowercasePrimitiveTypeName(primitive_type));
+    }));
 
 class ReshardMemoryKindTest : public ReshardTestBase,
                               public testing::WithParamInterface<
@@ -511,14 +542,15 @@ class ReshardMemoryKindTest : public ReshardTestBase,
 
 TEST_P(ReshardMemoryKindTest, Int4) {
   const auto& [method, memory_kind] = GetParam();
-  TF_ASSERT_OK_AND_ASSIGN(const xla::Literal literal,
-                          CreateIotaLiteral(xla::PrimitiveType::S4, {4, 8}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      const xla::Literal literal,
+      test_util::CreateIotaLiteral(xla::PrimitiveType::S4, {4, 8}));
 
   TF_ASSERT_OK_AND_ASSIGN(const DeviceListRef src_device_list,
                           client_->MakeDeviceList(client_->devices()));
   TF_ASSERT_OK_AND_ASSIGN(
       ArrayRef src_array,
-      MakeArrayFromLiteral(
+      test_util::MakeArrayFromLiteral(
           client_.get(), literal,
           HloSharding::Create(src_device_list, memory_kind,
                               xla::HloSharding::IotaTile({4, 2}))));
@@ -541,7 +573,44 @@ TEST_P(ReshardMemoryKindTest, Int4) {
 
   const ArrayRef& dst_array = dst_arrays[0];
   EXPECT_EQ(dst_array->sharding(), *dst_array_spec.sharding);
-  EXPECT_THAT(CopyArrayToLiteral(dst_array),
+  EXPECT_THAT(test_util::CopyArrayToLiteral(dst_array),
+              absl_testing::IsOkAndHolds(Eq(std::cref(literal))));
+}
+
+TEST_P(ReshardMemoryKindTest, Int64) {
+  const auto& [method, memory_kind] = GetParam();
+  TF_ASSERT_OK_AND_ASSIGN(
+      const xla::Literal literal,
+      test_util::CreateIotaLiteral(xla::PrimitiveType::S64, {4, 8}));
+
+  TF_ASSERT_OK_AND_ASSIGN(const DeviceListRef src_device_list,
+                          client_->MakeDeviceList(client_->devices()));
+  TF_ASSERT_OK_AND_ASSIGN(
+      ArrayRef src_array,
+      test_util::MakeArrayFromLiteral(
+          client_.get(), literal,
+          HloSharding::Create(src_device_list, memory_kind,
+                              xla::HloSharding::IotaTile({4, 2}))));
+
+  TF_ASSERT_OK_AND_ASSIGN(const DeviceListRef dst_device_list,
+                          client_->MakeDeviceList(client_->devices()));
+  ArraySpec dst_array_spec = {
+      /*dtype=*/src_array->dtype(),
+      /*shape=*/src_array->shape(),
+      /*sharding=*/
+      HloSharding::Create(dst_device_list, memory_kind,
+                          xla::HloSharding::IotaTile({2, 4})),
+  };
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<ArrayRef> dst_arrays,
+      ReshardArrays(method, client_.get(), absl::MakeSpan(&src_array, 1),
+                    {dst_array_spec}, ArrayCopySemantics::kDonateInput));
+  ASSERT_EQ(dst_arrays.size(), 1);
+
+  const ArrayRef& dst_array = dst_arrays[0];
+  EXPECT_EQ(dst_array->sharding(), *dst_array_spec.sharding);
+  EXPECT_THAT(test_util::CopyArrayToLiteral(dst_array),
               absl_testing::IsOkAndHolds(Eq(std::cref(literal))));
 }
 
@@ -576,11 +645,12 @@ struct ReshardTestParam {
 class ReshardParameterizedTest
     : public ReshardTestBase,
       public testing::WithParamInterface<
-          std::tuple<ReshardMethod, ReshardTestParam, MemoryKind, MemoryKind>> {
-};
+          std::tuple<ReshardMethod, ReshardTestParam, MemoryKind, MemoryKind,
+                     xla::PrimitiveType>> {};
 
 TEST_P(ReshardParameterizedTest, RoundTrip) {
-  const auto& [method, param, src_memory_kind, dst_memory_kind] = GetParam();
+  const auto& [method, param, src_memory_kind, dst_memory_kind,
+               primitive_type] = GetParam();
 
   absl::InlinedVector<Device*, 1> src_devices;
   src_devices.reserve(param.src_device_indices.size());
@@ -604,10 +674,10 @@ TEST_P(ReshardParameterizedTest, RoundTrip) {
 
   TF_ASSERT_OK_AND_ASSIGN(
       const xla::Literal literal,
-      CreateIotaLiteral(xla::PrimitiveType::S32, param.shape.dims()));
+      test_util::CreateIotaLiteral(primitive_type, param.shape.dims()));
   TF_ASSERT_OK_AND_ASSIGN(
       ArrayRef src_array,
-      MakeArrayFromLiteral(client_.get(), literal, src_sharding));
+      test_util::MakeArrayFromLiteral(client_.get(), literal, src_sharding));
 
   // Reshard from source to destination.
   ArrayRef dst_array;
@@ -627,7 +697,7 @@ TEST_P(ReshardParameterizedTest, RoundTrip) {
     dst_array = std::move(dst_arrays[0]);
 
     EXPECT_EQ(dst_array->sharding(), *array_spec.sharding);
-    EXPECT_THAT(CopyArrayToLiteral(dst_array),
+    EXPECT_THAT(test_util::CopyArrayToLiteral(dst_array),
                 absl_testing::IsOkAndHolds(Eq(std::cref(literal))));
   }
 
@@ -648,7 +718,7 @@ TEST_P(ReshardParameterizedTest, RoundTrip) {
     src_array = std::move(src_arrays[0]);
 
     EXPECT_EQ(src_array->sharding(), *array_spec.sharding);
-    EXPECT_THAT(CopyArrayToLiteral(src_array),
+    EXPECT_THAT(test_util::CopyArrayToLiteral(src_array),
                 absl_testing::IsOkAndHolds(Eq(std::cref(literal))));
   }
 }
@@ -715,13 +785,16 @@ INSTANTIATE_TEST_SUITE_P(
                 /*dst_sharding=*/xla::HloSharding::IotaTile({2, 4}),
                 /*dst_device_indices=*/{0, 1, 2, 3, 4, 5, 6, 7},
             }),
-        AllMemoryKinds(), AllMemoryKinds()),
+        AllMemoryKinds(), AllMemoryKinds(),
+        testing::Values(xla::PrimitiveType::S32, xla::PrimitiveType::S64)),
     ([](const testing::TestParamInfo<ReshardParameterizedTest::ParamType>&
             info) {
-      const auto& [method, param, src_memory_kind, dst_memory_kind] =
-          info.param;
-      return absl::StrCat(method, "_", param.name, "_", src_memory_kind, "_to_",
-                          dst_memory_kind);
+      const auto& [method, param, src_memory_kind, dst_memory_kind,
+                   primitive_type] = info.param;
+      return absl::StrCat(
+          method, "_", param.name, "_", src_memory_kind, "_to_",
+          dst_memory_kind, "_",
+          xla::primitive_util::LowercasePrimitiveTypeName(primitive_type));
     }));
 
 INSTANTIATE_TEST_SUITE_P(
@@ -785,14 +858,25 @@ INSTANTIATE_TEST_SUITE_P(
                 /*src_device_indices=*/{0, 1},
                 /*dst_sharding=*/xla::HloSharding::IotaTile({2, 4}),
                 /*dst_device_indices=*/{0, 1, 2, 3, 4, 5, 6, 7},
+            },
+            ReshardTestParam{
+                /*name=*/"TileGather",
+                /*shape=*/Shape({12, 1, 32, 128}),
+                /*src_sharding=*/xla::HloSharding::IotaTile({4, 1, 1, 1}),
+                /*src_device_indices=*/{0, 1, 2, 3},
+                /*dst_sharding=*/xla::HloSharding::IotaTile({1, 1, 1, 1}),
+                /*dst_device_indices=*/{0},
             }),
-        AllMemoryKinds(), AllMemoryKinds()),
+        AllMemoryKinds(), AllMemoryKinds(),
+        testing::Values(xla::PrimitiveType::S32, xla::PrimitiveType::S64)),
     ([](const testing::TestParamInfo<ReshardParameterizedTest::ParamType>&
             info) {
-      const auto& [method, param, src_memory_kind, dst_memory_kind] =
-          info.param;
-      return absl::StrCat(method, "_", param.name, "_", src_memory_kind, "_to_",
-                          dst_memory_kind);
+      const auto& [method, param, src_memory_kind, dst_memory_kind,
+                   primitive_type] = info.param;
+      return absl::StrCat(
+          method, "_", param.name, "_", src_memory_kind, "_to_",
+          dst_memory_kind, "_",
+          xla::primitive_util::LowercasePrimitiveTypeName(primitive_type));
     }));
 
 }  // namespace

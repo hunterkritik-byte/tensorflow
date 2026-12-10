@@ -31,13 +31,23 @@ package_group(
     ],
 )
 
-cc_library(
+alias(
     name = "api",
-    hdrs = ["//xla/ffi/api:api_headers"],
+    actual = "//xla/ffi/api:api",
     visibility = [":ffi_internal"],
+)
+
+cc_library(
+    name = "attributes_storage",
+    srcs = ["attributes_storage.cc"],
+    hdrs = ["attributes_storage.h"],
     deps = [
+        ":api",
+        ":attribute_map",
+        "//xla:custom_options",
         "//xla/ffi/api:c_api",
-        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/log:check",
     ],
 )
 
@@ -46,8 +56,8 @@ cc_library(
     srcs = ["call_frame.cc"],
     hdrs = ["call_frame.h"],
     deps = [
-        ":api",
         ":attribute_map",
+        ":attributes_storage",
         "//xla:types",
         "//xla:util",
         "//xla:xla_data_proto_cc",
@@ -55,12 +65,11 @@ cc_library(
         "//xla/ffi/api:c_api_internal",
         "//xla/stream_executor:device_address",
         "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:status_macros",
-        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
     ],
@@ -85,6 +94,34 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "attributes",
+    hdrs = ["attributes.h"],
+    deps = [
+        ":attribute_map",
+        ":attributes_storage",
+        ":ffi",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_cc_test(
+    name = "attributes_test",
+    srcs = ["attributes_test.cc"],
+    deps = [
+        ":api",
+        ":attribute_map",
+        ":attributes",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "execution_context",
     srcs = ["execution_context.cc"],
     hdrs = ["execution_context.h"],
@@ -93,11 +130,11 @@ cc_library(
         "//xla:util",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:logging",
-        "//xla/tsl/platform:status_macros",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/container:node_hash_map",
         "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
     ],
 )
@@ -126,11 +163,12 @@ cc_library(
         ":type_registry",
         "//xla:util",
         "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:status_macros",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/util:safe_reinterpret_cast",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
     ],
@@ -172,7 +210,6 @@ cc_library(
         "//xla/hlo/ir:hlo",
         "//xla/stream_executor:device_address",
         "//xla/tsl/concurrency:async_value",
-        "//xla/tsl/platform:status_macros",
         "//xla/tsl/util:safe_reinterpret_cast",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
@@ -180,6 +217,7 @@ cc_library(
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
@@ -203,11 +241,11 @@ cc_library(
         "//xla:util",
         "//xla/ffi/api:c_api",
         "//xla/tsl/concurrency:async_value",
-        "//xla/tsl/platform:status_macros",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
     ],
@@ -220,6 +258,7 @@ cc_library(
     copts = ["-fexceptions"],
     features = ["-use_header_modules"],
     deps = [
+        ":attributes_storage",
         ":execution_context",
         ":execution_state",
         ":ffi_internal_api",
@@ -228,6 +267,7 @@ cc_library(
         ":ffi_structs",
         ":invoke",
         ":type_registry",
+        "//xla:custom_options",
         "//xla:util",
         "//xla/ffi/api:c_api",
         "//xla/ffi/api:c_api_internal",
@@ -235,6 +275,7 @@ cc_library(
         "//xla/stream_executor:device_address_allocator",
         "//xla/stream_executor:stream",
         "//xla/tsl/concurrency:async_value",
+        "@com_google_absl//absl/base:config",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
@@ -249,12 +290,32 @@ cc_library(
 )
 
 cc_library(
+    name = "kernel_registry_ffi",
+    hdrs = ["kernel_registry_ffi.h"],
+    deps = [
+        ":api",
+        ":ffi",
+        "//xla/ffi/api:c_api",
+        "//xla/ffi/api:kernel_registry_api",
+    ],
+)
+
+cc_library(
     name = "record_ffi",
     hdrs = ["record_ffi.h"],
     deps = [
         ":api",
         ":ffi",
         "//xla/ffi/api:c_api",
+    ],
+)
+
+cc_library(
+    name = "collectives_ffi",
+    hdrs = ["collectives_ffi.h"],
+    deps = [
+        ":ffi",
+        "//xla/ffi/api:collectives_api",
     ],
 )
 
@@ -304,13 +365,13 @@ cc_library(
         "//xla:util",
         "//xla/ffi/api:c_api",
         "//xla/service:platform_util",
-        "//xla/tsl/platform:status_macros",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
@@ -324,8 +385,10 @@ cc_library(
     hdrs = ["ffi_structs.h"],
     visibility = ["//visibility:private"],
     deps = [
+        ":attributes_storage",
         ":execution_context",
         ":execution_state",
+        "//xla:custom_options",
         "//xla:executable_run_options",
         "//xla/hlo/ir:hlo",
         "//xla/stream_executor:device_description",
@@ -342,11 +405,11 @@ cc_library(
     deps = [
         ":attribute_map_proto_cc",
         "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:status_macros",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -398,22 +461,23 @@ xla_cc_test(
         ":ffi_registry",
         ":invoke",
         ":type_registry",
+        "//xla:custom_options",
         "//xla:executable_run_options",
         "//xla:xla_data_proto_cc",
         "//xla/backends/cpu:ffi",
-        "//xla/backends/gpu:ffi",
+        "//xla/backends/gpu/ffi",
         "//xla/ffi/api:c_api",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:stream",
         "//xla/tsl/concurrency:async_value",
         "//xla/tsl/lib/core:status_test_util",
         "//xla/tsl/platform:env",
-        "//xla/tsl/platform:status_macros",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test_benchmark",
         "//xla/tsl/platform:test_main",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -430,7 +494,6 @@ cc_library(
     deps = [
         "//xla:util",
         "//xla/tsl/lib/gtl:int_type",
-        "//xla/tsl/platform:status_macros",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/util:safe_reinterpret_cast",
         "@com_google_absl//absl/algorithm:container",
@@ -440,6 +503,7 @@ cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
@@ -464,6 +528,27 @@ xla_cc_test(
 )
 
 xla_cc_test(
+    name = "kernel_registry_ffi_test",
+    srcs = ["kernel_registry_ffi_test.cc"],
+    deps = [
+        ":api",
+        ":call_frame",
+        ":ffi",
+        ":ffi_api",  # buildcleaner: keep
+        ":invoke",
+        ":kernel_registry_ffi",
+        "//xla/ffi/api:c_api",
+        "//xla/ffi/api:kernel_api",
+        "//xla/ffi/api:kernel_registry_api",
+        "//xla/tsl/platform:test_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+xla_cc_test(
     name = "record_ffi_test",
     srcs = ["record_ffi_test.cc"],
     deps = [
@@ -474,9 +559,29 @@ xla_cc_test(
         ":invoke",
         ":record_ffi",
         "//xla/ffi/api:c_api",
+        "//xla/ffi/api:kernel_api",
+        "//xla/ffi/api:record_api",
         "//xla/tsl/platform:test_main",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+xla_cc_test(
+    name = "collectives_ffi_test",
+    srcs = ["collectives_ffi_test.cc"],
+    deps = [
+        ":call_frame",
+        ":collectives_ffi",
+        ":ffi",
+        ":ffi_api",  # buildcleaner: keep
+        ":invoke",
+        "//xla/ffi/api:c_api",
+        "//xla/ffi/api:collectives_api",
+        "//xla/tsl/platform:test_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_googletest//:gtest",
     ],
 )

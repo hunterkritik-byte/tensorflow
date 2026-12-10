@@ -15,7 +15,7 @@
 
 # Tensorflow default + linux implementations of tensorflow/core/platform libraries.
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
-load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm_is_configured")
+load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm_is_configured", "rocm_toolkit_path_defines")
 load("//xla/backends/gpu/tests:helper.bzl", "get_canonical_repo_name")
 load(
     "//xla/tsl:tsl.bzl",
@@ -46,16 +46,6 @@ package(
         "//xla/tsl/platform:__pkg__",
     ]),
     licenses = ["notice"],
-)
-
-cc_library(
-    name = "casts",
-    hdrs = ["casts.h"],
-    tags = [
-        "manual",
-        "no_oss",
-        "nobuilder",
-    ],
 )
 
 cc_library(
@@ -100,11 +90,12 @@ cc_library(
     local_defines = [
         "CUDA_NVCC_REPO_NAME=\\\"" + get_canonical_repo_name("cuda_nvcc") + "\\\"",
         "CUDA_NVDISASM_REPO_NAME=\\\"" + get_canonical_repo_name("cuda_nvdisasm") + "\\\"",
-        "NVIDIA_NVSHMEM_REPO_NAME=\\\"" + get_canonical_repo_name("nvidia_nvshmem") + "\\\"",
         "CUDA_NVVM_REPO_NAME=\\\"" + get_canonical_repo_name("cuda_nvvm") + "\\\"",
         "CUDA_CUDART_REPO_NAME=\\\"" + get_canonical_repo_name("cuda_cudart") + "\\\"",
     ],
     tags = [
+        "cuda-only",
+        "gpu",
         "manual",
         "no_oss",
         "nobuilder",
@@ -114,10 +105,11 @@ cc_library(
         "//xla/tsl/platform:logging",
         "//xla/tsl/platform:types",
         "@com_google_absl//absl/strings",
-        "@local_config_cuda//cuda:cuda_headers",
         "@tsl//tsl/platform",
         "@tsl//tsl/platform:path",
-    ],
+    ] + if_oss([
+        "@local_config_cuda//cuda:cuda_config",
+    ]),
 )
 
 cc_library(
@@ -141,18 +133,17 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
-        "@local_config_cuda//cuda:cuda_headers",
         "@tsl//tsl/platform:load_library",
         "@tsl//tsl/platform:path",
     ] + if_oss([
         # keep sorted
+        "@local_config_cuda//cuda:cuda_config",
         "@local_config_nccl//:nccl_config",
         "@local_config_tensorrt//:tensorrt_headers",
-        "@nvshmem//:nvshmem_config",
         "@tsl//tsl/platform",
     ]) + if_rocm_is_configured([
         # keep sorted
-        "@local_config_rocm//rocm:rocm_headers",
+        "@local_config_rocm//rocm:rocm_config",
     ]),
 )
 
@@ -188,7 +179,6 @@ cc_library(
         "//xla/tsl/platform:logging",
         "//xla/tsl/platform:macros",
         "//xla/tsl/platform:status",
-        "//xla/tsl/platform:status_macros",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:threadpool_interface",
         "//xla/tsl/platform:types",
@@ -200,6 +190,7 @@ cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:cord",
@@ -261,7 +252,6 @@ cc_library(
         "no_oss",
         "nobuilder",
     ],
-    deps = ["//xla/tsl/platform:types"],
 )
 
 cc_library(
@@ -290,8 +280,8 @@ cc_library(
     ],
     deps = [
         "//xla/tsl/platform:logging",
-        "@com_github_grpc_grpc//:grpc++",
         "@com_google_absl//absl/log:check",
+        "@grpc//:grpc++",
     ],
 )
 
@@ -325,10 +315,7 @@ cc_library(
         "no_oss",
         "nobuilder",
     ],
-    deps = [
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/strings:string_view",
-    ] + if_rocm_is_configured([
+    deps = ["@com_google_absl//absl/status"] + if_rocm_is_configured([
         "@local_config_rocm//rocm:rocm_rpath",
     ]),
 )
@@ -433,15 +420,19 @@ cc_library(
     srcs = ["rocm_rocdl_path.cc"],
     hdrs = ["//xla/tsl/platform:rocm_rocdl_path.h"],
     compatible_with = [],
+    # The toolkit path is passed as a local define, not via rocm_config.h, so
+    # that the absolute path stays out of the cache keys of other targets.
+    local_defines = rocm_toolkit_path_defines(),
     tags = [
+        "gpu",
         "manual",
         "no_oss",
         "nobuilder",
+        "rocm-only",
     ],
     deps = [
         "//xla/tsl/platform:logging",
         "//xla/tsl/platform:types",
-        "@local_config_rocm//rocm:rocm_headers",
         "@tsl//tsl/platform:path",
     ],
 )
@@ -460,6 +451,8 @@ cc_library(
     name = "stacktrace_handler",
     srcs = ["stacktrace_handler.cc"],
     hdrs = ["@tsl//tsl/platform:stacktrace_handler_hdrs"],
+    # -supports_dynamic_linker: Forces static linking even with --dynamic_mode=fully
+    features = ["-supports_dynamic_linker"],
     linkstatic = 1,
     deps = [
         "@tsl//tsl/platform",
@@ -566,34 +559,6 @@ cc_library(
     ],
 )
 
-cc_library(
-    name = "status",
-    tags = [
-        "manual",
-        "no_oss",
-        "nobuilder",
-    ],
-    textual_hdrs = ["status.h"],
-    visibility = internal_visibility(["//tensorflow:__subpackages__"]),
-)
-
-cc_library(
-    name = "statusor",
-    tags = [
-        "manual",
-        "no_oss",
-        "nobuilder",
-    ],
-    textual_hdrs = ["statusor.h"],
-    visibility = internal_visibility(["//tensorflow:__subpackages__"]),
-    deps = [
-        "//xla/tsl/platform:macros",
-        "//xla/tsl/platform:status",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/status:statusor",
-    ],
-)
-
 bzl_library(
     name = "cuda_build_defs_bzl",
     srcs = ["cuda_build_defs.bzl"],
@@ -669,12 +634,9 @@ filegroup(
 filegroup(
     name = "mobile_hdrs_no_runtime",
     srcs = [
-        "casts.h",
         "context.h",
         "posix_file_system.h",
         "stacktrace.h",
-        "status.h",
-        "statusor.h",
         "tracing_impl.h",
         "//xla/tsl/platform/profile_utils:cpu_utils.h",
         "//xla/tsl/platform/profile_utils:i_cpu_utils_helper.h",
@@ -699,7 +661,6 @@ filegroup(
 filegroup(
     name = "mobile_hdrs_only_runtime",
     srcs = [
-        "casts.h",
         "unbounded_work_queue.h",
     ] + if_not_fuchsia([
         "subprocess.h",
@@ -742,4 +703,23 @@ cc_library(
         "@com_google_absl//absl/time",
     ],
     alwayslink = 1,
+)
+
+cc_library(
+    name = "lz4",
+    srcs = ["lz4.cc"],
+    hdrs = ["//xla/tsl/platform:lz4.h"],
+    tags = [
+        "manual",
+        "nobuilder",
+        "nofixdeps",
+    ],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+    ] + if_oss([
+        "@lz4//:lz4",
+    ]),
 )

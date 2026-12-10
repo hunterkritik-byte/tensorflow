@@ -166,6 +166,7 @@ tf_kernel_library(
         "//tensorflow/core:lib_internal",
         "//tensorflow/core/framework:bounds_check",
         "@com_google_absl//absl/base:prefetch",
+        "@com_google_absl//absl/types:span",
         "@eigen_archive//:eigen3",
     ],
 )
@@ -285,7 +286,10 @@ tf_kernel_library(
         "//tensorflow/core:framework",
         "//tensorflow/core:framework_internal",
         "//tensorflow/core/framework:bounds_check",
+        "//tensorflow/core/platform:logging",
         "//tensorflow/core/platform:tstring",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/types:span",
         "@eigen_archive//:eigen3",
     ],
     alwayslink = 0,
@@ -297,7 +301,12 @@ cc_library(
         "concat_lib.h",
         "concat_lib_cpu.h",
     ],
-    deps = ["@eigen_archive//:eigen3"],
+    deps = [
+        "//tensorflow/core/platform:logging",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/types:span",
+        "@eigen_archive//:eigen3",
+    ],
 )
 
 tf_kernel_library(
@@ -333,6 +342,21 @@ tf_kernel_library(
         "@eigen_archive//:eigen3",
     ] + if_cuda_or_rocm([":gpu_utils"]),
     alwayslink = 1,
+)
+
+tf_cuda_only_cc_test(
+    name = "conv_2d_gpu_test",
+    size = "small",
+    srcs = [
+        "conv_2d_gpu.h",
+        "conv_2d_gpu_test.cu.cc",
+    ],
+    features = if_cuda(["-layering_check"]),
+    deps = [
+        ":conv_2d",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+    ],
 )
 
 cc_library(
@@ -532,6 +556,7 @@ cc_library(
 tf_cuda_only_cc_test(
     name = "gpu_prim_helpers_test",
     srcs = ["gpu_prim_helpers_test.cu.cc"],
+    extra_copts = if_not_windows(["-Wno-pass-failed"]),
     features = if_cuda(["-layering_check"]),
     tags = ["no_cuda_asan"],  # TODO(b/183963619)
     deps = [
@@ -739,6 +764,7 @@ cc_library(
         "//tensorflow/core/kernels/batching_util:periodic_function_dynamic",
         "//tensorflow/core/kernels/batching_util:warmup",
         "//tensorflow/core/platform:numbers",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
@@ -825,6 +851,7 @@ cc_library(
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
         "@tsl//tsl/platform:mutex",
     ],
 )
@@ -863,6 +890,8 @@ cc_library(
     hdrs = ["fused_eigen_output_kernels.h"],
     deps = [
         "//tensorflow/core:framework",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@eigen_archive//:eigen3",
     ],
@@ -956,6 +985,8 @@ tf_kernel_library(
     deps = ARRAY_DEPS + [
         "//tensorflow/core:gpu_runtime",
         "//tensorflow/core/debug:debug_io_utils",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/synchronization",
     ],
 )
@@ -1013,14 +1044,20 @@ tf_kernel_library(
 tf_kernel_library(
     name = "broadcast_to_op",
     prefix = "broadcast_to_op",
-    deps = ARRAY_DEPS,
+    deps = ARRAY_DEPS + [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+    ],
 )
 
 tf_kernel_library(
     name = "concat_op",
     features = ["-layering_check"],
     prefix = "concat_op",
-    deps = ARRAY_DEPS + ["//tensorflow/core/framework:types_proto_cc"],
+    deps = ARRAY_DEPS + [
+        "//tensorflow/core/framework:types_proto_cc",
+        "@com_google_absl//absl/container:inlined_vector",
+    ],
 )
 
 tf_kernel_library(
@@ -1081,6 +1118,8 @@ tf_cc_test(
         "//tensorflow/core:test",
         "//tensorflow/core:test_main",
         "//tensorflow/core:testlib",
+        "@com_google_absl//absl/status",
+        "@xla//xla/tsl/lib/core:status_test_util",
     ],
 )
 
@@ -1132,7 +1171,10 @@ tf_kernel_library(
 tf_kernel_library(
     name = "pack_op",
     prefix = "pack_op",
-    deps = ARRAY_DEPS,
+    deps = ARRAY_DEPS + [
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/strings",
+    ],
 )
 
 tf_kernel_library(
@@ -1171,7 +1213,10 @@ tf_kernel_library(
     name = "shape_ops",
     features = ["-layering_check"],
     prefix = "shape_ops",
-    deps = ARRAY_DEPS + ["//tensorflow/core/common_runtime:dma_helper"],
+    deps = ARRAY_DEPS + [
+        "//tensorflow/core/common_runtime:dma_helper",
+        "@com_google_absl//absl/strings",
+    ],
 )
 
 tf_kernel_library(
@@ -1217,7 +1262,11 @@ tf_kernel_library(
 tf_kernel_library(
     name = "inplace_ops",
     prefix = "inplace_ops",
-    deps = ARRAY_DEPS,
+    deps = ARRAY_DEPS + [
+        "//tensorflow/core/framework:op_requires",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+    ],
 )
 
 tf_kernel_library(
@@ -1267,12 +1316,19 @@ tf_kernel_library(
         "transpose_op.cc",
     ],
     hdrs = ["transpose_op.h"],
-    deps = ARRAY_DEPS,
+    deps = ARRAY_DEPS + [
+        "//tensorflow/core/framework:types_proto_cc",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+    ],
 )
 
 tf_kernel_library(
     name = "unique_op",
     features = if_cuda(["-layering_check"]),
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "unique_op",
     deps = ARRAY_DEPS + [
         "//tensorflow/core/framework:types_proto_cc",
@@ -1313,6 +1369,7 @@ tf_kernel_library(
     srcs = ["where_op.cc"],
     hdrs = ["where_op.h"],
     features = ["-layering_check"],
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     gpu_srcs = [
         "where_op.h",
         "where_op_gpu.cu.h",
@@ -1369,6 +1426,10 @@ tf_kernel_library(
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
         "//tensorflow/core:protos_all_cc",
+        "//tensorflow/core/framework:types_proto_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -1608,6 +1669,24 @@ tf_kernel_library(
     ],
 )
 
+tf_cc_test(
+    name = "ragged_cross_op_test",
+    size = "small",
+    srcs = ["ragged_cross_op_test.cc"],
+    deps = [
+        ":ops_testutil",
+        ":ragged_cross_op",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:lib",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "//tensorflow/core:testlib",
+        "//tensorflow/core/ops:ragged_array_ops_op_lib",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
 tf_kernel_library(
     name = "ragged_fill_empty_rows_op",
     prefix = "ragged_fill_empty_rows_op",
@@ -1684,6 +1763,8 @@ tf_cc_test(
         "//tensorflow/core:test",
         "//tensorflow/core:test_main",
         "//tensorflow/core:testlib",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
     ],
 )
 
@@ -1794,9 +1875,11 @@ tf_cc_test(
     size = "small",
     srcs = ["concat_op_test.cc"],
     deps = [
+        ":concat_lib",
         ":concat_op",
         ":ops_testutil",
         ":ops_util",
+        ":pack_op",
         "//tensorflow/cc:cc_ops",
         "//tensorflow/cc:client_session",
         "//tensorflow/cc:math_ops",
@@ -1810,8 +1893,13 @@ tf_cc_test(
         "//tensorflow/core:test",
         "//tensorflow/core:test_main",
         "//tensorflow/core:testlib",
+        "//tensorflow/core/platform:env",
         "//tensorflow/core/platform:tstring",
         "@com_google_absl//absl/base:prefetch",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest",
     ],
 )
@@ -1889,7 +1977,7 @@ tf_cuda_cc_test(
     tags = [
         "no_cuda_asan",  # TODO(b/171342275): re-enable.
         "no_mac_arm64",
-        "requires-gpu-sm70",
+        "requires-gpu-sm90",
     ],
     deps = [
         ":conv_ops",
@@ -2237,6 +2325,8 @@ tf_cc_test(
         "//tensorflow/core:test",
         "//tensorflow/core:test_main",
         "//tensorflow/core:testlib",
+        "//tensorflow/core/framework:types_proto_cc",
+        "@com_google_absl//absl/status",
     ],
 )
 
@@ -2579,7 +2669,6 @@ tf_kernel_library(
     prefix = "ctc",
     deps = [
         ":loose_headers",
-        ":ops_util",
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
         "//tensorflow/core/framework:bounds_check",
@@ -2588,6 +2677,7 @@ tf_kernel_library(
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ] + if_cuda_or_rocm([
         ":gpu_utils",
         ":conv_ops_gpu_hdrs",
@@ -2797,7 +2887,7 @@ tf_kernel_library(
 tf_kernel_library(
     name = "tensor_array_ops",
     prefix = "tensor_array_ops",
-    deps = DATA_FLOW_DEPS,
+    deps = DATA_FLOW_DEPS + ["//tensorflow/core/util:overflow"],
 )
 
 DYNAMIC_DEPS = [
@@ -2811,6 +2901,7 @@ DYNAMIC_DEPS = [
 tf_kernel_library(
     name = "dynamic_partition_op",
     features = if_cuda(["-layering_check"]),
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "dynamic_partition_op",
     deps = DYNAMIC_DEPS + [
         ":fill_functor",
@@ -3348,7 +3439,10 @@ tf_kernel_library(
 tf_kernel_library(
     name = "identity_reader_op",
     prefix = "identity_reader_op",
-    deps = IO_DEPS + ["@com_google_absl//absl/strings"],
+    deps = IO_DEPS + [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+    ],
 )
 
 tf_kernel_library(
@@ -3595,6 +3689,8 @@ tf_kernel_library(
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
         "//tensorflow/core/framework:bounds_check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@eigen_archive//:eigen3",
     ],
 )
@@ -3647,6 +3743,23 @@ tf_cc_test(
     ],
 )
 
+tf_cc_test(
+    name = "initializable_lookup_table_test",
+    size = "small",
+    srcs = ["initializable_lookup_table_test.cc"],
+    deps = [
+        ":initializable_lookup_table",
+        ":lookup_table_op",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "//tensorflow/core:testlib",
+        "//tensorflow/core/platform:refcount",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+    ],
+)
+
 MATH_DEPS = [
     ":fill_functor",
     "//tensorflow/core:core_cpu",
@@ -3662,7 +3775,10 @@ MATH_DEPS = [
 tf_kernel_library(
     name = "sparse_matmul_op",
     prefix = "sparse_matmul_op",
-    deps = MATH_DEPS + ["@xla//xla/tsl/framework/contraction:eigen_contraction_kernel"],
+    deps = MATH_DEPS + [
+        "@highway//:hwy",
+        "@xla//xla/tsl/framework/contraction:eigen_contraction_kernel",
+    ],
 )
 
 cc_library(
@@ -3705,6 +3821,10 @@ tf_kernel_library(
     deps = [
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
+        "//tensorflow/core/framework:types_proto_cc",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -3811,6 +3931,15 @@ tf_kernel_library(
 )
 
 tf_kernel_library(
+    name = "integer_pow_gpu",
+    prefix = "integer_pow_gpu",
+    deps = MATH_DEPS + [
+        "//tensorflow/core:framework_internal",
+        "@com_google_absl//absl/status",
+    ],
+)
+
+tf_kernel_library(
     name = "cross_op",
     prefix = "cross_op",
     deps = MATH_DEPS,
@@ -3831,8 +3960,11 @@ tf_kernel_library(
     ),
     prefix = "cwise_op",
     deps = MATH_DEPS + [
+        ":integer_pow_gpu",
         "//tensorflow/core/kernels/mlir_generated:cwise_op",
         "@com_google_absl//absl/base:prefetch",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -3873,6 +4005,7 @@ tf_kernel_library(
 tf_kernel_library(
     name = "reduction_ops",
     features = if_cuda(["-layering_check"]),
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     gpu_srcs = ["reduction_gpu_kernels.cu.h"],
     prefix = "reduction_ops",
     deps = MATH_DEPS + [
@@ -3884,6 +4017,7 @@ tf_kernel_library(
 tf_kernel_library(
     name = "segment_reduction_ops",
     features = ["-layering_check"],
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "segment_reduction_ops",
     deps = MATH_DEPS + [
         "//tensorflow/core/util:determinism_for_kernels",
@@ -3901,6 +4035,7 @@ tf_kernel_library(
     srcs = ["scan_ops.cc"],
     hdrs = ["scan_ops.h"],
     features = if_cuda(["-layering_check"]),
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     gpu_srcs = [
         "scan_ops.h",
         "scan_ops_gpu.h",
@@ -4184,6 +4319,7 @@ tf_cuda_cc_test(
         "//tensorflow/core:test",
         "//tensorflow/core:test_main",
         "//tensorflow/core:testlib",
+        "@highway//:hwy",
     ],
 )
 
@@ -4303,6 +4439,8 @@ tf_kernel_library(
         "//tensorflow/core/util/proto:proto_utils",
         "@com_google_absl//absl/base:dynamic_annotations",
         "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
         "@eigen_archive//:eigen3",
@@ -4332,10 +4470,15 @@ cc_library(
     deps = [
         ":ops_util",
         "//tensorflow/core:framework",
-        "//tensorflow/core/lib/core:errors",
-        "//tensorflow/core/lib/core:stringpiece",
+        "//tensorflow/core:lib",
         "//tensorflow/core/platform:logging",
         "//tensorflow/core/platform:macros",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -4456,6 +4599,7 @@ tf_kernel_library(
 tf_kernel_library(
     name = "bias_op",
     features = ["-layering_check"],
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "bias_op",
     deps = NN_DEPS + [
         ":loose_headers",
@@ -4464,6 +4608,7 @@ tf_kernel_library(
         "//tensorflow/core/util:determinism_for_kernels",
         "//tensorflow/core/util:overflow",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ] + if_cuda_or_rocm([
         ":reduction_ops",
         "@xla//xla/stream_executor:event_based_timer",
@@ -4493,6 +4638,7 @@ tf_kernel_library(
 tf_kernel_library(
     name = "in_topk_op",
     features = if_cuda(["-layering_check"]),
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "in_topk_op",
     deps = NN_DEPS + [
         ":reduction_ops",
@@ -4530,6 +4676,7 @@ tf_kernel_library(
 
 tf_kernel_library(
     name = "softmax_op",
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "softmax_op",
     deps = NN_DEPS + if_cuda_or_rocm([
         ":reduction_ops",
@@ -4573,6 +4720,7 @@ tf_kernel_library(
     name = "topk_op",
     srcs = ["topk_op.cc"],
     hdrs = ["topk_op.h"],
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     gpu_srcs = [
         "topk_op.h",
         "topk_op_gpu.h",
@@ -4605,11 +4753,16 @@ tf_kernel_library(
     name = "xent_op",
     gpu_copts = tf_disable_ptxas_warning_flags(),
     prefix = "xent_op",
-    deps = NN_DEPS + ["//tensorflow/core/util:determinism_for_kernels"],
+    deps = NN_DEPS + [
+        "//tensorflow/core/util:determinism_for_kernels",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+    ],
 )
 
 tf_kernel_library(
     name = "bincount_op",
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "bincount_op",
     deps = [
         ":fill_functor",
@@ -4626,6 +4779,7 @@ tf_kernel_library(
 
 tf_kernel_library(
     name = "histogram_op",
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "histogram_op",
     deps = [
         ":gpu_prim_hdrs",
@@ -4641,6 +4795,7 @@ tf_kernel_library(
 tf_kernel_library(
     name = "l2loss_op",
     features = if_cuda(["-layering_check"]),
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "l2loss_op",
     deps = [
         ":gpu_prim_hdrs",
@@ -4795,14 +4950,33 @@ tf_kernel_library(
         "//tensorflow/core:lib",
         "//tensorflow/core:lib_internal",
         "//tensorflow/core/framework:bounds_check",
+        "//tensorflow/core/platform:errors",
         "//tensorflow/core/platform:stream_executor",
         "//tensorflow/core/util:overflow",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@eigen_archive//:eigen3",
-        "@local_config_cuda//cuda:cudnn_header",
         "@xla//xla/tsl/framework/fixedpoint",
+    ] + if_cuda([
+        "@local_config_cuda//cuda:cudnn_header",
+    ]),
+)
+
+tf_cuda_only_cc_test(
+    name = "maxpooling_op_gpu_test",
+    size = "small",
+    srcs = ["maxpooling_op_gpu_test.cu.cc"],
+    deps = [
+        ":pooling_ops",
+        ":pooling_ops_gpu_hdrs",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "//tensorflow/core/platform:status_matchers",
+        "//tensorflow/core/util:tensor_format",
+        "@com_google_absl//absl/status",
+        "@eigen_archive//:eigen3",
     ],
 )
 
@@ -4848,6 +5022,7 @@ cc_library(
         "//tensorflow/core/util:padding",
         "//tensorflow/core/util:tensor_format",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
         "@eigen_archive//:eigen3",
         "@xla//xla/tsl/framework/fixedpoint",
     ],
@@ -4927,7 +5102,22 @@ tf_kernel_library(
     deps = [
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
-        "//tensorflow/core/util:overflow",
+        "//tensorflow/core/platform:errors",
+        "@com_google_absl//absl/status",
+        "@eigen_archive//:eigen3",
+    ],
+)
+
+tf_cuda_only_cc_test(
+    name = "depth_space_ops_gpu_test",
+    size = "small",
+    srcs = ["depth_space_ops_gpu_test.cu.cc"],
+    deps = [
+        ":depth_space_ops",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "//tensorflow/core/platform:status_matchers",
         "@com_google_absl//absl/status",
         "@eigen_archive//:eigen3",
     ],
@@ -4978,9 +5168,35 @@ tf_kernel_library(
     name = "decode_compressed_op",
     prefix = "decode_compressed_op",
     deps = [
-        "//tensorflow/core:lib_internal",
         "@net_zstd//:zstd",
+        "@zlib",
     ] + PARSING_DEPS,
+)
+
+tf_cc_test(
+    name = "decode_compressed_op_test",
+    srcs = ["decode_compressed_op_test.cc"],
+    deps = [
+        ":decode_compressed_op",
+        ":ops_testutil",
+        "//tensorflow/core:core_cpu",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:lib",
+        "//tensorflow/core:lib_internal",
+        "//tensorflow/core:protos_all_cc",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "//tensorflow/core:testlib",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_benchmark//:benchmark",
+        "@com_google_googletest//:gtest",
+        "@net_zstd//:zstd",
+    ],
 )
 
 tf_kernel_library(
@@ -5307,11 +5523,13 @@ tf_kernel_library(
 tf_kernel_library(
     name = "sparse_concat_op",
     features = ["-layering_check"],
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "sparse_concat_op",
     deps = SPARSE_DEPS + [
         "//tensorflow/core/util:overflow",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ] + if_cuda_or_rocm([
         ":gpu_device_array",
         ":gpu_prim_helpers",
@@ -5336,6 +5554,7 @@ tf_kernel_library(
 tf_kernel_library(
     name = "fill_empty_rows_functor",
     features = if_cuda(["-layering_check"]),
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "fill_empty_rows_functor",
     deps = [
         ":gpu_prim_hdrs",
@@ -5386,6 +5605,7 @@ tf_kernel_library(
 tf_kernel_library(
     name = "sparse_reorder_op",
     features = if_cuda(["-layering_check"]),
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "sparse_reorder_op",
     deps = SPARSE_DEPS + if_cuda_or_rocm([
         ":gpu_prim_hdrs",
@@ -5405,6 +5625,7 @@ tf_kernel_library(
 tf_kernel_library(
     name = "sparse_slice_grad_op",
     features = if_cuda(["-layering_check"]),
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "sparse_slice_grad_op",
     deps = SPARSE_DEPS + if_cuda_or_rocm([
         ":gpu_prim_hdrs",
@@ -5414,6 +5635,7 @@ tf_kernel_library(
 tf_kernel_library(
     name = "sparse_slice_op",
     features = if_cuda(["-layering_check"]),
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "sparse_slice_op",
     deps = SPARSE_DEPS + if_cuda_or_rocm([
         ":gpu_device_array",
@@ -5436,6 +5658,7 @@ tf_kernel_library(
 tf_kernel_library(
     name = "sparse_split_op",
     features = if_cuda(["-layering_check"]),
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "sparse_split_op",
     deps = SPARSE_DEPS + if_cuda_or_rocm([
         ":gpu_device_array",
@@ -5483,7 +5706,7 @@ tf_kernel_library(
 tf_kernel_library(
     name = "sparse_xent_op",
     features = if_cuda(["-layering_check"]),
-    gpu_copts = tf_disable_ptxas_warning_flags(),
+    gpu_copts = tf_disable_ptxas_warning_flags() + if_not_windows(["-Wno-pass-failed"]),
     prefix = "sparse_xent_op",
     deps = SPARSE_DEPS + [
         "//tensorflow/core:lib_internal",
@@ -5523,6 +5746,8 @@ tf_kernel_library(
     prefix = "deserialize_sparse_variant_op",
     deps = SPARSE_DEPS + [
         "//tensorflow/core:protos_all_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -5531,6 +5756,23 @@ tf_kernel_library(
     features = ["-layering_check"],
     prefix = "sparse_tensors_map_ops",
     deps = SPARSE_DEPS,
+)
+
+tf_cc_test(
+    name = "sparse_tensors_map_ops_test",
+    size = "small",
+    srcs = ["sparse_tensors_map_ops_test.cc"],
+    deps = [
+        ":sparse_tensors_map_ops",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:lib",
+        "//tensorflow/core:protos_all_cc",
+        "//tensorflow/core:sparse_ops_op_lib",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "//tensorflow/core/public:version",
+        "@com_google_absl//absl/status",
+    ],
 )
 
 tf_cuda_cc_tests(
@@ -5556,6 +5798,7 @@ tf_cuda_cc_tests(
         "//tensorflow/core:test_main",
         "//tensorflow/core:testlib",
         "//tensorflow/core/platform:status_matchers",
+        "@com_google_absl//absl/status",
     ],
 )
 
@@ -5979,6 +6222,9 @@ tf_kernel_library(
     name = "string_ngrams_op",
     srcs = ["string_ngrams_op.cc"],
     deps = STRING_DEPS + [
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -5988,7 +6234,6 @@ tf_cc_test(
     srcs = ["string_ngrams_op_test.cc"],
     deps = [
         ":ops_testutil",
-        ":ops_util",
         ":string_ngrams_op",
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
@@ -5996,6 +6241,8 @@ tf_cc_test(
         "//tensorflow/core:test",
         "//tensorflow/core:test_main",
         "//tensorflow/core:testlib",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -6132,6 +6379,7 @@ tf_cc_test(
 tf_kernel_library(
     name = "multinomial_op",
     features = if_cuda(["-layering_check"]),
+    gpu_copts = if_not_windows(["-Wno-pass-failed"]),
     prefix = "multinomial_op",
     deps = [
         ":gpu_prim_hdrs",
@@ -6172,26 +6420,31 @@ tf_kernel_library(
     prefix = "parameterized_truncated_normal_op",
     deps = [
         ":stateless_random_ops",
-        "//tensorflow/core:core_cpu",
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
         "//tensorflow/core:lib_internal",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@eigen_archive//:eigen3",
     ],
 )
 
 tf_cuda_cc_test(
     name = "parameterized_truncated_normal_op_test",
-    size = "small",
+    size = "medium",
     srcs = ["parameterized_truncated_normal_op_test.cc"],
     deps = [
         ":host_constant_op",
-        ":ops_util",
         ":parameterized_truncated_normal_op",
         "//tensorflow/core:core_cpu",
         "//tensorflow/core:framework",
         "//tensorflow/core:test",
         "//tensorflow/core:test_main",
         "//tensorflow/core:testlib",
+        "@com_google_absl//absl/status",
+        "@com_google_benchmark//:benchmark",
+        "@xla//xla/tsl/platform:status",
     ],
 )
 
@@ -6262,12 +6515,32 @@ tf_kernel_library(
         "//tensorflow/core:lib",
         "//tensorflow/core:lib_internal",
         "//tensorflow/core:word2vec_ops",
+        "//tensorflow/core/framework:bounds_check",
         "//tensorflow/core/framework:types_proto_cc",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+tf_cc_test(
+    name = "word2vec_kernels_test",
+    size = "small",
+    srcs = ["word2vec_kernels_test.cc"],
+    deps = [
+        ":ops_testutil",
+        ":word2vec_kernels",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:lib",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "//tensorflow/core:testlib",
+        "//tensorflow/core/framework:types_proto_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -7365,6 +7638,7 @@ filegroup(
             "decode_proto_op.cc",
             "encode_proto_op.cc",
             "sobol_op.cc",
+            "sparse_matmul_op.*",
             # Excluded due to experimental status:
             "debug_ops.*",
             "mutex_ops.*",
@@ -7838,6 +8112,8 @@ tf_cc_test(
         "//tensorflow/core:test",
         "//tensorflow/core:test_main",
         "//tensorflow/core:testlib",
+        "//tensorflow/core/platform:status_matchers",
+        "@com_google_absl//absl/status",
     ],
 )
 
@@ -8083,6 +8359,8 @@ cc_library(
     features = ["-layering_check"],
     deps = [
         "//tensorflow/core:framework",
+        "//tensorflow/core/lib/core:threadpool",
+        "@eigen_archive//:eigen3",
         "@gemmlowp",
     ],
 )
@@ -8150,6 +8428,8 @@ tf_kernel_library(
         "//tensorflow/core/summary:schema",
         "//tensorflow/core/summary:summary_db_writer",
         "//tensorflow/core/summary:summary_file_writer",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -8214,13 +8494,10 @@ cc_library(
         "fill_functor.h",
     ],
     deps = [
-        ":meta_support",
-        ":quantization_utils",
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
         "//tensorflow/core/framework:bounds_check",
         "@eigen_archive//:eigen3",
-        "@gemmlowp",
     ],
 )
 
@@ -8262,14 +8539,19 @@ cc_library(
 
 cc_library(
     name = "loose_headers",
-    tags = ["avoid_dep"],
+    tags = [
+        "avoid_dep",
+        "nofixdeps",
+    ],
     textual_hdrs = glob(["*.h"]),
-    visibility = [
-        "//tensorflow:__subpackages__",
-    ] + LOOSE_HEADER_VISIBILITY,
+    visibility = LOOSE_HEADER_VISIBILITY,
     deps = [
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -8529,5 +8811,21 @@ tf_cc_test(
         "//tensorflow/core:test_main",
         "//tensorflow/core/platform:test_benchmark",
         "@com_google_absl//absl/strings",
+    ],
+)
+
+tf_cc_test(
+    name = "decode_proto_op_test",
+    size = "small",
+    srcs = ["decode_proto_op_test.cc"],
+    deps = [
+        ":decode_proto_op",
+        ":ops_testutil",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:ops",
+        "//tensorflow/core:protos_all_cc",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "//tensorflow/core:testlib",
     ],
 )

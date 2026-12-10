@@ -18,23 +18,63 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/algorithm/container.h"
 #include "xla/array.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/ir/mesh_and_axis.h"
 #include "xla/hlo/ir/named_sharding.h"
 #include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/ir/tile_assignment.h"
+#include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/service/spmd/spmd_partitioner_util_internal.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
+#include "xla/shuffle.h"
+#include "xla/util.h"
 
 namespace xla {
 namespace spmd {
 
 namespace {
+
+using ::testing::ElementsAre;
+
+std::set<std::vector<int64_t>> ToCanonicalSet(
+    const std::vector<std::vector<int64_t>>& groups) {
+  std::set<std::vector<int64_t>> result;
+  for (const auto& group : groups) {
+    result.insert(group);
+  }
+  return result;
+}
+
+void v2AndV3ReplicaGroupsMatch(
+    std::optional<IotaReplicaGroupList> v2_group_list,
+    std::optional<MeshAxesReplicaGroupList> v3_group_list,
+    int64_t expected_num_replica_groups,
+    int64_t expected_num_devices_per_group) {
+  EXPECT_TRUE(v2_group_list.has_value());
+  EXPECT_TRUE(v3_group_list.has_value());
+  EXPECT_EQ(v2_group_list->num_replica_groups(), expected_num_replica_groups);
+  EXPECT_EQ(v3_group_list->num_replica_groups(), expected_num_replica_groups);
+  EXPECT_EQ(v2_group_list->num_devices_per_group(),
+            expected_num_devices_per_group);
+  EXPECT_EQ(v3_group_list->num_devices_per_group(),
+            expected_num_devices_per_group);
+  EXPECT_EQ(ToCanonicalSet(v2_group_list->flattened_replica_groups()),
+            ToCanonicalSet(v3_group_list->flattened_replica_groups()));
+}
 
 TEST(SPMDPartitionerUtilTest, PartialReplicateReshardCompatibleSharding1) {
   HloSharding partial_sharding =
@@ -267,6 +307,51 @@ TEST(SPMDPartitionerUtilDeathTest, ExpandPartitionGroupListAcrossReplicas) {
       "num_partitions \\(50 vs\\. 60\\)");
 }
 
+TEST(SPMDPartitionerUtilDeathTest, GetPartitionGroupsNegativeDimensions) {
+  HloSharding sharding = HloSharding::IotaTile({2, 2});
+  HloSharding sharding_v3(
+      test_utils::FromAxisNames(Mesh({2, 2}, {"x", "y"}), {{"x"}, {"y"}}));
+
+  ASSERT_DEATH(
+      {
+        auto groups =
+            GetListOfListsPartitionGroupsForReplication(sharding, {-1});
+      },
+      "Check failed: dim >= 0");
+
+  ASSERT_DEATH(
+      { auto groups = GetIotaPartitionGroupsForReplication(sharding, {-1}); },
+      "Check failed: i >= 0");
+
+  ASSERT_DEATH(
+      {
+        auto groups =
+            GetMeshAxesPartitionGroupsForReplication(sharding_v3, {-1});
+      },
+      "Check failed: dim >= 0");
+
+  ASSERT_DEATH(
+      {
+        auto groups =
+            GetListOfListsPartitionGroupsAcrossTargetDims(sharding, {-1}, {2});
+      },
+      "Check failed: target_dim >= 0");
+
+  ASSERT_DEATH(
+      {
+        auto groups =
+            GetIotaPartitionGroupsAcrossTargetDims(sharding, {-1}, {2});
+      },
+      "Check failed: target_dim >= 0");
+
+  ASSERT_DEATH(
+      {
+        auto groups =
+            GetMeshAxesPartitionGroupsAcrossTargetDims(sharding_v3, {-1}, {2});
+      },
+      "Check failed: target_dim >= 0");
+}
+
 TEST(SPMDPartitionerUtilTest, GetMeshAxesPartitionGroupsAcrossTargetDims) {
   // V2 Sharding
   HloSharding sharding_v2 = HloSharding::IotaTile({8, 8, 16});
@@ -401,8 +486,68 @@ TEST(SPMDPartitionerUtilTest,
   EXPECT_EQ(v3_group_list->ToString(), "mesh['a'=8,'b'=4] {'b':(2)2,'a':(2)4}");
 }
 
-TEST(SPMDPartitionerUtilTest, GetMeshAxesPartitionGroupsForReplication) {
-  // V2 Sharding
+TEST(SPMDPartitionerUtilTest,
+     GetMeshAxesPartitionGroupsAcrossTargetDimsMergesAdjacentSubAxes) {
+  struct TestCase {
+    Mesh mesh;
+    std::vector<std::vector<std::string>> dim_shardings;
+    std::vector<int64_t> target_dims;
+    std::vector<int64_t> group_sizes;
+    int64_t expected_num_groups;
+    int64_t expected_devices_per_group;
+    std::string expected_str;
+  };
+  std::vector<TestCase> cases = {
+      // Adjacent sub-axes across two target dims merge into a single sub-axis.
+      {Mesh({16}, {"model"}),
+       {{"model:(1)4"}, {"model:(4)2"}},
+       {0, 1},
+       {4, 2},
+       2,
+       8,
+       "mesh['model'=16] {'model':(1)8}"},
+      // Minor sub-axis of dim 0 merges with major sub-axis of dim 1 into full
+      // axis.
+      {Mesh({4, 8}, {"a", "b"}),
+       {{"a", "b:(1)4"}, {"b:(4)2"}},
+       {0, 1},
+       {4, 2},
+       4,
+       8,
+       "mesh['a'=4,'b'=8] {'b'}"},
+      // Three contiguous sub-axes across three target dims merge into full
+      // axis.
+      {Mesh({8}, {"model"}),
+       {{"model:(1)2"}, {"model:(2)2"}, {"model:(4)2"}},
+       {0, 1, 2},
+       {2, 2, 2},
+       1,
+       8,
+       "mesh['model'=8] {'model'}"},
+      // Reversed (non-mergeable) sub-axes across target dims stay separate.
+      {Mesh({8}, {"model"}),
+       {{"model:(4)2"}, {"model:(1)4"}},
+       {0, 1},
+       {2, 4},
+       1,
+       8,
+       "mesh['model'=8] {'model':(4)2,'model':(1)4}"},
+  };
+
+  for (const TestCase& tc : cases) {
+    HloSharding sharding(test_utils::FromAxisNames(tc.mesh, tc.dim_shardings));
+    std::optional<MeshAxesReplicaGroupList> v3_group_list =
+        GetMeshAxesPartitionGroupsAcrossTargetDims(sharding, tc.target_dims,
+                                                   tc.group_sizes);
+    ASSERT_TRUE(v3_group_list.has_value());
+    EXPECT_EQ(v3_group_list->num_replica_groups(), tc.expected_num_groups);
+    EXPECT_EQ(v3_group_list->num_devices_per_group(),
+              tc.expected_devices_per_group);
+    EXPECT_EQ(v3_group_list->ToString(), tc.expected_str);
+  }
+}
+
+TEST(SPMDPartitionerUtilTest, GetMeshAxesPartitionGroupsForReplicationV2) {
   HloSharding sharding_v2 = HloSharding::IotaTile({2, 2, 2});
   std::optional<MeshAxesReplicaGroupList> v3_group_list =
       GetMeshAxesPartitionGroupsForReplication(sharding_v2, {1});
@@ -411,15 +556,85 @@ TEST(SPMDPartitionerUtilTest, GetMeshAxesPartitionGroupsForReplication) {
   EXPECT_EQ(v3_group_list->num_devices_per_group(), 2);
   EXPECT_EQ(v3_group_list->ToString(),
             "mesh['axis_0'=2,'axis_1'=2,'axis_2'=2] {'axis_1'}");
+}
 
-  // V3 Sharding
+TEST(SPMDPartitionerUtilTest, GetMeshAxesPartitionGroupsForReplicationV3) {
   HloSharding sharding_v3(test_utils::FromAxisNames(
       Mesh({2, 2, 2}, {"Q", "K", "V"}), {{"Q"}, {"K"}, {"V"}}));
-  v3_group_list = GetMeshAxesPartitionGroupsForReplication(sharding_v3, {1});
+  std::optional<MeshAxesReplicaGroupList> v3_group_list =
+      GetMeshAxesPartitionGroupsForReplication(sharding_v3, {1});
   EXPECT_TRUE(v3_group_list.has_value());
   EXPECT_EQ(v3_group_list->num_replica_groups(), 4);
   EXPECT_EQ(v3_group_list->num_devices_per_group(), 2);
   EXPECT_EQ(v3_group_list->ToString(), "mesh['Q'=2,'K'=2,'V'=2] {'K'}");
+}
+
+TEST(SPMDPartitionerUtilTest,
+     GetMeshAxesPartitionGroupsForReplicationV1Identity) {
+  Array<int64_t> tile_array_v1({2, 2, 2});
+  tile_array_v1(0, 0, 0) = 0;
+  tile_array_v1(0, 0, 1) = 1;
+  tile_array_v1(0, 1, 0) = 2;
+  tile_array_v1(0, 1, 1) = 3;
+  tile_array_v1(1, 0, 0) = 4;
+  tile_array_v1(1, 0, 1) = 5;
+  tile_array_v1(1, 1, 0) = 6;
+  tile_array_v1(1, 1, 1) = 7;
+  HloSharding sharding_v1 = HloSharding::Tile(tile_array_v1);
+  EXPECT_FALSE(sharding_v1.tile_assignment().iota().has_value());
+  std::optional<MeshAxesReplicaGroupList> v3_group_list =
+      GetMeshAxesPartitionGroupsForReplication(sharding_v1, {1});
+  EXPECT_TRUE(v3_group_list.has_value());
+  EXPECT_EQ(v3_group_list->num_replica_groups(), 4);
+  EXPECT_EQ(v3_group_list->num_devices_per_group(), 2);
+  EXPECT_EQ(v3_group_list->ToString(),
+            "mesh['axis_0'=2,'axis_1'=2,'axis_2'=2] {'axis_1'}");
+}
+
+TEST(SPMDPartitionerUtilTest,
+     GetMeshAxesPartitionGroupsForReplicationV1Transposed) {
+  Array<int64_t> tile_array_v1_transposed({2, 2});
+  tile_array_v1_transposed(0, 0) = 0;
+  tile_array_v1_transposed(0, 1) = 2;
+  tile_array_v1_transposed(1, 0) = 1;
+  tile_array_v1_transposed(1, 1) = 3;
+  HloSharding sharding_v1_transposed =
+      HloSharding::Tile(tile_array_v1_transposed);
+  EXPECT_FALSE(sharding_v1_transposed.tile_assignment().iota().has_value());
+  std::optional<MeshAxesReplicaGroupList> v3_group_list =
+      GetMeshAxesPartitionGroupsForReplication(sharding_v1_transposed, {0});
+  EXPECT_TRUE(v3_group_list.has_value());
+  EXPECT_EQ(v3_group_list->ToString(),
+            "mesh['axis_0'=2,'axis_1'=2] {'axis_1'}");
+}
+
+TEST(SPMDPartitionerUtilTest, GetMeshAxesPartitionGroupsForReplicationComplex) {
+  // V2 Sharding with non-trivial reshape and transpose:
+  // - Original mesh: [7, 10, 3]
+  // - Transpose perm: (2, 1, 0) -> transposed mesh shape: [3, 10, 7]
+  // - Reshape to sharding dims: [6, 35]
+  //   - Dim 0 (size 6) is sharded over transposed axis 0 (size 3) and part of
+  //     transposed axis 1 (size 2, split from 10).
+  //   - Dim 1 (size 35) is sharded over the rest of transposed axis 1 (size 5,
+  //     split from 10) and transposed axis 2 (size 7).
+  //
+  // In V3 canonicalization:
+  // - The mesh is [7, 10, 3] with axis_0=7, axis_1=10, axis_2=3, but split to
+  // and equivalent mesh [7, 2, 5, 3] with axis_0=7, axis_1=2, axis_2=5,
+  // axis_3=3.
+  // - Dim 0 is sharded over axis_3 (size 3) and axis_1 (size 2).
+  // - Dim 1 is sharded over axis_2 (size 5) and axis_0 (size 7).
+  //
+  // Replicating Dim 0 should replicate across its sharding axes: {axis_3,
+  // axis_1}.
+  HloSharding sharding_complex =
+      HloSharding::IotaTile({6, 35}, {7, 10, 3}, {2, 1, 0});
+  std::optional<MeshAxesReplicaGroupList> v3_group_list =
+      GetMeshAxesPartitionGroupsForReplication(sharding_complex, {0});
+  EXPECT_TRUE(v3_group_list.has_value());
+  EXPECT_EQ(
+      v3_group_list->ToString(),
+      "mesh['axis_0'=7,'axis_1'=2,'axis_2'=5,'axis_3'=3] {'axis_3','axis_1'}");
 }
 
 TEST(SPMDPartitionerUtilTest,
@@ -497,24 +712,6 @@ TEST(SPMDPartitionerUtilDeathTest, V3PartitionGroupsFailForInvalidInputs) {
 
 TEST(SPMDPartitionerUtilTest,
      ValidateEqualityOfV2AndV3ReplicaGroupsAcrossTargetDims) {
-  auto v2AndV3ReplicaGroupsMatch =
-      [](std::optional<IotaReplicaGroupList> v2_group_list,
-         std::optional<MeshAxesReplicaGroupList> v3_group_list,
-         int64_t expected_num_replica_groups,
-         int64_t expected_num_devices_per_group) {
-        EXPECT_TRUE(v2_group_list.has_value());
-        EXPECT_TRUE(v3_group_list.has_value());
-        EXPECT_EQ(v2_group_list->num_replica_groups(),
-                  expected_num_replica_groups);
-        EXPECT_EQ(v3_group_list->num_replica_groups(),
-                  expected_num_replica_groups);
-        EXPECT_EQ(v2_group_list->num_devices_per_group(),
-                  expected_num_devices_per_group);
-        EXPECT_EQ(v3_group_list->num_devices_per_group(),
-                  expected_num_devices_per_group);
-        EXPECT_EQ(v2_group_list->flattened_replica_groups(),
-                  v3_group_list->flattened_replica_groups());
-      };
   {
     HloSharding sharding = HloSharding::IotaTile({32, 32});
     std::optional<IotaReplicaGroupList> v2_group_list =
@@ -576,24 +773,6 @@ TEST(SPMDPartitionerUtilTest,
 
 TEST(SPMDPartitionerUtilTest,
      ValidateEqualityOfV2AndV3PartitionGroupsForReplication) {
-  auto v2AndV3ReplicaGroupsMatch =
-      [](std::optional<IotaReplicaGroupList> v2_group_list,
-         std::optional<MeshAxesReplicaGroupList> v3_group_list,
-         int64_t expected_num_replica_groups,
-         int64_t expected_num_devices_per_group) {
-        EXPECT_TRUE(v2_group_list.has_value());
-        EXPECT_TRUE(v3_group_list.has_value());
-        EXPECT_EQ(v2_group_list->num_replica_groups(),
-                  expected_num_replica_groups);
-        EXPECT_EQ(v3_group_list->num_replica_groups(),
-                  expected_num_replica_groups);
-        EXPECT_EQ(v2_group_list->num_devices_per_group(),
-                  expected_num_devices_per_group);
-        EXPECT_EQ(v3_group_list->num_devices_per_group(),
-                  expected_num_devices_per_group);
-        EXPECT_EQ(v2_group_list->flattened_replica_groups(),
-                  v3_group_list->flattened_replica_groups());
-      };
   {
     HloSharding sharding = HloSharding::IotaTile({32, 32});
     std::optional<IotaReplicaGroupList> v2_group_list =
@@ -737,9 +916,9 @@ TEST(SPMDPartitionerUtilTest, CanonicalizeShardingV1NonIota) {
   // Create a V1 sharding with non-iota order.
   Array<int64_t> device_assignment({2, 2});
   device_assignment(0, 0) = 0;
-  device_assignment(0, 1) = 2;
+  device_assignment(0, 1) = 3;
   device_assignment(1, 0) = 1;
-  device_assignment(1, 1) = 3;
+  device_assignment(1, 1) = 2;
   HloSharding sharding = HloSharding::Tile(device_assignment);
 
   // Non-iota shardings are also translated using the physical device order.
@@ -747,7 +926,7 @@ TEST(SPMDPartitionerUtilTest, CanonicalizeShardingV1NonIota) {
 
   EXPECT_TRUE(canonicalized.UseNamedShardingLeaf());
   EXPECT_EQ(canonicalized.named_sharding().ToString(),
-            "{mesh['axis_0'=2,'axis_1'=2], device_ids=(0,2,1,3), [{'axis_0'}, "
+            "{mesh['axis_0'=2,'axis_1'=2], device_ids=(0,3,1,2), [{'axis_0'}, "
             "{'axis_1'}]}");
 }
 
@@ -862,6 +1041,230 @@ INSTANTIATE_TEST_SUITE_P(
             HloSharding::SingleDevice(1), false}),
     [](const testing::TestParamInfo<CanReshardWithCollectivePermuteTestCase>&
            info) { return info.param.name; });
+
+TEST(SPMDPartitionerUtilTest, AlignGroupsWithIfCompatibleIgnoreGroupOrder) {
+  // Reference groups along dim 1: [[0, 4, 1, 5], [2, 6, 3, 7]].
+  HloSharding ref_sharding =
+      HloSharding::PartialTile(TileAssignment({2, 2, 2}, {2, 2, 2}, {2, 1, 0}));
+  auto ref_grouped = hlo_sharding_util::GroupShardingOnDims(ref_sharding, {1});
+
+  // Same groups in reversed group order with uniform within group permutation
+  // [0, 2, 1, 3]: groups [[2, 3, 6, 7], [0, 1, 4, 5]].
+  Array<int64_t> reversed_groups_tiles({4, 2});
+  reversed_groups_tiles.SetValues({2, 0, 3, 1, 6, 4, 7, 5});
+  auto src_grouped = hlo_sharding_util::GroupShardingOnDims(
+      HloSharding::Tile(reversed_groups_tiles), {1});
+
+  EXPECT_FALSE(AlignGroupsWithIfCompatible(src_grouped, ref_grouped,
+                                           /*ignore_group_order=*/false)
+                   .has_value());
+  auto aligned = AlignGroupsWithIfCompatible(src_grouped, ref_grouped,
+                                             /*ignore_group_order=*/true);
+  ASSERT_TRUE(aligned.has_value());
+  Array<int64_t> expected_inner({4, 1});
+  expected_inner.SetValues({0, 2, 1, 3});
+  EXPECT_EQ(aligned->sharding, HloSharding::Tile(expected_inner));
+
+  // Inconsistent within group permutation across groups: [[0, 2], [1, 3]] vs
+  // [[0, 2], [3, 1]] must return nullopt even with ignore_group_order=true.
+  Array<int64_t> ref_non_uniform({2, 2});
+  ref_non_uniform.SetValues({0, 3, 2, 1});
+  auto ref_nu_grouped = hlo_sharding_util::GroupShardingOnDims(
+      HloSharding::Tile(ref_non_uniform), {1});
+  Array<int64_t> src_non_uniform({2, 2});
+  src_non_uniform.SetValues({0, 1, 2, 3});
+  auto src_nu_grouped = hlo_sharding_util::GroupShardingOnDims(
+      HloSharding::Tile(src_non_uniform), {1});
+  EXPECT_FALSE(AlignGroupsWithIfCompatible(src_nu_grouped, ref_nu_grouped,
+                                           /*ignore_group_order=*/true)
+                   .has_value());
+}
+
+TEST(SPMDPartitionerUtilTest, FindRotateRightPatternOnShuffleRotate) {
+  HloComputation::Builder builder("test");
+  Shape shape = ShapeUtil::MakeShape(F32, {10, 20});
+  HloInstruction* param =
+      builder.AddInstruction(HloInstruction::CreateParameter(0, shape, "p0"));
+  HloInstruction* shuffle = builder.AddInstruction(
+      HloInstruction::CreateShuffle(shape, param, /*dimensions=*/{0, 1},
+                                    shuffle::Rotate(/*shifts=*/{2, 5})));
+  shuffle->set_sharding(HloSharding::IotaTile({1, 2}));
+  std::unique_ptr<HloComputation> computation = builder.Build();
+  shuffle = computation->root_instruction();
+
+  std::optional<RotateRightPatternMatch> match =
+      FindRotateRightPattern(shuffle);
+
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ(match->dim, 1);
+  EXPECT_EQ(match->amount, 15);
+  EXPECT_EQ(match->rotate_dim_idx, 1);
+}
+
+TEST(SPMDPartitionerUtilTest, FindRotateRightPatternOnConcat) {
+  HloComputation::Builder builder("test");
+  Shape shape = ShapeUtil::MakeShape(F32, {12});
+  HloInstruction* param =
+      builder.AddInstruction(HloInstruction::CreateParameter(0, shape, "p0"));
+  param->set_sharding(HloSharding::IotaTile({4}));
+  Shape slice_lhs_shape = ShapeUtil::MakeShape(F32, {2});
+  HloInstruction* slice_lhs = builder.AddInstruction(
+      HloInstruction::CreateSlice(slice_lhs_shape, param, {10}, {12}, {1}));
+  Shape slice_rhs_shape = ShapeUtil::MakeShape(F32, {10});
+  HloInstruction* slice_rhs = builder.AddInstruction(
+      HloInstruction::CreateSlice(slice_rhs_shape, param, {0}, {10}, {1}));
+  HloInstruction* concat = builder.AddInstruction(
+      HloInstruction::CreateConcatenate(shape, {slice_lhs, slice_rhs}, 0));
+  concat->set_sharding(HloSharding::IotaTile({4}));
+  std::unique_ptr<HloComputation> computation = builder.Build();
+  concat = computation->root_instruction();
+
+  std::optional<RotateRightPatternMatch> match = FindRotateRightPattern(concat);
+
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ(match->dim, 0);
+  EXPECT_EQ(match->amount, 2);
+  EXPECT_EQ(match->rotate_dim_idx, -1);
+}
+
+TEST(SPMDPartitionerUtilTest, FindRotateRightPatternOnUnshardedConcatDim) {
+  HloComputation::Builder builder("test");
+  Shape shape = ShapeUtil::MakeShape(F32, {12, 4});
+  // Sharded on dimension 1 only, so the concat dimension 0 is unsharded.
+  HloSharding sharding = HloSharding::IotaTile({1, 2});
+  HloInstruction* param =
+      builder.AddInstruction(HloInstruction::CreateParameter(0, shape, "p0"));
+  param->set_sharding(sharding);
+  Shape slice_lhs_shape = ShapeUtil::MakeShape(F32, {2, 4});
+  HloInstruction* slice_lhs =
+      builder.AddInstruction(HloInstruction::CreateSlice(
+          slice_lhs_shape, param, {10, 0}, {12, 4}, {1, 1}));
+  Shape slice_rhs_shape = ShapeUtil::MakeShape(F32, {10, 4});
+  HloInstruction* slice_rhs =
+      builder.AddInstruction(HloInstruction::CreateSlice(
+          slice_rhs_shape, param, {0, 0}, {10, 4}, {1, 1}));
+  HloInstruction* concat = builder.AddInstruction(
+      HloInstruction::CreateConcatenate(shape, {slice_lhs, slice_rhs}, 0));
+  concat->set_sharding(sharding);
+  std::unique_ptr<HloComputation> computation = builder.Build();
+  concat = computation->root_instruction();
+
+  std::optional<RotateRightPatternMatch> match = FindRotateRightPattern(concat);
+
+  // The rotation is local to each shard, so no collective is needed.
+  EXPECT_FALSE(match.has_value());
+}
+
+TEST(SPMDPartitionerUtilTest, PopRotateDimension) {
+  HloComputation::Builder builder("test");
+  Shape shape = ShapeUtil::MakeShape(F32, {10, 20});
+  HloInstruction* param =
+      builder.AddInstruction(HloInstruction::CreateParameter(0, shape, "p0"));
+  HloInstruction* shuffle = builder.AddInstruction(
+      HloInstruction::CreateShuffle(shape, param, /*dimensions=*/{0, 1},
+                                    shuffle::Rotate(/*shifts=*/{2, 5})));
+  std::unique_ptr<HloComputation> computation = builder.Build();
+  shuffle = computation->root_instruction();
+
+  ASSERT_OK_AND_ASSIGN(HloInstruction * rem_shuffle,
+                       PopRotateDimension(shuffle, /*rotate_dim_idx=*/1));
+
+  EXPECT_EQ(rem_shuffle, shuffle);
+  auto* rem_shuffle_inst = Cast<HloShuffleInstruction>(rem_shuffle);
+  ASSERT_EQ(rem_shuffle_inst->dimensions().size(), 1);
+  EXPECT_EQ(rem_shuffle_inst->dimensions()[0], 0);
+  EXPECT_EQ(rem_shuffle_inst->rotate().shifts(0), 2);
+
+  ASSERT_OK_AND_ASSIGN(HloInstruction * final_inst,
+                       PopRotateDimension(rem_shuffle, /*rotate_dim_idx=*/0));
+
+  EXPECT_EQ(final_inst, param);
+}
+
+TEST(SPMDPartitionerUtilTest, PopRotateDimensionMixedAndAllSharded) {
+  HloComputation::Builder builder("test");
+  Shape shape = ShapeUtil::MakeShape(F32, {8, 12, 16});
+  HloInstruction* param =
+      builder.AddInstruction(HloInstruction::CreateParameter(0, shape, "p0"));
+  HloInstruction* shuffle = builder.AddInstruction(
+      HloInstruction::CreateShuffle(shape, param, /*dimensions=*/{0, 1, 2},
+                                    shuffle::Rotate(/*shifts=*/{1, 2, 3})));
+  std::unique_ptr<HloComputation> computation = builder.Build();
+  shuffle = computation->root_instruction();
+
+  // 1. Pop sharded dimension 1 (`rotate_dim_idx = 1`). Replicated dims 0 and 2
+  // stay in the shuffle instruction.
+  ASSERT_OK_AND_ASSIGN(HloInstruction * rem_shuffle,
+                       PopRotateDimension(shuffle, /*rotate_dim_idx=*/1));
+
+  EXPECT_EQ(rem_shuffle, shuffle);
+  auto* rem_inst = Cast<HloShuffleInstruction>(rem_shuffle);
+  ASSERT_EQ(rem_inst->dimensions().size(), 2);
+  EXPECT_EQ(rem_inst->dimensions()[0], 0);
+  EXPECT_EQ(rem_inst->dimensions()[1], 2);
+  EXPECT_EQ(rem_inst->rotate().shifts(0), 1);
+  EXPECT_EQ(rem_inst->rotate().shifts(1), 3);
+
+  // 2. If all remaining dimensions (0 and 2) are subsequently popped, the
+  // shuffle instruction is completely replaced by its operand.
+  ASSERT_OK_AND_ASSIGN(rem_shuffle,
+                       PopRotateDimension(rem_shuffle, /*rotate_dim_idx=*/1));
+  ASSERT_OK_AND_ASSIGN(HloInstruction * final_inst,
+                       PopRotateDimension(rem_shuffle, /*rotate_dim_idx=*/0));
+
+  EXPECT_EQ(final_inst, param);
+}
+
+TEST(SPMDPartitionerUtilTest, FindRotateRightPatternMissingOrNonTiledSharding) {
+  HloComputation::Builder builder("test");
+  Shape shape = ShapeUtil::MakeShape(F32, {10, 20});
+  HloInstruction* param =
+      builder.AddInstruction(HloInstruction::CreateParameter(0, shape, "p0"));
+  HloInstruction* shuffle =
+      builder.AddInstruction(HloInstruction::CreateShuffle(
+          shape, param, /*dimensions=*/{0}, shuffle::Rotate(/*shifts=*/{2})));
+  std::unique_ptr<HloComputation> computation = builder.Build();
+  shuffle = computation->root_instruction();
+
+  // No sharding.
+  EXPECT_FALSE(FindRotateRightPattern(shuffle).has_value());
+
+  // Non-tiled shardings (replicated, single device, manual).
+  shuffle->set_sharding(HloSharding::Replicate());
+  EXPECT_FALSE(FindRotateRightPattern(shuffle).has_value());
+  shuffle->set_sharding(HloSharding::SingleDevice(0));
+  EXPECT_FALSE(FindRotateRightPattern(shuffle).has_value());
+  shuffle->set_sharding(HloSharding::Manual());
+  EXPECT_FALSE(FindRotateRightPattern(shuffle).has_value());
+
+  // Replicated operand feeding sharded shuffle should rotate locally instead.
+  param->set_sharding(HloSharding::Replicate());
+  shuffle->set_sharding(HloSharding::IotaTile({2, 1}));
+  EXPECT_FALSE(FindRotateRightPattern(shuffle).has_value());
+}
+
+TEST(SPMDPartitionerUtilTest, PopRotateDimensionRelaysControlDependencies) {
+  HloComputation::Builder builder("test");
+  Shape shape = ShapeUtil::MakeShape(F32, {10});
+  HloInstruction* p0 =
+      builder.AddInstruction(HloInstruction::CreateParameter(0, shape, "p0"));
+  HloInstruction* p1 =
+      builder.AddInstruction(HloInstruction::CreateParameter(1, shape, "p1"));
+  HloInstruction* shuffle =
+      builder.AddInstruction(HloInstruction::CreateShuffle(
+          shape, p0, /*dimensions=*/{0}, shuffle::Rotate(/*shifts=*/{2})));
+  HloInstruction* neg = builder.AddInstruction(
+      HloInstruction::CreateUnary(shape, HloOpcode::kNegate, shuffle));
+  ASSERT_OK(p1->AddControlDependencyTo(shuffle));
+  ASSERT_OK(shuffle->AddControlDependencyTo(neg));
+  std::unique_ptr<HloComputation> computation = builder.Build();
+
+  ASSERT_OK_AND_ASSIGN(HloInstruction * result,
+                       PopRotateDimension(shuffle, /*rotate_dim_idx=*/0));
+  EXPECT_EQ(result, p0);
+  EXPECT_THAT(p0->control_predecessors(), ElementsAre(p1));
+  EXPECT_THAT(p0->control_successors(), ElementsAre(neg));
+}
 
 }  // namespace
 }  // namespace spmd

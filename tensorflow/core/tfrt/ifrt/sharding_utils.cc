@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 // Enable definition of Eigen::ThreadPoolDevice instead of just declaration.
 #include "absl/container/inlined_vector.h"
+#include "xla/pjrt/pjrt_client.h"
 #define EIGEN_USE_THREADS
 
 #include <algorithm>
@@ -34,6 +35,7 @@ limitations under the License.
 #include "tensorflow/compiler/tf2xla/shape_util.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/python/ifrt/array.h"
+#include "xla/python/ifrt/cleanup.h"
 #include "xla/python/ifrt/client.h"
 #include "xla/python/ifrt/device.h"
 #include "xla/python/ifrt/device_list.h"
@@ -45,6 +47,7 @@ limitations under the License.
 #include "xla/python/ifrt/rtti.h"
 #include "xla/python/ifrt/shape.h"
 #include "xla/python/ifrt/sharding.h"
+#include "xla/python/pjrt_ifrt/pjrt_array.h"
 #include "xla/python/pjrt_ifrt/xla_sharding.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -181,19 +184,19 @@ SplitAndCreateArraysFromHostBuffer(
       auto single_device_sharding = xla::ifrt::SingleDeviceSharding::Create(
           *device_iter, xla::ifrt::MemoryKind());
 
-      TF_ASSIGN_OR_RETURN(auto array,
-                          ifrt_client.MakeArrayFromHostBuffer(
-                              tensor.data(), dtype,
-                              xla::ifrt::Shape(tensor.shape().dim_sizes()),
-                              GetByteStrides(tensor_data_type, tensor.shape()),
-                              std::move(single_device_sharding), layout,
-                              xla::ifrt::Client::HostBufferSemantics::
-                                  kImmutableUntilTransferCompletes,
-                              [tensor, slice_idx]() {
-                                // Keep tensor alive
-                                VLOG(2) << "Done with host buffer for slice "
-                                        << slice_idx << " at " << tensor.data();
-                              }));
+      TF_ASSIGN_OR_RETURN(
+          auto array, ifrt_client.MakeArrayFromHostBuffer(
+                          tensor.data(), dtype,
+                          xla::ifrt::Shape(tensor.shape().dim_sizes()),
+                          GetByteStrides(tensor_data_type, tensor.shape()),
+                          std::move(single_device_sharding), layout,
+                          xla::ifrt::Client::HostBufferSemantics::
+                              kImmutableUntilTransferCompletes,
+                          xla::ifrt::MakeSharedCleanup([tensor, slice_idx]() {
+                            // Keep tensor alive
+                            VLOG(2) << "Done with host buffer for slice "
+                                    << slice_idx << " at " << tensor.data();
+                          })));
       arrays.push_back(std::move(array));
       device_iter++;
     }
@@ -263,6 +266,24 @@ absl::StatusOr<tensorflow::Tensor> MakeTensorFromDisassembledTensors(
   }
 
   return output_tensor;
+}
+
+absl::StatusOr<std::optional<tensorflow::TensorShape>> GetLogicalShapeIfDynamic(
+    xla::ifrt::Array* array) {
+  auto* pjrt_arr =
+      xla::ifrt::dyn_cast_or_null<xla::ifrt::PjRtCompatibleArray>(array);
+  if (pjrt_arr != nullptr) {
+    xla::PjRtBuffer* pjrt_buffer = pjrt_arr->pjrt_buffers().front().get();
+    if (pjrt_buffer->has_dynamic_dimensions()) {
+      TF_ASSIGN_OR_RETURN(std::vector<int64_t> logical_dims,
+                          pjrt_buffer->logical_dimensions());
+      tensorflow::TensorShape tensor_shape;
+      TF_RETURN_IF_ERROR(tensorflow::TensorShape::BuildTensorShape(
+          logical_dims, &tensor_shape));
+      return tensor_shape;
+    }
+  }
+  return std::nullopt;
 }
 
 absl::StatusOr<int> VerifyIndexDomainsAndGetReplicas(
@@ -348,11 +369,11 @@ absl::StatusOr<xla::ifrt::ArrayRef> CreateArrayFromHostTensorForSingleDevice(
       GetByteStrides(tensor.dtype(), tensor.shape()),
       std::move(single_device_sharding), xla_input_layout,
       xla::ifrt::Client::HostBufferSemantics::kImmutableUntilTransferCompletes,
-      [tensor]() {
+      xla::ifrt::MakeSharedCleanup([tensor]() {
         // Keep tensor alive
         VLOG(2) << "Done with single device host buffer for slice " << " at "
                 << tensor.data();
-      });
+      }));
 }
 
 absl::StatusOr<xla::ifrt::ArrayRef> MakeAssembledArrayFromHostBuffer(
@@ -487,10 +508,16 @@ absl::StatusOr<tsl::Future<tensorflow::Tensor>> MakeTensorFromArrayHelper(
                         input_array.FullyReplicatedShard(
                             xla::ifrt::ArrayCopySemantics::kDonateInput));
 
-    if (fully_replicated_array->shape() != ToIfrtShape(tensor_shape)) {
+    if (fully_replicated_array->shape() != input_array.shape()) {
       return absl::InternalError(absl::StrCat(
-          "Not fully replicated output. Expected ", tensor_shape.DebugString(),
+          "Not fully replicated output. Expected ", input_array.shape(),
           " but got ", fully_replicated_array->shape()));
+    }
+
+    TF_ASSIGN_OR_RETURN(auto dynamic_shape,
+                        GetLogicalShapeIfDynamic(fully_replicated_array.get()));
+    if (dynamic_shape.has_value()) {
+      tensor_shape = *dynamic_shape;
     }
 
     tensorflow::Tensor output_tensor(data_type, tensor_shape);
@@ -517,6 +544,13 @@ absl::StatusOr<tsl::Future<tensorflow::Tensor>> MakeTensorFromArrayHelper(
             xla::ifrt::SingleDeviceShardSemantics::kAddressableShards));
 
     int64_t device_id = hlo_sharding.GetUniqueDevice();
+
+    TF_ASSIGN_OR_RETURN(
+        auto dynamic_shape,
+        GetLogicalShapeIfDynamic(disassembled_array[device_id].get()));
+    if (dynamic_shape.has_value()) {
+      tensor_shape = *dynamic_shape;
+    }
 
     tensorflow::Tensor output_tensor(data_type, tensor_shape);
     disassembled_array[device_id]
@@ -605,13 +639,21 @@ absl::StatusOr<tsl::Future<tensorflow::Tensor>> MakeTensorFromArrayHelper(
   input_tensors.reserve(index_domain_device_arrays.size());
   arrays_copy_status.reserve(index_domain_device_arrays.size());
   for (const auto& [index_domain, array] : index_domain_device_arrays) {
-    tensorflow::TensorShape tensor_shape = ToTensorShape(index_domain.shape());
+    tensorflow::TensorShape sub_tensor_shape;
+    TF_ASSIGN_OR_RETURN(auto dynamic_shape,
+                        GetLogicalShapeIfDynamic(array.get()));
+    if (dynamic_shape.has_value()) {
+      sub_tensor_shape = *dynamic_shape;
+    } else {
+      sub_tensor_shape = ToTensorShape(index_domain.shape());
+    }
+
     TF_ASSIGN_OR_RETURN(tensorflow::DataType dtype,
                         ToTensorDataType(array->dtype()));
-    tensorflow::Tensor tensor(dtype, tensor_shape);
+    tensorflow::Tensor tensor(dtype, sub_tensor_shape);
     input_tensors.push_back(tensor);
     tsl::Future<> copy_status = array->CopyToHostBuffer(
-        tensor.data(), GetByteStrides(dtype, tensor_shape),
+        tensor.data(), GetByteStrides(dtype, sub_tensor_shape),
         xla::ifrt::ArrayCopySemantics::kAlwaysCopy);
     copy_status.OnReady([tensor](absl::Status status) {
       VLOG(1) << "Copy of tensor " << tensor.data() << " done with status "
@@ -732,8 +774,7 @@ absl::StatusOr<xla::ifrt::ArrayRef> MakeArrayFromTensor(
         std::move(sharding), /*layout=*/xla_input_layout,
         xla::ifrt::Client::HostBufferSemantics::
             kImmutableUntilTransferCompletes,
-        [input_tensor]() {  // keep tensor alive
-        });
+        std::make_shared<tensorflow::Tensor>(input_tensor));
   }
 
   return MakeAssembledArrayFromHostBuffer(ifrt_client, input_tensor,

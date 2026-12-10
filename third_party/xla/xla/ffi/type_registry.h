@@ -25,10 +25,10 @@ limitations under the License.
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/tsl/lib/gtl/int_type.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/util/safe_reinterpret_cast.h"
@@ -96,11 +96,7 @@ class TypeRegistry {
     using Deserializer =
         absl::StatusOr<std::unique_ptr<void, Deleter>> (*)(absl::string_view);
 
-    bool operator==(const TypeInfo& other) const {
-      return deleter == other.deleter && serializer == other.serializer &&
-             deserializer == other.deserializer;
-    }
-    bool operator!=(const TypeInfo& other) const { return !(*this == other); }
+    bool operator==(const TypeInfo& other) const = default;
 
     Deleter deleter = nullptr;
     Serializer serializer = nullptr;

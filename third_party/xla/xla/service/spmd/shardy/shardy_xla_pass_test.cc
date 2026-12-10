@@ -15,25 +15,62 @@ limitations under the License.
 
 #include "xla/service/spmd/shardy/shardy_xla_pass.h"
 
+#include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
+#include "shardy/dialect/sdy/transforms/common/partitioner_stage.h"
+#include "shardy/dialect/sdy/transforms/common/propagation_options.h"
+#include "xla/array.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_print_options.h"
+#include "xla/hlo/ir/hlo_sharding.h"
+#include "xla/hlo/ir/mesh_and_axis.h"
+#include "xla/hlo/ir/named_sharding.h"
+#include "xla/hlo/ir/tile_assignment.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/hlo/utils/hlo_matchers.h"
+#include "xla/layout.h"
+#include "xla/layout_util.h"
+#include "xla/pjrt/c/pjrt_c_api_custom_partitioner_extension.h"
+#include "xla/python/custom_partition_callback.h"
+#include "xla/python/inspect_sharding.h"
 #include "xla/service/computation_layout.h"
+#include "xla/service/custom_call_sharding_helper.h"
+#include "xla/service/spmd/sharding_format_picker.h"
 #include "xla/service/spmd/shardy/constants.h"
 #include "xla/shape.h"
-#include "xla/tsl/platform/statusor.h"
+#include "xla/shape_util.h"
+#include "xla/tsl/platform/env.h"
+#include "xla/tsl/testing/temporary_directory.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/platform/path.h"
 
 namespace op = xla::testing::opcode_matchers;
 
@@ -42,38 +79,93 @@ namespace sdy {
 
 namespace {
 
-using ShardyXLATest = HloHardwareIndependentTestBase;
+using ::absl_testing::IsOk;
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
+using ::testing::IsEmpty;
+using ::testing::Not;
+using ::testing::UnitTest;
+using ::testing::ValuesIn;
 
-void runShardy(VerifiedHloModule* module, bool stablehloImport,
-               bool runSdyShardingPropagation = true,
-               bool expectChanged = true) {
-  // TODO (b/512424980): Parameterize ShardyXLA tests with HloShardingV3
-  module->mutable_config()
-      .mutable_debug_options()
-      .set_xla_enable_hlo_sharding_v3(false);
-  if (stablehloImport) {
-    module->add_frontend_attribute(std::string(xla::sdy::kImportMhloShardings),
-                                   "t");
+class ShardyXLATestBase : public HloHardwareIndependentTestBase {
+ protected:
+  void runShardyBase(
+      VerifiedHloModule* module, bool stablehloImport, bool enableV3,
+      xla::test_only::ShardingFormatPicker::ShardingType formatType,
+      bool runSdyShardingPropagation = true, bool expectChanged = true,
+      mlir::sdy::PropagationOptions propagationOptions = {}) {
+    module->mutable_config()
+        .mutable_debug_options()
+        .set_xla_enable_hlo_sharding_v3(enableV3);
+    if (stablehloImport) {
+      module->add_frontend_attribute(
+          std::string(xla::sdy::kImportMhloShardings), "t");
+    }
+    xla::test_only::ShardingFormatPicker formatPicker(formatType);
+    ASSERT_OK_AND_ASSIGN(bool formatChanged, formatPicker.Run(module));
+    (void)formatChanged;
+    ASSERT_OK_AND_ASSIGN(
+        bool changed,
+        ShardyXLA(runSdyShardingPropagation, propagationOptions).Run(module));
+    EXPECT_EQ(changed, expectChanged);
   }
-  TF_ASSERT_OK_AND_ASSIGN(bool changed,
-                          ShardyXLA(runSdyShardingPropagation).Run(module));
-  EXPECT_EQ(changed, expectChanged);
-}
+};
 
-void runShardyWithStablehloImport(VerifiedHloModule* module,
-                                  bool runSdyShardingPropagation = true,
-                                  bool expectChanged = true) {
-  runShardy(module, /*stablehloImport=*/true, runSdyShardingPropagation,
-            expectChanged);
-}
+class ShardyXLATestV2Only : public ShardyXLATestBase {
+ protected:
+  void runShardy(VerifiedHloModule* module, bool stablehloImport,
+                 bool runSdyShardingPropagation = true,
+                 bool expectChanged = true) {
+    runShardyBase(
+        module, stablehloImport, /*enableV3=*/false,
+        xla::test_only::ShardingFormatPicker::ShardingType::kBestEffortV2,
+        runSdyShardingPropagation, expectChanged);
+  }
 
-void runShardyWithSdyImport(VerifiedHloModule* module) {
-  runShardy(module, /*stablehloImport=*/false);
-}
+  void runShardyWithStablehloImport(VerifiedHloModule* module,
+                                    bool runSdyShardingPropagation = true,
+                                    bool expectChanged = true) {
+    runShardy(module, /*stablehloImport=*/true, runSdyShardingPropagation,
+              expectChanged);
+  }
 
-}  // namespace
+  void runShardyWithSdyImport(VerifiedHloModule* module) {
+    runShardy(module, /*stablehloImport=*/false);
+  }
+};
 
-TEST_F(ShardyXLATest, AllowSpmdShardingPropagationParametersOutputRespected) {
+class ShardyXLATest : public ShardyXLATestBase,
+                      public ::testing::WithParamInterface<
+                          xla::test_only::ShardingFormatPicker::ShardingType> {
+ protected:
+  void runShardy(VerifiedHloModule* module, bool stablehloImport,
+                 bool runSdyShardingPropagation = true,
+                 bool expectChanged = true,
+                 mlir::sdy::PropagationOptions propagationOptions = {}) {
+    bool enableV3 = GetParam() ==
+                    xla::test_only::ShardingFormatPicker::ShardingType::kNamed;
+    runShardyBase(module, stablehloImport, enableV3, GetParam(),
+                  runSdyShardingPropagation, expectChanged, propagationOptions);
+  }
+
+  void runShardyWithStablehloImport(
+      VerifiedHloModule* module, bool runSdyShardingPropagation = true,
+      bool expectChanged = true,
+      mlir::sdy::PropagationOptions propagationOptions = {}) {
+    runShardy(module, /*stablehloImport=*/true, runSdyShardingPropagation,
+              expectChanged, propagationOptions);
+  }
+
+  void runShardyWithSdyImport(VerifiedHloModule* module) {
+    runShardy(module, /*stablehloImport=*/false);
+  }
+};
+
+// NOLINTBEGIN(misc-override-with-different-visibility)
+
+TEST_F(ShardyXLATestV2Only,
+       AllowSpmdShardingPropagationParametersOutputRespected) {
   const char* const hloString = R"(
     HloModule module, allow_spmd_sharding_propagation_to_parameters={false,true}, allow_spmd_sharding_propagation_to_output={true}
     ENTRY %conv {
@@ -84,8 +176,8 @@ TEST_F(ShardyXLATest, AllowSpmdShardingPropagationParametersOutputRespected) {
         lhs_contracting_dims={2}, rhs_contracting_dims={2}, sharding={devices=[2,2,2]<=[8]}
       ROOT %tuple = (f32[8,256,128]) tuple(%dot)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_THAT(module->entry_computation()->parameter_instruction(0),
@@ -94,14 +186,13 @@ TEST_F(ShardyXLATest, AllowSpmdShardingPropagationParametersOutputRespected) {
       module->entry_computation()->parameter_instruction(1),
       op::Sharding(
           "{devices=[2,2,1,2]<=[2,2,2]T(0,2,1) last_tile_dim_replicate}"));
-
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               op::Sharding("{devices=[2,2,2]<=[8]}"));
 }
 
 namespace {
 
-TEST_F(ShardyXLATest, SdyReduceScatterManualComputationExport) {
+TEST_P(ShardyXLATest, SdyReduceScatterManualComputationExport) {
   const char* const hloString = R"(
     HloModule sdy_rs_export
 
@@ -137,8 +228,8 @@ TEST_F(ShardyXLATest, SdyReduceScatterManualComputationExport) {
   // `xla.sdy.LocalToGlobalShape` custom calls), is correctly exported to XLA
   // SPMD compatible `SPMDFullToShardShape` and `SPMDShardToFullShape` custom
   // calls.
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
 
   runShardyWithSdyImport(module.get());
 
@@ -165,7 +256,7 @@ TEST_F(ShardyXLATest, SdyReduceScatterManualComputationExport) {
 
 }  // namespace
 
-TEST_F(ShardyXLATest, ElementWise) {
+TEST_P(ShardyXLATest, ElementWise) {
   const char* const hloString = R"(
     HloModule module
 
@@ -177,8 +268,8 @@ TEST_F(ShardyXLATest, ElementWise) {
       add = f32[6,3] add(copy.p0, copy.p1), sharding={devices=[2,1]<=[2]}, metadata={op_name="simple_example/add" source_file="source.txt" source_line=42}
       ROOT result = f32[6,3] copy(add)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   HloInstruction* add = FindInstruction(module.get(), xla::HloOpcode::kAdd);
@@ -197,7 +288,7 @@ TEST_F(ShardyXLATest, ElementWise) {
               op::Sharding("{devices=[2,1]<=[2]}"));
 }
 
-TEST_F(ShardyXLATest, NonFlatGraph) {
+TEST_P(ShardyXLATest, NonFlatGraph) {
   const char* const hloString = R"(
     HloModule module
 
@@ -220,14 +311,14 @@ TEST_F(ShardyXLATest, NonFlatGraph) {
       %barres = f32[6,3] call(%foores), to_apply=%bar
       ROOT result = f32[6,3] copy(%barres)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
   // Computations refer to: %foo, %bar (x1), %entry.
   EXPECT_EQ(module->computation_count(), 3);
 }
 
-TEST_F(ShardyXLATest, NonFlatGraphForcedDifferentShardingsOnSharedFunc) {
+TEST_P(ShardyXLATest, NonFlatGraphForcedDifferentShardingsOnSharedFunc) {
   const char* const hloString = R"(
     HloModule module
 
@@ -251,15 +342,15 @@ TEST_F(ShardyXLATest, NonFlatGraphForcedDifferentShardingsOnSharedFunc) {
       %barres = f32[6,4] call(%absres), to_apply=%bar
       ROOT result = f32[6,4] copy(%barres)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
   VLOG(10) << "module: " << module->ToString();
   // Computations refer to: %foo, %bar (x2), %entry.
   EXPECT_EQ(module->computation_count(), 4);
 }
 
-TEST_F(ShardyXLATest, NonFlatWhileComputation) {
+TEST_P(ShardyXLATest, NonFlatWhileComputation) {
   const char* const hloString = R"(
     HloModule module
 
@@ -303,14 +394,14 @@ TEST_F(ShardyXLATest, NonFlatWhileComputation) {
       %while.1 = f32[6,3] while(%foores), body=%loop1, condition=%cond1
       ROOT %while.2 = f32[6,3] while(%while.1), body=%loop2, condition=%cond2
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
   // Computations refer to: %foo (x1), %cond1, %cond2, %loop1, %loop2, %entry.
   EXPECT_EQ(module->computation_count(), 6);
 }
 
-TEST_F(ShardyXLATest, SharedWhileComputation) {
+TEST_P(ShardyXLATest, SharedWhileComputation) {
   const char* const hloString = R"(
     HloModule module
 
@@ -339,14 +430,14 @@ TEST_F(ShardyXLATest, SharedWhileComputation) {
       %while.1 = f32[6,3] while(%p0), body=%loop, condition=%cond
       ROOT %while.2 = f32[6,3] while(%while.1), body=%loop, condition=%cond
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
   // Computations refer to: %foo (x1), %cond (x2), %loop (x2), %entry.
   EXPECT_EQ(module->computation_count(), 6);
 }
 
-TEST_F(ShardyXLATest, CostantSplitter) {
+TEST_P(ShardyXLATest, CostantSplitter) {
   const char* const hloString = R"(
     HloModule module
     ENTRY %constant_splitter {
@@ -357,8 +448,8 @@ TEST_F(ShardyXLATest, CostantSplitter) {
         lhs_contracting_dims={1}, rhs_contracting_dims={1}
       ROOT %add = f32[8,8] add(%p0, %dot)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   HloInstruction* dot = FindInstruction(module.get(), xla::HloOpcode::kDot);
@@ -383,7 +474,7 @@ TEST_F(ShardyXLATest, CostantSplitter) {
   // EXPECT_EQ(dot->operand(0)->operand(0), dot->operand(1)->operand(0));
 }
 
-TEST_F(ShardyXLATest, Dot) {
+TEST_P(ShardyXLATest, Dot) {
   const char* const hloString = R"(
     HloModule module
     ENTRY %conv {
@@ -408,8 +499,8 @@ TEST_F(ShardyXLATest, Dot) {
       ROOT %tuple = (f32[8,512,256], f32[8,256,512], f32[8,256], f32[8,256,512])
         tuple(%dot0, %dot1, %dot2, %dot3)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_THAT(module->entry_computation()->parameter_instruction(0),
@@ -428,7 +519,7 @@ TEST_F(ShardyXLATest, Dot) {
                    "last_tile_dim_replicate}, {devices=[2,2,2]<=[8]}}"));
 }
 
-TEST_F(ShardyXLATest, DotTiledBatchDim) {
+TEST_P(ShardyXLATest, DotTiledBatchDim) {
   const char* const hloString = R"(
     HloModule module
     ENTRY %conv {
@@ -443,8 +534,8 @@ TEST_F(ShardyXLATest, DotTiledBatchDim) {
 
       ROOT %tuple = (f32[8,32768]) tuple(%res)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_THAT(module->entry_computation()->parameter_instruction(0),
@@ -456,7 +547,7 @@ TEST_F(ShardyXLATest, DotTiledBatchDim) {
               op::Sharding("{devices=[2,2]<=[4]}"));
 }
 
-TEST_F(ShardyXLATest, DotMergeOperands1) {
+TEST_P(ShardyXLATest, DotMergeOperands1) {
   const char* const hloString = R"(
     HloModule module
     ENTRY %conv {
@@ -469,8 +560,8 @@ TEST_F(ShardyXLATest, DotMergeOperands1) {
         lhs_contracting_dims={2}, rhs_contracting_dims={2}
       ROOT %copy = f32[8,256,128] copy(%dot)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_THAT(module->entry_computation()->parameter_instruction(0),
@@ -484,7 +575,7 @@ TEST_F(ShardyXLATest, DotMergeOperands1) {
               op::Sharding("{devices=[2,2,2]<=[8]}"));
 }
 
-TEST_F(ShardyXLATest, DotMergeOperands2) {
+TEST_P(ShardyXLATest, DotMergeOperands2) {
   const char* const hloString = R"(
     HloModule module
     ENTRY %conv {
@@ -495,8 +586,8 @@ TEST_F(ShardyXLATest, DotMergeOperands2) {
         lhs_contracting_dims={2}, rhs_contracting_dims={2}
       ROOT %copy = f32[8,256,128] copy(%dot)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_THAT(module->entry_computation()->parameter_instruction(0),
@@ -508,7 +599,7 @@ TEST_F(ShardyXLATest, DotMergeOperands2) {
               op::Sharding("{devices=[2,2,1,2]<=[8] last_tile_dim_replicate}"));
 }
 
-TEST_F(ShardyXLATest, DotMergeOperands3) {
+TEST_F(ShardyXLATestV2Only, DotMergeOperands3) {
   const char* const hloString = R"(
     HloModule module
     ENTRY %conv {
@@ -518,20 +609,19 @@ TEST_F(ShardyXLATest, DotMergeOperands3) {
         lhs_contracting_dims={1}, rhs_contracting_dims={1}
       ROOT %copy = f32[256,128] copy(%dot)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_THAT(module->entry_computation()->parameter_instruction(0),
               op::Sharding("{devices=[2,4]<=[8]}"));
   EXPECT_THAT(module->entry_computation()->parameter_instruction(1),
               op::Sharding("{devices=[4,2]<=[2,2,2]T(2,1,0)}"));
-
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               op::Sharding("{devices=[2,4]<=[2,2,2]T(0,2,1)}"));
 }
 
-TEST_F(ShardyXLATest, BackwardDotFromContracting) {
+TEST_P(ShardyXLATest, BackwardDotFromContracting) {
   const char* const hloString = R"(
     HloModule module
     ENTRY %conv {
@@ -544,8 +634,8 @@ TEST_F(ShardyXLATest, BackwardDotFromContracting) {
         sharding={devices=[2,1,2,2]<=[8] last_tile_dim_replicate}
       ROOT %copy = f32[8,256,128] copy(%dot)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_THAT(module->entry_computation()->parameter_instruction(0),
@@ -557,7 +647,7 @@ TEST_F(ShardyXLATest, BackwardDotFromContracting) {
               op::Sharding("{devices=[2,1,2,2]<=[8] last_tile_dim_replicate}"));
 }
 
-TEST_F(ShardyXLATest, EntryComputationLayoutSingleResult) {
+TEST_P(ShardyXLATest, EntryComputationLayoutSingleResult) {
   const char* const hloString = R"(
     HloModule module, entry_computation_layout={(f32[3,8,32,4]{2,1,3,0:T(8,128)},f32[3,8,32,4]{2,1,3,0:T(8,128)})->f32[3,8,32,4]{2,1,3,0:T(8,128)}}
 
@@ -569,8 +659,8 @@ TEST_F(ShardyXLATest, EntryComputationLayoutSingleResult) {
       %add = f32[3,8,32,4] add(%copy.p0, %copy.p1), sharding={devices=[2,1,1,1]<=[2]}
       ROOT %result = f32[3,8,32,4] copy(%add)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_EQ(
@@ -579,7 +669,7 @@ TEST_F(ShardyXLATest, EntryComputationLayoutSingleResult) {
       "f32[3,8,32,4]{2,1,3,0:T(8,128)})->f32[3,8,32,4]{2,1,3,0:T(8,128)}");
 }
 
-TEST_F(ShardyXLATest, EntryComputationLayoutNestedTuple) {
+TEST_P(ShardyXLATest, EntryComputationLayoutNestedTuple) {
   const char* const hloString = R"(
     HloModule module, entry_computation_layout={((f32[4,2]{0,1:T(2,128)},(f32[4,2]{0,1:T(2,128)},f32[4,2]{0,1:T(2,128)})),f32[4,2]{0,1:T(2,128)})->((f32[4,2]{0,1:T(2,128)},(f32[4,2]{0,1:T(2,128)},f32[4,2]{0,1:T(2,128)})),f32[4,2]{0,1:T(2,128)})}
 
@@ -588,8 +678,8 @@ TEST_F(ShardyXLATest, EntryComputationLayoutNestedTuple) {
       %p1 = f32[4,2] parameter(1)
       ROOT %result = ((f32[4,2], (f32[4,2], f32[4,2])), f32[4,2]) tuple(%p0, %p1)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_EQ(module->entry_computation_layout().ToString(),
@@ -600,7 +690,7 @@ TEST_F(ShardyXLATest, EntryComputationLayoutNestedTuple) {
             "f32[4,2]{0,1:T(2,128)})");
 }
 
-TEST_F(ShardyXLATest, EntryComputationLayoutMissingLayout) {
+TEST_P(ShardyXLATest, EntryComputationLayoutMissingLayout) {
   const char* const hloString = R"(
     HloModule module, entry_computation_layout={(f32[3,8,32,4]{2,1,3,0:T(8,128)},f32[3,8,32,4])->f32[3,8,32,4]}
 
@@ -612,8 +702,8 @@ TEST_F(ShardyXLATest, EntryComputationLayoutMissingLayout) {
       %add = f32[3,8,32,4] add(%copy.p0, %copy.p1), sharding={devices=[2,1,1,1]<=[2]}
       ROOT %result = f32[3,8,32,4] copy(%add)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_EQ(module->entry_computation_layout().ToString(),
@@ -621,7 +711,7 @@ TEST_F(ShardyXLATest, EntryComputationLayoutMissingLayout) {
             "f32[3,8,32,4]{3,2,1,0})->f32[3,8,32,4]{3,2,1,0}");
 }
 
-TEST_F(ShardyXLATest, InputOutputAliasConfigSingleResult) {
+TEST_P(ShardyXLATest, InputOutputAliasConfigSingleResult) {
   const char* const hloString = R"(
     HloModule module, input_output_alias={ {}: (1, {}, may-alias) }
 
@@ -631,15 +721,15 @@ TEST_F(ShardyXLATest, InputOutputAliasConfigSingleResult) {
       %add = f32[3,8,32,4] add(%p0, %p1)
       ROOT %result = f32[3,8,32,4] copy(%add)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_EQ(module->input_output_alias_config().ToShortString(),
             "{}: (1, {}, may-alias)");
 }
 
-TEST_F(ShardyXLATest, InputOutputAliasConfigSingleResultNestedParams) {
+TEST_P(ShardyXLATest, InputOutputAliasConfigSingleResultNestedParams) {
   const char* const hloString = R"(
     HloModule module, input_output_alias={ {}: (0, {1}, may-alias) }
 
@@ -650,15 +740,15 @@ TEST_F(ShardyXLATest, InputOutputAliasConfigSingleResultNestedParams) {
       %add = f32[4,2] add(%get-tuple-element.0, %get-tuple-element.1)
       ROOT %result = f32[4,2] copy(%add)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_EQ(module->input_output_alias_config().ToShortString(),
             "{}: (1, {}, may-alias)");
 }
 
-TEST_F(ShardyXLATest, InputOutputAliasConfigNestedResultAndParams) {
+TEST_P(ShardyXLATest, InputOutputAliasConfigNestedResultAndParams) {
   const char* const hloString = R"(
     HloModule module, input_output_alias={ {0, 1, 0}: (0, {1, 0}, may-alias), {1}: (1, {}, may-alias) }
 
@@ -667,15 +757,15 @@ TEST_F(ShardyXLATest, InputOutputAliasConfigNestedResultAndParams) {
       %p1 = f32[4,2] parameter(1)
       ROOT %result = ((f32[4,2], (f32[4,2], f32[4,2])), f32[4,2]) tuple(%p0, %p1)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_EQ(module->input_output_alias_config().ToShortString(),
             "{1}: (1, {}, may-alias), {3}: (3, {}, may-alias)");
 }
 
-TEST_F(ShardyXLATest, BufferDonorConfigSingleResult) {
+TEST_P(ShardyXLATest, BufferDonorConfigSingleResult) {
   const char* const hloString = R"(
     HloModule module, buffer_donor={ (1, {}) }
 
@@ -685,14 +775,14 @@ TEST_F(ShardyXLATest, BufferDonorConfigSingleResult) {
       %add = f32[3,8,32,4] add(%p0, %p1)
       ROOT %result = f32[3,8,32,4] copy(%add)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_EQ(module->buffer_donor_config().ToShortString(), "(1, {})");
 }
 
-TEST_F(ShardyXLATest, BufferDonorConfigNestedTuple) {
+TEST_P(ShardyXLATest, BufferDonorConfigNestedTuple) {
   const char* const hloString = R"(
     HloModule module, buffer_donor={ (0, {0}), (0, {1, 1}) }
 
@@ -701,14 +791,14 @@ TEST_F(ShardyXLATest, BufferDonorConfigNestedTuple) {
       %p1 = f32[4,2] parameter(1)
       ROOT %result = ((f32[4,2], (f32[4,2], f32[4,2])), f32[4,2]) tuple(%p0, %p1)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_EQ(module->buffer_donor_config().ToShortString(), "(0, {}), (2, {})");
 }
 
-TEST_F(ShardyXLATest, ShardingCustomCall) {
+TEST_P(ShardyXLATest, ShardingCustomCall) {
   const char* const hloString = R"(
     HloModule module
     ENTRY %main {
@@ -717,8 +807,8 @@ TEST_F(ShardyXLATest, ShardingCustomCall) {
         sharding={devices=[1,2]<=[2]}
       ROOT %add = f32[8,8] add(%p0, %annotate)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_THAT(module->entry_computation()->parameter_instruction(0),
@@ -728,7 +818,7 @@ TEST_F(ShardyXLATest, ShardingCustomCall) {
               op::Copy());
 }
 
-TEST_F(ShardyXLATest, RngBitGenerator) {
+TEST_F(ShardyXLATestV2Only, RngBitGenerator) {
   const char* const hloString = R"(
     HloModule module
 
@@ -740,15 +830,15 @@ TEST_F(ShardyXLATest, RngBitGenerator) {
       gte = u32[512,256] get-tuple-element(rng.2), index=1
       ROOT tuple = (u32[512,256], u32[512,256]) tuple(rng.1, gte)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               op::Sharding("{{devices=[16,2]<=[32]}, {devices=[8,4]<=[32]}}"));
 }
 
-TEST_F(ShardyXLATest, WhileWithFreeVariables) {
+TEST_P(ShardyXLATest, WhileWithFreeVariables) {
   const char* const hloString = R"(
     HloModule main, entry_computation_layout={(f32[32,96]{1,0}, f32[32,96]{1,0})->f32[32,96]{1,0}}
 
@@ -787,8 +877,8 @@ TEST_F(ShardyXLATest, WhileWithFreeVariables) {
       %tuple.28 = (f32[32,96]{1,0}) tuple(f32[32,96]{1,0} %get-tuple-element.26)
       ROOT %get-tuple-element.29 = f32[32,96]{1,0} get-tuple-element((f32[32,96]{1,0}) %tuple.28), index=0
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   HloInstruction* whileInst =
@@ -803,7 +893,7 @@ TEST_F(ShardyXLATest, WhileWithFreeVariables) {
                                       "{devices=[2,2]<=[4]}}"));
 }
 
-TEST_F(ShardyXLATest, ShardMap) {
+TEST_P(ShardyXLATest, ShardMap) {
   const char* const hloString = R"(
     HloModule shard_map
 
@@ -830,8 +920,8 @@ TEST_F(ShardyXLATest, ShardMap) {
       %call.1 = f32[2,32] call(%get-tuple-element.2, %get-tuple-element.3), to_apply=xla.sdy.manual_computation_body.11
       ROOT %custom-call.3 = f32[8,32] custom-call(%call.1), custom_call_target="xla.sdy.LocalToGlobalShape", frontend_attributes={xla.sdy.manual_axes="#sdy<manual_axes{\"a\", \"b\"}>",xla.sdy.out_shardings="#sdy.sharding_per_value<[<mesh<[\"a\"=4, \"b\"=2]>, [{\"a\"}, {}], replicated={\"b\"}>]>"}
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithSdyImport(module.get());
 
   // The entry computation, the region_add for the all-reduce, and the
@@ -851,15 +941,15 @@ TEST_F(ShardyXLATest, ShardMap) {
 }
 
 // Be able to handle an empty computation layout and input_output_alias_config.
-TEST_F(ShardyXLATest, EmptyModule) {
+TEST_P(ShardyXLATest, EmptyModule) {
   const char* const hloString = R"(
     HloModule pjit_f, entry_computation_layout={()->()}, num_partitions=2
 
     ENTRY %main.2 () -> () {
       ROOT %tuple.1 = () tuple()
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_EQ(module->entry_computation_layout().ToString(), "()->()");
@@ -872,7 +962,7 @@ TEST_F(ShardyXLATest, EmptyModule) {
 // - input_output_alias
 // - entry_computation_layout
 // - buffer_donor
-TEST_F(ShardyXLATest, TestUseTuplesTrue) {
+TEST_P(ShardyXLATest, TestUseTuplesTrue) {
   const char* const hloString = R"(
     HloModule pjit_f, buffer_donor={ (1, {}) }, input_output_alias={ {}: (2, {}, must-alias) }, entry_computation_layout={(f32[8,16]{1,0:T(8,128)}, f32[16,32]{1,0:T(8,128)}, f32[8,32]{1,0:T(8,128)})->f32[8,32]{1,0:T(8,128)}}, allow_spmd_sharding_propagation_to_parameters={false,false,false}, num_partitions=8, frontend_attributes={xla.sdy.use_tuple_args="t"}
 
@@ -883,8 +973,8 @@ TEST_F(ShardyXLATest, TestUseTuplesTrue) {
       %Arg_2.3 = f32[8,32]{1,0} parameter(2)
       ROOT %add.5 = f32[8,32]{1,0} add(f32[8,32]{1,0} %dot.4, f32[8,32]{1,0} %Arg_2.3)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   EXPECT_EQ(module->entry_computation()->parameter_instructions().size(), 1);
@@ -898,7 +988,7 @@ TEST_F(ShardyXLATest, TestUseTuplesTrue) {
 
 // Even with no layout set (just the shapes specified with no layout), we should
 // still wrap the entry computation layout into a tuple.
-TEST_F(ShardyXLATest, TestUseTuplesTrueNoSetLayout) {
+TEST_P(ShardyXLATest, TestUseTuplesTrueNoSetLayout) {
   const char* const hloString = R"(
     HloModule pjit_f, allow_spmd_sharding_propagation_to_parameters={false,false,false}, num_partitions=8, frontend_attributes={xla.sdy.use_tuple_args="t"}
 
@@ -909,8 +999,8 @@ TEST_F(ShardyXLATest, TestUseTuplesTrueNoSetLayout) {
       %Arg_2.3 = f32[8,32] parameter(2)
       ROOT %add.5 = f32[8,32] add(f32[8,32] %dot.4, f32[8,32] %Arg_2.3)
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
 
   // Parser sets a default layout, so we need to clear it.
   ProgramShape shape = module->entry_computation_layout().ComputeProgramShape();
@@ -930,7 +1020,7 @@ TEST_F(ShardyXLATest, TestUseTuplesTrueNoSetLayout) {
             "((f32[8,16], f32[16,32], f32[8,32]))->f32[8,32]");
 }
 
-TEST_F(ShardyXLATest, TestRunShardingPropagationFalseUseTuplesFalse) {
+TEST_P(ShardyXLATest, TestRunShardingPropagationFalseUseTuplesFalse) {
   const char* const hloString = R"(
     HloModule pjit_f, buffer_donor={ (1, {}) }, input_output_alias={ {}: (2, {}, must-alias) }, entry_computation_layout={(f32[8,16]{1,0:T(8,128)}, f32[16,32]{1,0:T(8,128)}, f32[8,32]{1,0:T(8,128)})->f32[8,32]{1,0:T(8,128)}}, allow_spmd_sharding_propagation_to_parameters={false,false,false}, num_partitions=8
 
@@ -942,8 +1032,8 @@ TEST_F(ShardyXLATest, TestRunShardingPropagationFalseUseTuplesFalse) {
       ROOT %add.5 = f32[8,32]{1,0} add(f32[8,32]{1,0} %dot.4, f32[8,32]{1,0} %Arg_2.3)
     })";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get(),
                                /*runSdyShardingPropagation=*/false,
                                /*expectChanged=*/false);
@@ -957,7 +1047,7 @@ TEST_F(ShardyXLATest, TestRunShardingPropagationFalseUseTuplesFalse) {
             "f32[8,32]{1,0:T(8,128)})->f32[8,32]{1,0:T(8,128)}");
 }
 
-TEST_F(ShardyXLATest, TestRunShardingPropagationFalseUseTuplesTrue) {
+TEST_P(ShardyXLATest, TestRunShardingPropagationFalseUseTuplesTrue) {
   const char* const hloString = R"(
     HloModule pjit_f, buffer_donor={ (1, {}) }, input_output_alias={ {}: (2, {}, must-alias) }, entry_computation_layout={(f32[8,16]{1,0:T(8,128)}, f32[16,32]{1,0:T(8,128)}, f32[8,32]{1,0:T(8,128)})->f32[8,32]{1,0:T(8,128)}}, allow_spmd_sharding_propagation_to_parameters={false,false,false}, num_partitions=8, frontend_attributes={xla.sdy.use_tuple_args="t"}
 
@@ -984,8 +1074,8 @@ TEST_F(ShardyXLATest, TestRunShardingPropagationFalseUseTuplesTrue) {
   // CHECK-NEXT:    ROOT %add.1 = f32[8,32] add(%dot.1, %get-tuple-element.5)
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get(),
                                /*runSdyShardingPropagation=*/false);
   EXPECT_TRUE(*RunFileCheck(
@@ -993,16 +1083,138 @@ TEST_F(ShardyXLATest, TestRunShardingPropagationFalseUseTuplesTrue) {
       expected));
 }
 
-TEST_F(ShardyXLATest, TestMaximalShardingNoResults) {
+TEST_P(ShardyXLATest, ShardyGenerateDeviceLocalCodeNotUseTupleArgs) {
   const char* const hloString = R"(
-HloModule maximal_sharding_module, entry_computation_layout={(s64[2]{0})->s64[2]{0}},
-    frontend_attributes={xla.sdy.meshes={maximal_mesh_0 = #sdy.mesh<[], device_ids=[0]>}}
+    HloModule pjit_f, buffer_donor={ (1, {}) }, input_output_alias={ {}: (0, {}, must-alias) }, entry_computation_layout={(f32[8,16]{1,0:T(8,128)}, f32[8,16]{1,0:T(8,128)})->f32[8,16]{1,0:T(8,128)}}, num_partitions=8
+
+    ENTRY %main (Arg_0: f32[8,16], Arg_1: f32[8,16]) -> f32[8,16] {
+      %Arg_0 = f32[8,16]{1,0} parameter(0), sharding={devices=[2,4]<=[8]}
+      %Arg_1 = f32[8,16]{1,0} parameter(1), sharding={devices=[2,1,4]<=[8] last_tile_dim_replicate}
+      ROOT %add = f32[8,16]{1,0} add(%Arg_0, %Arg_1), sharding={devices=[2,4]<=[8]}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  EXPECT_EQ(module->entry_computation()->parameter_instructions().size(), 2);
+  ASSERT_EQ(module->spmd_parameters_shardings().size(), 2);
+  EXPECT_EQ(module->spmd_parameters_shardings()[0],
+            HloSharding::IotaTile({2, 4}));
+  EXPECT_EQ(module->spmd_parameters_shardings()[1],
+            HloSharding::PartialTile(TileAssignment({2, 1, 4})));
+  EXPECT_EQ(module->spmd_output_sharding(), HloSharding::IotaTile({2, 4}));
+  EXPECT_EQ(module->buffer_donor_config().ToShortString(), "(1, {})");
+  EXPECT_EQ(module->input_output_alias_config().ToShortString(),
+            "{}: (0, {}, must-alias)");
+  EXPECT_EQ(module->entry_computation_layout().ToString(),
+            "(f32[4,4]{1,0:T(8,128)}, "
+            "f32[4,16]{1,0:T(8,128)})->f32[4,4]{1,0:T(8,128)}");
+}
+
+TEST_P(ShardyXLATest, ShardyGenerateDeviceLocalCodeUseTupleArgs) {
+  const char* const hloString = R"(
+    HloModule pjit_f, buffer_donor={ (1, {}) }, input_output_alias={ {}: (0, {}, must-alias) }, entry_computation_layout={(f32[8,16]{1,0:T(8,128)}, f32[8,16]{1,0:T(8,128)})->f32[8,16]{1,0:T(8,128)}}, num_partitions=8, frontend_attributes={xla.sdy.use_tuple_args="t"}
+
+    ENTRY %main (Arg_0: f32[8,16], Arg_1: f32[8,16]) -> f32[8,16] {
+      %Arg_0 = f32[8,16]{1,0} parameter(0), sharding={devices=[2,4]<=[8]}
+      %Arg_1 = f32[8,16]{1,0} parameter(1), sharding={devices=[2,1,4]<=[8] last_tile_dim_replicate}
+      ROOT %add = f32[8,16]{1,0} add(%Arg_0, %Arg_1), sharding={devices=[2,4]<=[8]}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  EXPECT_EQ(module->entry_computation()->parameter_instructions().size(), 1);
+  ASSERT_EQ(module->spmd_parameters_shardings().size(), 1);
+  ASSERT_TRUE(module->spmd_parameters_shardings()[0].IsTuple());
+  ASSERT_EQ(module->spmd_parameters_shardings()[0].tuple_elements().size(), 2);
+  EXPECT_EQ(module->spmd_parameters_shardings()[0].tuple_elements()[0],
+            HloSharding::IotaTile({2, 4}));
+  EXPECT_EQ(module->spmd_parameters_shardings()[0].tuple_elements()[1],
+            HloSharding::PartialTile(TileAssignment({2, 1, 4})));
+  EXPECT_EQ(module->spmd_output_sharding(), HloSharding::IotaTile({2, 4}));
+  EXPECT_EQ(module->buffer_donor_config().ToShortString(), "(0, {1})");
+  EXPECT_EQ(module->input_output_alias_config().ToShortString(),
+            "{}: (0, {0}, must-alias)");
+  EXPECT_EQ(module->entry_computation_layout().ToString(),
+            "((f32[4,4]{1,0:T(8,128)}, "
+            "f32[4,16]{1,0:T(8,128)}))->f32[4,4]{1,0:T(8,128)}");
+}
+
+TEST_P(ShardyXLATest, ShardyGenerateDeviceLocalCodeCanonicalizeLayout) {
+  const char* const hloString = R"(
+    HloModule pjit_f,
+      entry_computation_layout={(f32[8,16]{1,0:T(8,128)}, f32[8,16]{0,1:T(8,128)}, f32[8,16]{0,1:T(8,128)})->(f32[8,16]{1,0:T(8,128)}, f32[8,16]{0,1:T(8,128)})},
+      allow_spmd_sharding_propagation_to_parameters={false,false,true},
+      allow_spmd_sharding_propagation_to_output={false,false},
+      num_partitions=8
+
+    ENTRY %main (Arg_0: f32[8,16], Arg_1: f32[8,16], Arg_2: f32[8,16]) -> (f32[8,16], f32[8,16]) {
+      %Arg_0 = f32[8,16]{1,0} parameter(0), sharding={devices=[2,4]<=[8]}
+      %Arg_1 = f32[8,16]{0,1} parameter(1)
+      %Arg_2 = f32[8,16]{0,1} parameter(2)
+      %add_0 = f32[8,16]{1,0} add(%Arg_0, %Arg_2), sharding={devices=[2,4]<=[8]}
+      ROOT %tuple = (f32[8,16]{1,0}, f32[8,16]{0,1}) tuple(%add_0, %Arg_1)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  module->set_layout_canonicalization_callback(
+      [](const HloModule& m)
+          -> absl::StatusOr<std::pair<std::vector<Shape>, Shape>> {
+        auto chooseCompactLayout = [](Shape shape) {
+          *shape.mutable_layout() = LayoutUtil::MakeLayout(
+              {1, 0}, {Tile({shape.dimensions(0), shape.dimensions(1)})});
+          return shape;
+        };
+        std::vector<Shape> paramShapes;
+        for (const HloInstruction* param :
+             m.entry_computation()->parameter_instructions()) {
+          paramShapes.push_back(chooseCompactLayout(param->shape()));
+        }
+        Shape resultShape = m.entry_computation()->root_instruction()->shape();
+        for (Shape& subshape : *resultShape.mutable_tuple_shapes()) {
+          subshape = chooseCompactLayout(subshape);
+        }
+        return std::make_pair(std::move(paramShapes), std::move(resultShape));
+      });
+
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  // Arg_0, Arg_2 (via propagation), and output element 0 shapes changed from
+  // f32[8,16] to f32[4,4], so their layouts are canonicalized to {1,0:T(4,4)}.
+  // Arg_1 and output element 1 shapes did not change, so their preset
+  // {0,1:T(8,128)} layouts are preserved.
+  EXPECT_EQ(module->entry_computation_layout().ToString(),
+            "(f32[4,4]{1,0:T(4,4)}, f32[8,16]{0,1:T(8,128)}, "
+            "f32[4,4]{1,0:T(4,4)})->(f32[4,4]{1,0:T(4,4)}, "
+            "f32[8,16]{0,1:T(8,128)})");
+}
+
+TEST_P(ShardyXLATest, TestSingleDeviceShardingNoResults) {
+  const char* const hloString = R"(
+HloModule single_device_sharding_module, entry_computation_layout={(s64[2]{0})->s64[2]{0}},
+    frontend_attributes={xla.sdy.meshes={single_device_0 = #sdy.mesh<[], device_ids=[0]>}}
 
 ENTRY %main.0 (Arg_0.0: s64[2]) -> s64[2] {
   ROOT %Arg_0.0 = s64[2] parameter(0)
   %custom-call.0 = () custom-call(s64[2] %Arg_0.0), custom_call_target="xla_ffi_python_cpu_callback",
       operand_layout_constraints={s64[2]{0}}, custom_call_has_side_effect=true, api_version=API_VERSION_TYPED_FFI,
-      frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@maximal_mesh_0, []>]>"},
+      frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@single_device_0, []>]>"},
       sharding={{maximal device=0}}
 }
 )";
@@ -1014,15 +1226,46 @@ ENTRY %main.0 (Arg_0.0: s64[2]) -> s64[2] {
   // CHECK-SAME{LITERAL}:   sharding={{maximal device=0}}
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithSdyImport(module.get());
   EXPECT_TRUE(*RunFileCheck(
       module->ToString(HloPrintOptions{}.set_include_layout_in_shapes(false)),
       expected));
 }
 
-TEST_F(ShardyXLATest, WhileShardingOnlyOnFreeVariables) {
+TEST_P(ShardyXLATest, PythonCallbackWithoutSharding) {
+  const char* const hloString = R"(
+HloModule python_callback_no_sharding, entry_computation_layout={(f64[2]{0})->f64[2]{0}}
+
+ENTRY %main.0 (Arg_0.0: f64[2]) -> f64[2] {
+  %Arg_0.0 = f64[2] parameter(0)
+  %constant.0 = s64[] constant(1)
+  ROOT %custom-call.0 = f64[2] custom-call(s64[] %constant.0, f64[2] %Arg_0.0),
+      custom_call_target="xla_ffi_python_cpu_callback",
+      operand_layout_constraints={s64[], f64[2]{0}},
+      api_version=API_VERSION_TYPED_FFI
+}
+)";
+  const char* const expected = R"(
+  // CHECK:               ENTRY %main.1 (Arg_0.1: f64[2]) -> f64[2] {
+  // CHECK-NEXT:            %constant.1 = s64[] constant(1)
+  // CHECK-NEXT:            %Arg_0.1 = f64[2] parameter(0), metadata={op_name="Arg_0.0"}
+  // CHECK-NEXT:            %custom-call.2 = (f64[2]) custom-call(%constant.1, %Arg_0.1), custom_call_target="xla_ffi_python_cpu_callback", operand_layout_constraints={s64[], f64[2]{0}}, api_version=API_VERSION_TYPED_FFI, metadata={op_name="custom-call.0"}, backend_config={}
+  // CHECK-NEXT:            ROOT %custom-call.3 = f64[2] get-tuple-element(%custom-call.2), index=0, metadata={op_name="custom-call.0"}
+)";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  runShardyWithSdyImport(module.get());
+  EXPECT_THAT(
+      RunFileCheck(module->ToString(
+                       HloPrintOptions{}.set_include_layout_in_shapes(false)),
+                   expected),
+      IsOkAndHolds(true));
+}
+
+TEST_P(ShardyXLATest, WhileShardingOnlyOnFreeVariables) {
   const char* const hloString = R"(
     HloModule main, entry_computation_layout={(f32[32,96]{1,0}, f32[32,96]{1,0})->f32[32,96]{1,0}}, frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["x"=4]>}}
 
@@ -1059,8 +1302,8 @@ TEST_F(ShardyXLATest, WhileShardingOnlyOnFreeVariables) {
       ROOT %get-tuple-element.26 = f32[32,96]{1,0} get-tuple-element((f32[32,96]{1,0}, s32[], f32[32,96]{1,0}) %while.25), index=0
       %get-tuple-element.27 = s32[] get-tuple-element((f32[32,96]{1,0}, s32[], f32[32,96]{1,0}) %while.25), index=1
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithSdyImport(module.get());
 
   HloInstruction* whileInst =
@@ -1072,38 +1315,38 @@ TEST_F(ShardyXLATest, WhileShardingOnlyOnFreeVariables) {
                                       "{devices=[4,1]<=[4]}}"));
 }
 
-TEST_F(ShardyXLATest, EmptyResultLayout) {
+TEST_P(ShardyXLATest, EmptyResultLayout) {
   const char* const hloString = R"(
-    HloModule pjit_f_, entry_computation_layout={(s64[2,2,2]{2,1,0})->()}, num_partitions=2, frontend_attributes={xla.sdy.meshes={maximal_mesh_0 = #sdy.mesh<[], device_ids=[0]>, mesh = #sdy.mesh<["x"=2]>}}
+    HloModule pjit_f_, entry_computation_layout={(s64[2,2,2]{2,1,0})->()}, num_partitions=2, frontend_attributes={xla.sdy.meshes={single_device_0 = #sdy.mesh<[], device_ids=[0]>, mesh = #sdy.mesh<["x"=2]>}}
 
     ENTRY %main.5 (Arg_0.1: s64[2,2,2]) -> () {
       %Arg_0.0 = s64[2,2,2]{2,1,0} parameter(0), sharding={devices=[2,1,1]<=[2]}, metadata={op_name="x"}
       ROOT %tuple.0 = () tuple()
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithSdyImport(module.get());
 
   EXPECT_EQ(module.get()->entry_computation_layout().ToString(),
             "(s64[2,2,2]{2,1,0})->()");
 }
 
-TEST_F(ShardyXLATest, EmptyOperandLayout) {
+TEST_P(ShardyXLATest, EmptyOperandLayout) {
   const char* const hloString = R"(
-    HloModule pjit_f_, entry_computation_layout={()->s64[2,2]{1,0}}, num_partitions=2, frontend_attributes={xla.sdy.meshes={maximal_mesh_0 = #sdy.mesh<[], device_ids=[0]>, mesh = #sdy.mesh<["x"=2]>}}
+    HloModule pjit_f_, entry_computation_layout={()->s64[2,2]{1,0}}, num_partitions=2, frontend_attributes={xla.sdy.meshes={single_device_0 = #sdy.mesh<[], device_ids=[0]>, mesh = #sdy.mesh<["x"=2]>}}
 
     ENTRY %main.5 () -> s64[2,2] {
       ROOT %constant = s64[2,2]{1,0} constant({{1,1},{1,1}})
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithSdyImport(module.get());
 
   EXPECT_EQ(module.get()->entry_computation_layout().ToString(),
             "()->s64[2,2]{1,0}");
 }
 
-TEST_F(ShardyXLATest, RaggedDotMode1) {
+TEST_P(ShardyXLATest, RaggedDotMode1) {
   const char* const hloString = R"(
   HloModule ragged_dot, allow_spmd_sharding_propagation_to_parameters={true,true,true}, allow_spmd_sharding_propagation_to_output={true}, frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["a"=2, "b"=2, "c"=2]>}}
     ENTRY entry {
@@ -1112,8 +1355,8 @@ TEST_F(ShardyXLATest, RaggedDotMode1) {
       p2 = s32[16,4] parameter(2)
       ROOT ragged-dot = f32[16,32,8] ragged-dot(p0, p1, p2), lhs_batch_dims={0}, rhs_batch_dims={1}, lhs_contracting_dims={2}, rhs_contracting_dims={2}, lhs_ragged_dims={1}, rhs_group_dims={0}
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithSdyImport(module.get());
 
   HloComputation* entry = module->entry_computation();
@@ -1140,7 +1383,7 @@ namespace {
 // The scan body sees per-iteration slices: input is `f32[16,32]` with scan
 // dim 0, so the body input parameter is `f32[32]` and the carry init is
 // `f32[32]`.
-TEST_F(ShardyXLATest, ScanAssociative) {
+TEST_P(ShardyXLATest, ScanAssociative) {
   const char* const hloString = R"(
   HloModule scan_associative, allow_spmd_sharding_propagation_to_parameters={true,true}, allow_spmd_sharding_propagation_to_output={true}, frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["a"=2, "b"=2]>}}
     %scan_combiner {
@@ -1156,8 +1399,8 @@ TEST_F(ShardyXLATest, ScanAssociative) {
       %scan = (f32[16,32], f32[32]) scan(%p0, %init), dimensions={0}, num_carries=1, is_associative=true, to_apply=%scan_combiner
       ROOT %result = f32[16,32] get-tuple-element(%scan), index=0
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithSdyImport(module.get());
 
   HloComputation* entry = module->entry_computation();
@@ -1172,7 +1415,7 @@ TEST_F(ShardyXLATest, ScanAssociative) {
 // introduce a sharding axis on the scan dim — the partitioner can't shard a
 // non-associative scan dim. The non-scan dim's `b` axis still flows from
 // input to output through the rule's pass-through factor.
-TEST_F(ShardyXLATest, ScanNonAssociative) {
+TEST_P(ShardyXLATest, ScanNonAssociative) {
   const char* const hloString = R"(
   HloModule scan_non_associative, allow_spmd_sharding_propagation_to_parameters={true,true}, allow_spmd_sharding_propagation_to_output={true}, frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["a"=2, "b"=2]>}}
     %scan_combiner {
@@ -1188,8 +1431,8 @@ TEST_F(ShardyXLATest, ScanNonAssociative) {
       %scan = (f32[16,32], f32[32]) scan(%p0, %init), dimensions={0}, num_carries=1, is_associative=false, to_apply=%scan_combiner
       ROOT %result = f32[16,32] get-tuple-element(%scan), index=0
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithSdyImport(module.get());
 
   HloComputation* entry = module->entry_computation();
@@ -1203,7 +1446,7 @@ TEST_F(ShardyXLATest, ScanNonAssociative) {
 
 }  // namespace
 
-TEST_F(ShardyXLATest, PreserveOriginalValueRecoveryTable) {
+TEST_P(ShardyXLATest, PreserveOriginalValueRecoveryTable) {
   const char* const hloString = R"(
   HloModule test, entry_computation_layout={(f32[6,3], f32[6,3])->f32[6,3]}, origin_recovery_table={
     {"reshape.2341"} : {"placeholder_reshape.201"},
@@ -1235,14 +1478,14 @@ TEST_F(ShardyXLATest, PreserveOriginalValueRecoveryTable) {
   // CHECK:       "
   )";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithSdyImport(module.get());
   EXPECT_TRUE(*RunFileCheck(module->original_value_recovery_table().ToString(),
                             expected));
 }
 
-TEST_F(ShardyXLATest, ManualComputationInlineableFalseErasedAndRenamed) {
+TEST_P(ShardyXLATest, ManualComputationInlineableFalseErasedAndRenamed) {
   const char* const hloString = R"(
     HloModule module
 
@@ -1254,8 +1497,8 @@ TEST_F(ShardyXLATest, ManualComputationInlineableFalseErasedAndRenamed) {
     ENTRY entry {
       ROOT call.2 = () call(), to_apply=xla.sdy.manual_computation_body, frontend_attributes={inlineable="false"}
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardy(module.get(), /*stablehloImport=*/false,
             /*runSdyShardingPropagation=*/false);
 
@@ -1265,7 +1508,7 @@ TEST_F(ShardyXLATest, ManualComputationInlineableFalseErasedAndRenamed) {
   EXPECT_EQ(root->to_apply()->name(), "inlineable_callee");
 }
 
-TEST_F(ShardyXLATest, ManualComputationInlineableXlaLateErasedAndRenamed) {
+TEST_P(ShardyXLATest, ManualComputationInlineableXlaLateErasedAndRenamed) {
   const char* const hloString = R"(
     HloModule module
 
@@ -1277,8 +1520,8 @@ TEST_F(ShardyXLATest, ManualComputationInlineableXlaLateErasedAndRenamed) {
     ENTRY entry {
       ROOT call.2 = () call(), to_apply=xla.sdy.manual_computation_body, frontend_attributes={inlineable="xla_late"}
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardy(module.get(), /*stablehloImport=*/false,
             /*runSdyShardingPropagation=*/false);
 
@@ -1288,7 +1531,7 @@ TEST_F(ShardyXLATest, ManualComputationInlineableXlaLateErasedAndRenamed) {
   EXPECT_EQ(root->to_apply()->name(), "inlineable_callee");
 }
 
-TEST_F(ShardyXLATest, ManualComputationCallOpWithToken) {
+TEST_P(ShardyXLATest, ManualComputationCallOpWithToken) {
   const char* const hloString = R"(
     HloModule main, entry_computation_layout={(token[])->token[]}, frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["x"=2]>}}
 
@@ -1302,8 +1545,8 @@ TEST_F(ShardyXLATest, ManualComputationCallOpWithToken) {
       %call.5 = token[] call(%custom-call.2), to_apply=%xla.sdy.manual_computation_body.4, frontend_attributes={inlineable="false"}
       ROOT %custom-call.6 = token[] custom-call(%call.5), custom_call_target="xla.sdy.LocalToGlobalShape", custom_call_has_side_effect=true, frontend_attributes={xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>",xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, []>]>"}
     })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithSdyImport(module.get());
   HloInstruction* callInst =
       FindInstruction(module.get(), xla::HloOpcode::kCall);
@@ -1315,7 +1558,7 @@ TEST_F(ShardyXLATest, ManualComputationCallOpWithToken) {
 }
 
 // This test is to ensure that the stack frame index is fully copied.
-TEST_F(ShardyXLATest, StackFrameMetadataFullyCopiedTest) {
+TEST_P(ShardyXLATest, StackFrameMetadataFullyCopiedTest) {
   const char* const hloString = R"(
   HloModule main
 
@@ -1341,8 +1584,8 @@ TEST_F(ShardyXLATest, StackFrameMetadataFullyCopiedTest) {
     add = f32[6,3] add(p0, p1), sharding={devices=[2,1]<=[2]}
     ROOT result = f32[6,3] copy(add), metadata={op_name="copy", stack_frame_id=2}
   })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   // Verify the stack frame index is fully copied both frames.
@@ -1364,7 +1607,7 @@ TEST_F(ShardyXLATest, StackFrameMetadataFullyCopiedTest) {
 
 // This test is to ensure that the stack frame index is replaced with a single
 // frame, instead of being fully copied.
-TEST_F(ShardyXLATest, StackFrameMetadataReplacedTest) {
+TEST_P(ShardyXLATest, StackFrameMetadataReplacedTest) {
   const char* const hloString = R"(
   HloModule main
 
@@ -1390,8 +1633,8 @@ TEST_F(ShardyXLATest, StackFrameMetadataReplacedTest) {
     add = f32[6,3] add(p0, p1), sharding={devices=[2,1]<=[2]}
     ROOT result = f32[6,3] copy(add), metadata={op_name="copy", stack_frame_id=1}
   })";
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                          ParseAndReturnVerifiedModule(hloString));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
   runShardyWithStablehloImport(module.get());
 
   // Verify the stack frame index is replaced with a single frame.
@@ -1411,6 +1654,1773 @@ TEST_F(ShardyXLATest, StackFrameMetadataReplacedTest) {
   EXPECT_EQ(copy->metadata().op_name(), "copy");
   EXPECT_EQ(copy->metadata().stack_frame_id(), 1);
 }
+
+// Verifies sharding propagation across async compute-on with a manual
+// all-gather inside %compute_on.2.
+TEST_P(ShardyXLATest, ComputeOnStartDoneShmapAg) {
+  const char* const hloString = R"(
+    HloModule shmap_ag, entry_computation_layout={(f32[256,128]{1,0})->f32[256,128]{1,0}}, num_partitions=4, frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["x"=2, "y"=2]>}}
+
+    %xla.sdy.manual_computation_body.1 (Arg_0.1: f32[256,64]) -> f32[256,128] {
+      %Arg_0.1 = f32[256,64]{1,0} parameter(0)
+      ROOT %all-gather.1 = f32[256,128]{1,0} all-gather(%Arg_0.1), channel_id=1, replica_groups={{0,2},{1,3}}, dimensions={1}, use_global_device_ids=true
+    }
+
+    %compute_on.2 (Arg_0.2: f32[256,128]) -> f32[256,128] {
+      %Arg_0.2 = f32[256,128]{1,0} parameter(0)
+      %custom-call.1 = f32[256,64]{1,0} custom-call(%Arg_0.2), custom_call_target="xla.sdy.GlobalToLocalShape", frontend_attributes={xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"y\"}, {\"x\"}]>]>",xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>"}
+      %call.1 = f32[256,128]{1,0} call(%custom-call.1), to_apply=%xla.sdy.manual_computation_body.1, frontend_attributes={_xla_compute_type="sparseoffload"}
+      ROOT %custom-call.2 = f32[256,128]{1,0} custom-call(%call.1), custom_call_target="xla.sdy.LocalToGlobalShape", frontend_attributes={xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>",xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{\"y\"}, {}]>]>"}
+    }
+
+    %xla.sdy.manual_computation_body.3 (Arg_0.3: f32[256,128]) -> f32[256,128] {
+      %Arg_0.3 = f32[256,128]{1,0} parameter(0)
+      ROOT %custom-call.3 = f32[256,128]{1,0} custom-call(%Arg_0.3), custom_call_target="compute-on-done", api_version=API_VERSION_ORIGINAL
+    }
+
+    ENTRY %main (Arg_2.1: f32[256,128]) -> f32[256,128] {
+      %Arg_2.1 = f32[256,128]{1,0} parameter(0)
+      %start = f32[256,128]{1,0} custom-call(%Arg_2.1), custom_call_target="compute-on-start", called_computations={%compute_on.2}, api_version=API_VERSION_ORIGINAL, frontend_attributes={_xla_compute_type="sparseoffload",backend_config="{\"sparse_core_config\": {\"core_ids\": [0], \"core_id_mutability\": false}}"}
+      %tuple.1 = (f32[256,128]{1,0}) tuple(%start)
+      %opt-barrier.1 = (f32[256,128]{1,0}) opt-barrier(%tuple.1)
+      %gte.1 = f32[256,128]{1,0} get-tuple-element(%opt-barrier.1), index=0
+      %custom-call.4 = f32[256,128]{1,0} custom-call(%gte.1), custom_call_target="xla.sdy.GlobalToLocalShape", frontend_attributes={xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{?}, {?}]>]>",xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>"}
+      %call.2 = f32[256,128]{1,0} call(%custom-call.4), to_apply=%xla.sdy.manual_computation_body.3
+      ROOT %custom-call.5 = f32[256,128]{1,0} custom-call(%call.2), custom_call_target="xla.sdy.LocalToGlobalShape", frontend_attributes={xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>",xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{?}, {?}]>]>"}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  runShardyWithSdyImport(module.get());
+
+  HloComputation* entry = module->entry_computation();
+  // Verify shardings propagated to the entry parameter and root.
+  EXPECT_THAT(entry->parameter_instruction(0),
+              op::Sharding("{devices=[2,2]<=[2,2]T(1,0)}"));
+  EXPECT_THAT(
+      entry->root_instruction(),
+      op::Sharding("{devices=[2,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}"));
+
+  ASSERT_EQ(entry->parameter_instruction(0)->user_count(), 1);
+  const HloInstruction* start = entry->parameter_instruction(0)->users()[0];
+  ASSERT_TRUE(start->IsCustomCall("compute-on-start"));
+  EXPECT_THAT(
+      start,
+      op::Sharding("{devices=[2,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}"));
+  EXPECT_FALSE(start->has_frontend_attribute("xla.sdy.is_compute_on_start"));
+  ASSERT_EQ(start->called_computations().size(), 1);
+  const HloComputation* computeOn = start->called_computations()[0];
+  // Verify %compute_on.2 parameter and root shardings.
+  EXPECT_THAT(computeOn->parameter_instruction(0),
+              op::Sharding("{devices=[2,2]<=[2,2]T(1,0)}"));
+  EXPECT_THAT(
+      computeOn->root_instruction(),
+      op::Sharding("{devices=[2,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}"));
+}
+
+// Verifies sharding propagation across async compute-on with a sharding
+// constraint inside %compute_on.1.
+TEST_P(ShardyXLATest, ComputeOnStartDoneReshardAg) {
+  const char* const hloString = R"(
+    HloModule reshard_ag, entry_computation_layout={(f32[256,128]{1,0})->f32[256,128]{1,0}}, num_partitions=4, frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["x"=2, "y"=2]>}}
+
+    %compute_on.1 (Arg_0.1: f32[256,128]) -> f32[256,128] {
+      %Arg_0.1 = f32[256,128]{1,0} parameter(0)
+      ROOT %reshard.1 = f32[256,128]{1,0} custom-call(%Arg_0.1), custom_call_target="Sharding", sharding={devices=[2,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}, frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"y\"}, {}]>]>"}
+    }
+
+    %xla.sdy.manual_computation_body.2 (Arg_0.2: f32[256,128]) -> f32[256,128] {
+      %Arg_0.2 = f32[256,128]{1,0} parameter(0)
+      ROOT %custom-call.2 = f32[256,128]{1,0} custom-call(%Arg_0.2), custom_call_target="compute-on-done", api_version=API_VERSION_ORIGINAL
+    }
+
+    ENTRY %main (Arg_2.1: f32[256,128]) -> f32[256,128] {
+      %Arg_2.1 = f32[256,128]{1,0} parameter(0), sharding={devices=[2,2]<=[2,2]T(1,0)}, frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"y\"}, {\"x\"}]>"}
+      %start = f32[256,128]{1,0} custom-call(%Arg_2.1), custom_call_target="compute-on-start", called_computations={%compute_on.1}, api_version=API_VERSION_ORIGINAL, frontend_attributes={_xla_compute_type="sparseoffload",backend_config="{\"sparse_core_config\": {\"core_ids\": [0], \"core_id_mutability\": false}}"}
+      %tuple.1 = (f32[256,128]{1,0}) tuple(%start)
+      %opt-barrier.1 = (f32[256,128]{1,0}) opt-barrier(%tuple.1)
+      %gte.1 = f32[256,128]{1,0} get-tuple-element(%opt-barrier.1), index=0
+      %custom-call.3 = f32[256,128]{1,0} custom-call(%gte.1), custom_call_target="xla.sdy.GlobalToLocalShape", frontend_attributes={xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{?}, {?}]>]>",xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>"}
+      %call.1 = f32[256,128]{1,0} call(%custom-call.3), to_apply=%xla.sdy.manual_computation_body.2
+      ROOT %custom-call.4 = f32[256,128]{1,0} custom-call(%call.1), custom_call_target="xla.sdy.LocalToGlobalShape", frontend_attributes={xla.sdy.manual_axes="#sdy<manual_axes{\"x\"}>",xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{?}, {?}]>]>"}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  runShardyWithSdyImport(module.get());
+
+  HloComputation* entry = module->entry_computation();
+  // Verify shardings on the entry parameter and root.
+  EXPECT_THAT(entry->parameter_instruction(0),
+              op::Sharding("{devices=[2,2]<=[2,2]T(1,0)}"));
+  EXPECT_THAT(
+      entry->root_instruction(),
+      op::Sharding("{devices=[2,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}"));
+
+  ASSERT_EQ(entry->parameter_instruction(0)->user_count(), 1);
+  const HloInstruction* start = entry->parameter_instruction(0)->users()[0];
+  ASSERT_TRUE(start->IsCustomCall("compute-on-start"));
+  EXPECT_THAT(
+      start,
+      op::Sharding("{devices=[2,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}"));
+  EXPECT_FALSE(start->has_frontend_attribute("xla.sdy.is_compute_on_start"));
+  ASSERT_EQ(start->called_computations().size(), 1);
+  const HloComputation* computeOn = start->called_computations()[0];
+  // Verify %compute_on.1 parameter and root shardings across the reshard.
+  EXPECT_THAT(computeOn->parameter_instruction(0),
+              op::Sharding("{devices=[2,2]<=[2,2]T(1,0)}"));
+  EXPECT_THAT(
+      computeOn->root_instruction(),
+      op::Sharding("{devices=[2,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}"));
+}
+
+constexpr char kNestedComputationsOnSparseCoreHlo[] = R"(
+    HloModule module
+
+    %branch_0 (arg: f32[8]) -> f32[8] {
+      %arg = f32[8] parameter(0)
+      ROOT %negate = f32[8] negate(%arg)
+    }, execution_thread="sparsecore"
+
+    %branch_1 (arg: f32[8]) -> f32[8] {
+      ROOT %arg = f32[8] parameter(0)
+    }, execution_thread="sparsecore"
+
+    %condition (arg: (s32[], f32[8])) -> pred[] {
+      %arg = (s32[], f32[8]) parameter(0)
+      %i = s32[] get-tuple-element(%arg), index=0
+      %limit = s32[] constant(4)
+      ROOT %lt = pred[] compare(%i, %limit), direction=LT
+    }, execution_thread="sparsecore"
+
+    %body (arg: (s32[], f32[8])) -> (s32[], f32[8]) {
+      %arg = (s32[], f32[8]) parameter(0)
+      %i = s32[] get-tuple-element(%arg), index=0
+      %one = s32[] constant(1)
+      %next = s32[] add(%i, %one)
+      %x = f32[8] get-tuple-element(%arg), index=1
+      %double = f32[8] add(%x, %x)
+      ROOT %tuple = (s32[], f32[8]) tuple(%next, %double)
+    }, execution_thread="sparsecore"
+
+    %sparsecore (flag: pred[], x: f32[8]) -> f32[8] {
+      %flag = pred[] parameter(0)
+      %x = f32[8] parameter(1)
+      %conditional = f32[8] conditional(%flag, %x, %x), true_computation=%branch_0, false_computation=%branch_1
+      %zero = s32[] constant(0)
+      %init = (s32[], f32[8]) tuple(%zero, %conditional)
+      %while = (s32[], f32[8]) while(%init), condition=%condition, body=%body
+      ROOT %result = f32[8] get-tuple-element(%while), index=1
+    }, execution_thread="sparsecore"
+
+    ENTRY %main (flag: pred[], x: f32[8]) -> f32[8] {
+      %flag = pred[] parameter(0)
+      %x = f32[8] parameter(1), sharding={devices=[2]<=[2]}
+      ROOT %call = f32[8] call(%flag, %x), to_apply=%sparsecore
+    })";
+
+// Computations nested in a non-main thread stay there after the round trip.
+TEST_P(ShardyXLATest, NestedComputationsKeepExecutionThread) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> module,
+      ParseAndReturnVerifiedModule(kNestedComputationsOnSparseCoreHlo));
+  runShardyWithStablehloImport(module.get());
+
+  const HloInstruction* conditional =
+      FindInstruction(module.get(), HloOpcode::kConditional);
+  ASSERT_NE(conditional, nullptr);
+  EXPECT_EQ(conditional->parent()->execution_thread(), "sparsecore");
+  for (const HloComputation* branch : conditional->branch_computations()) {
+    EXPECT_EQ(branch->execution_thread(), "sparsecore") << branch->name();
+  }
+  const HloInstruction* xlaWhile =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(xlaWhile, nullptr);
+  EXPECT_EQ(xlaWhile->parent()->execution_thread(), "sparsecore");
+  EXPECT_EQ(xlaWhile->while_condition()->execution_thread(), "sparsecore");
+  EXPECT_EQ(xlaWhile->while_body()->execution_thread(), "sparsecore");
+}
+
+// Without propagation, tuple args still trigger the MLIR round trip.
+TEST_P(ShardyXLATest, NestedComputationsKeepExecutionThreadWithoutPropagation) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> module,
+      ParseAndReturnVerifiedModule(kNestedComputationsOnSparseCoreHlo));
+  module->add_frontend_attribute(std::string(kUseTupleArgs), "t");
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/false);
+
+  const HloInstruction* conditional =
+      FindInstruction(module.get(), HloOpcode::kConditional);
+  ASSERT_NE(conditional, nullptr);
+  EXPECT_EQ(conditional->parent()->execution_thread(), "sparsecore");
+  for (const HloComputation* branch : conditional->branch_computations()) {
+    EXPECT_EQ(branch->execution_thread(), "sparsecore") << branch->name();
+  }
+  const HloInstruction* xlaWhile =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(xlaWhile, nullptr);
+  EXPECT_EQ(xlaWhile->parent()->execution_thread(), "sparsecore");
+  EXPECT_EQ(xlaWhile->while_condition()->execution_thread(), "sparsecore");
+  EXPECT_EQ(xlaWhile->while_body()->execution_thread(), "sparsecore");
+}
+
+struct RecordedInspectSharding {
+  int callCount = 0;
+  std::optional<HloSharding> sharding;
+};
+
+void attachInspectShardingCallback(HloInstruction* inspect,
+                                   RecordedInspectSharding* recorded,
+                                   JAX_InspectSharding_Callback* cb) {
+  CHECK_NE(inspect, nullptr);
+  cb->data = recorded;
+  cb->call = +[](void* data, JAX_InspectSharding_Callback_Args* args) {
+    auto* state = static_cast<RecordedInspectSharding*>(data);
+    ++state->callCount;
+    state->sharding = jax::InspectShardingReadArgs(args);
+  };
+  inspect->set_raw_backend_config_string(
+      std::string(reinterpret_cast<const char*>(cb), sizeof(*cb)));
+}
+
+// Verifies that an InspectSharding custom-call with live users invokes its
+// callback once with the tiled sharding and is erased during local export.
+TEST_P(ShardyXLATest, InspectShardingConvertGlobalToLocal) {
+  const char* const hloString = R"(
+    HloModule main, num_partitions=4
+
+    ENTRY %main {
+      %p0 = f32[8,4] parameter(0), sharding={devices=[2,2]<=[4]}
+      %inspect = f32[8,4] custom-call(%p0), custom_call_target="InspectSharding",
+        custom_call_has_side_effect=true
+      ROOT %out = f32[8,4] multiply(%inspect, %inspect)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  RecordedInspectSharding recorded;
+  JAX_InspectSharding_Callback cb;
+  attachInspectShardingCallback(FindInstruction(module.get(), "inspect"),
+                                &recorded, &cb);
+
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  EXPECT_EQ(recorded.callCount, 1);
+  ASSERT_TRUE(recorded.sharding.has_value());
+  EXPECT_EQ(*recorded.sharding, HloSharding::IotaTile({2, 2}));
+
+  EXPECT_EQ(FindInstruction(module.get(), "inspect"), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), xla::HloOpcode::kCustomCall),
+            nullptr);
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, op::Multiply(op::Parameter(0), op::Parameter(0)));
+  EXPECT_TRUE(
+      ShapeUtil::Compatible(root->shape(), ShapeUtil::MakeShape(F32, {4, 2})));
+}
+
+// Verifies that a dead-result InspectSharding custom-call on an unsharded
+// operand reports replication and is erased during local export.
+TEST_P(ShardyXLATest, InspectShardingReplicatedUnusedResult) {
+  const char* const hloString = R"(
+    HloModule main, num_partitions=4
+
+    ENTRY %main {
+      %p0 = f32[8,4] parameter(0)
+      %inspect = f32[8,4] custom-call(%p0), custom_call_target="InspectSharding",
+        custom_call_has_side_effect=true
+      ROOT %out = f32[8,4] add(%p0, %p0)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  RecordedInspectSharding recorded;
+  JAX_InspectSharding_Callback cb;
+  attachInspectShardingCallback(FindInstruction(module.get(), "inspect"),
+                                &recorded, &cb);
+
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  EXPECT_EQ(recorded.callCount, 1);
+  ASSERT_TRUE(recorded.sharding.has_value());
+  EXPECT_EQ(*recorded.sharding, HloSharding::Replicate());
+
+  EXPECT_EQ(FindInstruction(module.get(), "inspect"), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), xla::HloOpcode::kCustomCall),
+            nullptr);
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, op::Add(op::Parameter(0), op::Parameter(0)));
+  EXPECT_TRUE(
+      ShapeUtil::Compatible(root->shape(), ShapeUtil::MakeShape(F32, {8, 4})));
+}
+
+// Verifies that an unused, unannotated InspectSharding custom-call inspects its
+// operand's sharding (for both parameter block arguments and op results) rather
+// than defaulting an unannotated result to replicated.
+TEST_P(ShardyXLATest, InspectShardingUnannotatedResultUsesOperandSharding) {
+  const char* const hloString = R"(
+    HloModule main, num_partitions=2
+
+    ENTRY %main {
+      %p0 = f32[8] parameter(0), sharding={devices=[2]<=[2]}
+      %inspect_param = f32[8] custom-call(%p0),
+        custom_call_target="InspectSharding", custom_call_has_side_effect=true,
+        frontend_attributes={xla.sdy.sharding_rule="#sdy.op_sharding_rule<([i])->([j]) {i=8, j=8}>"}
+      %add = f32[8] add(%p0, %p0), sharding={devices=[2]<=[2]}
+      %inspect_op = f32[8] custom-call(%add),
+        custom_call_target="InspectSharding", custom_call_has_side_effect=true,
+        frontend_attributes={xla.sdy.sharding_rule="#sdy.op_sharding_rule<([i])->([j]) {i=8, j=8}>"}
+      ROOT %out = f32[8] multiply(%add, %add), sharding={devices=[2]<=[2]}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  RecordedInspectSharding recordedParam;
+  JAX_InspectSharding_Callback cbParam;
+  attachInspectShardingCallback(FindInstruction(module.get(), "inspect_param"),
+                                &recordedParam, &cbParam);
+  RecordedInspectSharding recordedOp;
+  JAX_InspectSharding_Callback cbOp;
+  attachInspectShardingCallback(FindInstruction(module.get(), "inspect_op"),
+                                &recordedOp, &cbOp);
+
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  EXPECT_EQ(recordedParam.callCount, 1);
+  ASSERT_TRUE(recordedParam.sharding.has_value());
+  EXPECT_EQ(*recordedParam.sharding, HloSharding::IotaTile({2}));
+
+  EXPECT_EQ(recordedOp.callCount, 1);
+  ASSERT_TRUE(recordedOp.sharding.has_value());
+  EXPECT_EQ(*recordedOp.sharding, HloSharding::IotaTile({2}));
+
+  EXPECT_EQ(FindInstruction(module.get(), "inspect_param"), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), "inspect_op"), nullptr);
+}
+
+// Verifies that InspectSharding inside a partially manual computation reports
+// sharding only along the remaining free mesh axes.
+TEST_P(ShardyXLATest, InspectShardingManualComputationPartialManual) {
+  const char* const hloString = R"(
+    HloModule sdy_manual_partial, num_partitions=4,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["a"=2, "b"=2]>}}
+
+    xla.sdy.manual_computation_body.0 {
+      %arg0 = f32[4,8] parameter(0)
+      %inspect = f32[4,8] custom-call(%arg0), custom_call_target="InspectSharding",
+        custom_call_has_side_effect=true
+      ROOT %mul = f32[4,8] multiply(%inspect, %inspect)
+    }
+
+    ENTRY %main {
+      %p0 = f32[8,8] parameter(0), sharding={devices=[2,2]<=[4]},
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"a\"}, {\"b\"}]>"}
+      %g2l = (f32[4,8]) custom-call(%p0), custom_call_target="xla.sdy.GlobalToLocalShape",
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {\"b\"}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>"
+        }
+      %local_param = f32[4,8] get-tuple-element(%g2l), index=0
+      %call = f32[4,8] call(%local_param), to_apply=xla.sdy.manual_computation_body.0
+      ROOT %l2g = f32[8,8] custom-call(%call), custom_call_target="xla.sdy.LocalToGlobalShape",
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {\"b\"}]>]>"
+        }
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  RecordedInspectSharding recorded;
+  JAX_InspectSharding_Callback cb;
+  attachInspectShardingCallback(FindInstruction(module.get(), "inspect"),
+                                &recorded, &cb);
+
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardy(module.get(), /*stablehloImport=*/false,
+            /*runSdyShardingPropagation=*/true, /*expectChanged=*/true,
+            propagationOptions);
+
+  // Axis "a" is manual, so only free axis "b" shards dim 1 (replicated on "a").
+  EXPECT_EQ(recorded.callCount, 1);
+  ASSERT_TRUE(recorded.sharding.has_value());
+  EXPECT_FALSE(recorded.sharding->IsReplicated());
+  EXPECT_EQ(*recorded.sharding, HloSharding::PartialTile(
+                                    TileAssignment({1, 2, 2}, {2, 2}, {1, 0})));
+
+  EXPECT_EQ(FindInstruction(module.get(), "inspect"), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), xla::HloOpcode::kCustomCall),
+            nullptr);
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, op::Multiply(op::Parameter(0), op::Parameter(0)));
+  EXPECT_TRUE(
+      ShapeUtil::Compatible(root->shape(), ShapeUtil::MakeShape(F32, {4, 4})));
+}
+
+TEST_P(ShardyXLATest, TopKBatchMajorSmallKConvertGlobalToLocal) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    HloModule main, num_partitions=4, allow_spmd_sharding_propagation_to_output={true}
+
+    ENTRY %main {
+      %p0 = s32[16,512]{1,0} parameter(0), sharding={devices=[1,4]<=[4]}
+      ROOT %topk = s32[16,4]{1,0} custom-call(%p0),
+        custom_call_target="TopKBatchMajorSmallK",
+        operand_layout_constraints={s32[16,512]{1,0}}
+    })"));
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  const HloInstruction* allGather =
+      FindInstruction(module.get(), xla::HloOpcode::kAllGather);
+  ASSERT_NE(allGather, nullptr);
+  EXPECT_TRUE(ShapeUtil::Compatible(allGather->shape(),
+                                    ShapeUtil::MakeShape(S32, {16, 512})));
+  const HloInstruction* topk =
+      FindInstruction(module.get(), xla::HloOpcode::kCustomCall);
+  ASSERT_NE(topk, nullptr);
+  EXPECT_EQ(topk->custom_call_target(), "TopKBatchMajorSmallK");
+  EXPECT_EQ(topk->operand(0), allGather);
+  EXPECT_TRUE(
+      ShapeUtil::Compatible(topk->shape(), ShapeUtil::MakeShape(S32, {16, 4})));
+}
+
+// Verifies that an error reported via InspectShardingSetError aborts ShardyXLA
+// partitioning and propagates the callback error status.
+TEST_P(ShardyXLATest, InspectShardingCallbackErrorPropagated) {
+  const char* const hloString = R"(
+    HloModule main, num_partitions=4
+
+    ENTRY %main {
+      %p0 = f32[8,4] parameter(0), sharding={devices=[2,2]<=[4]}
+      %inspect = f32[8,4] custom-call(%p0), custom_call_target="InspectSharding",
+        custom_call_has_side_effect=true
+      ROOT %out = f32[8,4] multiply(%inspect, %inspect)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  JAX_InspectSharding_Callback cb;
+  cb.data = nullptr;
+  cb.call = +[](void* /*data*/, JAX_InspectSharding_Callback_Args* args) {
+    jax::InspectShardingSetError(args, "simulated inspect_sharding error");
+  };
+  HloInstruction* inspect = FindInstruction(module.get(), "inspect");
+  ASSERT_NE(inspect, nullptr);
+  inspect->set_raw_backend_config_string(
+      std::string(reinterpret_cast<const char*>(&cb), sizeof(cb)));
+
+  // Prepare sharding format directly so we can assert on ShardyXLA::Run status.
+  bool enableV3 =
+      GetParam() == xla::test_only::ShardingFormatPicker::ShardingType::kNamed;
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_enable_hlo_sharding_v3(enableV3);
+  module->add_frontend_attribute(std::string(xla::sdy::kImportMhloShardings),
+                                 "t");
+  xla::test_only::ShardingFormatPicker formatPicker(GetParam());
+  ASSERT_THAT(formatPicker.Run(module.get()), IsOk());
+
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/true, propagationOptions)
+                  .Run(module.get()),
+              StatusIs(absl::StatusCode::kUnknown,
+                       HasSubstr("simulated inspect_sharding error")));
+}
+
+// Verifies end-to-end `ShardyXLA` HLO round-trip (`HloModule -> StableHLO ->
+// Shardy -> VerifiedHloModule`) for a 2D batch-and-database-sharded
+// `@PartialReduce` under `kConvertGlobalToLocal`. Detailed lowering variants
+// are covered in `test/partial_reduce_export.mlir`.
+TEST_P(ShardyXLATest, PartialReduceConvertGlobalToLocal) {
+  const char* const hloString = R"(
+    HloModule main, num_partitions=8, allow_spmd_sharding_propagation_to_output={true}
+
+    %gt_comparator (lhs_val: f32[], rhs_val: f32[], lhs_idx: s32[], rhs_idx: s32[]) -> pred[] {
+      %lhs_val = f32[] parameter(0)
+      %rhs_val = f32[] parameter(1)
+      %lhs_idx = s32[] parameter(2)
+      %rhs_idx = s32[] parameter(3)
+      ROOT %cmp = pred[] compare(%lhs_val, %rhs_val), direction=GT
+    }
+
+    ENTRY %main {
+      %scores = f32[8,10000] parameter(0), sharding={devices=[2,4]<=[8]}
+      %iota = s32[8,10000] iota(), iota_dimension=1, sharding={devices=[2,4]<=[8]}
+      %init_val = f32[] constant(-inf)
+      %init_idx = s32[] constant(-1)
+      ROOT %pr = (f32[8,384]{1,0:T(4,128)}, s32[8,384]{1,0:T(4,128)}) custom-call(%scores, %iota, %init_val, %init_idx),
+        custom_call_target="PartialReduce",
+        called_computations={%gt_comparator},
+        backend_config="{\"log2_reduction\": 5, \"reduction_dim\": 1, \"to_apply_type\": \"comparator\", \"top_k\": 10, \"recall_target\": 0.95}"
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  const HloInstruction* stageOneCall =
+      FindInstruction(module.get(), xla::HloOpcode::kCustomCall);
+  ASSERT_NE(stageOneCall, nullptr);
+  EXPECT_EQ(stageOneCall->custom_call_target(), "PartialReduce");
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      stageOneCall->shape(),
+      ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(F32, {4, 128}),
+                                 ShapeUtil::MakeShape(S32, {4, 128})})));
+  EXPECT_THAT(stageOneCall->raw_backend_config_string(),
+              HasSubstr("\"log2_reduction\":5"));
+  EXPECT_NE(FindInstruction(module.get(), xla::HloOpcode::kAllGather), nullptr);
+  EXPECT_NE(FindInstruction(module.get(), xla::HloOpcode::kReduce), nullptr);
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      module->entry_computation()->root_instruction()->shape(),
+      ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(F32, {4, 384}),
+                                 ShapeUtil::MakeShape(S32, {4, 384})})));
+}
+
+TEST_P(ShardyXLATest, InvertDiagBlocksAndCompactWyConvertGlobalToLocal) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    HloModule main, num_partitions=4, allow_spmd_sharding_propagation_to_output={true,true,true,true,true,true}
+
+    ENTRY %main {
+      %p0 = f32[8,8]{1,0} parameter(0), sharding={devices=[2,2]<=[4]}
+      %lower = f32[8,8]{0,1} custom-call(%p0),
+        custom_call_target="InvertDiagBlocksLowerTriangular",
+        operand_layout_constraints={f32[8,8]{1,0}},
+        sharding={devices=[2,2]<=[4]}
+      %upper = f32[8,8]{0,1} custom-call(%p0),
+        custom_call_target="InvertDiagBlocksUpperTriangular",
+        operand_layout_constraints={f32[8,8]{1,0}},
+        sharding={devices=[2,2]<=[4]}
+      %p1 = f32[6,16,16]{1,2,0} parameter(1), sharding={devices=[2,1,2]<=[4]}
+      %wy = f32[6,16,16]{2,1,0} custom-call(%p1),
+        custom_call_target="CompactWyHelper",
+        operand_layout_constraints={f32[6,16,16]{1,2,0}},
+        sharding={devices=[2,1,2]<=[4]}
+      %p2_re = f32[4,16,16]{1,2,0} parameter(2), sharding={devices=[2,1,2]<=[4]}
+      %p2_im = f32[4,16,16]{1,2,0} parameter(3), sharding={devices=[2,1,2]<=[4]}
+      %wy_c64 = (f32[4,16,16]{2,1,0}, f32[4,16,16]{2,1,0}) custom-call(%p2_re, %p2_im),
+        custom_call_target="CompactWyHelper",
+        operand_layout_constraints={f32[4,16,16]{1,2,0}, f32[4,16,16]{1,2,0}},
+        sharding={{devices=[2,1,2]<=[4]}, {devices=[2,1,2]<=[4]}}
+      %wy_re = f32[4,16,16]{2,1,0} get-tuple-element(%wy_c64), index=0
+      %p3 = f32[64,1,16,16]{0,3,2,1} parameter(4), sharding={devices=[2,1,2,1]<=[2,2]T(1,0)}
+      %lane_batched = f32[64,1,16,16]{0,2,3,1} custom-call(%p3),
+        custom_call_target="InvertDiagBlocksLowerTriangular",
+        operand_layout_constraints={f32[64,1,16,16]{0,3,2,1}},
+        sharding={devices=[2,1,1,2]<=[4]}
+      %p4_re = f32[4,16,8]{2,1,0} parameter(5), sharding={devices=[2,2,1]<=[2,2]T(1,0)}
+      %p4_im = f32[4,16,8]{2,1,0} parameter(6), sharding={devices=[2,2,1]<=[2,2]T(1,0)}
+      %qr_c64 = (f32[4,16,8]{2,1,0}, f32[4,16,8]{2,1,0}, f32[4,8]{1,0}, f32[4,8]{1,0}) custom-call(%p4_re, %p4_im),
+        custom_call_target="QrDecompositionBlock",
+        operand_layout_constraints={f32[4,16,8]{2,1,0}, f32[4,16,8]{2,1,0}},
+        sharding={{devices=[2,1,2]<=[4]}, {devices=[2,1,2]<=[4]}, {devices=[2,2]<=[4]}, {devices=[2,2]<=[4]}}
+      %qr_re = f32[4,16,8]{2,1,0} get-tuple-element(%qr_c64), index=0
+      ROOT %out = (f32[8,8]{0,1}, f32[8,8]{0,1}, f32[6,16,16]{2,1,0}, f32[4,16,16]{2,1,0}, f32[64,1,16,16]{0,2,3,1}, f32[4,16,8]{2,1,0}) tuple(%lower, %upper, %wy, %wy_re, %lane_batched, %qr_re)
+    })"));
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  EXPECT_NE(FindInstruction(module.get(), xla::HloOpcode::kAllGather), nullptr);
+  int customCallCount = 0;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() != xla::HloOpcode::kCustomCall) {
+      continue;
+    }
+    ++customCallCount;
+    if (inst->custom_call_target() == "InvertDiagBlocksLowerTriangular" ||
+        inst->custom_call_target() == "InvertDiagBlocksUpperTriangular") {
+      if (inst->shape().dimensions().size() == 4) {
+        EXPECT_EQ(inst->shape(), ShapeUtil::MakeShapeWithDenseLayout(
+                                     F32, {16, 1, 16, 16}, {0, 2, 3, 1}));
+      } else {
+        EXPECT_TRUE(ShapeUtil::Compatible(inst->shape(),
+                                          ShapeUtil::MakeShape(F32, {8, 8})));
+      }
+    } else if (inst->custom_call_target() == "QrDecompositionBlock") {
+      EXPECT_TRUE(ShapeUtil::Compatible(
+          inst->shape(),
+          ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(F32, {2, 16, 8}),
+                                     ShapeUtil::MakeShape(F32, {2, 16, 8}),
+                                     ShapeUtil::MakeShape(F32, {2, 8}),
+                                     ShapeUtil::MakeShape(F32, {2, 8})})));
+    } else if (inst->custom_call_target() == "CompactWyHelper") {
+      if (inst->shape().IsTuple()) {
+        EXPECT_TRUE(ShapeUtil::Compatible(
+            inst->shape(), ShapeUtil::MakeTupleShape(
+                               {ShapeUtil::MakeShape(F32, {1, 16, 16}),
+                                ShapeUtil::MakeShape(F32, {1, 16, 16})})));
+      } else {
+        EXPECT_TRUE(ShapeUtil::Compatible(
+            inst->shape(), ShapeUtil::MakeShape(F32, {3, 16, 16})));
+      }
+    }
+  }
+  EXPECT_EQ(customCallCount, 6);
+}
+
+TEST_P(ShardyXLATest, EighTpuConvertGlobalToLocal) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    HloModule main, num_partitions=4, allow_spmd_sharding_propagation_to_output={true,true,true,true,true,true}
+
+    ENTRY %main {
+      %p0 = f32[8,8]{1,0} parameter(0), sharding={devices=[2,2]<=[4]}
+      %eigh_2d = (f32[8]{0}, f32[8]{0}, f32[8,8]{1,0}, f32[8,8]{1,0}, f32[8,8]{1,0}, f32[8,8]{1,0}) custom-call(%p0, %p0, %p0, %p0),
+        custom_call_target="EighTpu",
+        operand_layout_constraints={f32[8,8]{1,0}, f32[8,8]{1,0}, f32[8,8]{1,0}, f32[8,8]{1,0}},
+        sharding={{devices=[2,2]<=[4] last_tile_dim_replicate}, {devices=[2,2]<=[4] last_tile_dim_replicate}, {devices=[2,2]<=[2,2]T(1,0)}, {devices=[2,2]<=[2,2]T(1,0)}, {devices=[2,2]<=[2,2]T(1,0)}, {devices=[2,2]<=[2,2]T(1,0)}}
+      %w_2d = f32[8]{0} get-tuple-element(%eigh_2d), index=0
+      %v_2d = f32[8,8]{1,0} get-tuple-element(%eigh_2d), index=2
+      %p1 = f32[6,8,8]{2,1,0} parameter(1), sharding={devices=[2,2,1]<=[4]}
+      %eigh_xy_none = (f32[6,8]{1,0}, f32[6,8]{1,0}, f32[6,8,8]{2,1,0}, f32[6,8,8]{2,1,0}, f32[6,8,8]{2,1,0}, f32[6,8,8]{2,1,0}) custom-call(%p1, %p1, %p1, %p1),
+        custom_call_target="EighTpu",
+        operand_layout_constraints={f32[6,8,8]{2,1,0}, f32[6,8,8]{2,1,0}, f32[6,8,8]{2,1,0}, f32[6,8,8]{2,1,0}}
+      %w_xy_none = f32[6,8]{1,0} get-tuple-element(%eigh_xy_none), index=0
+      %v_xy_none = f32[6,8,8]{2,1,0} get-tuple-element(%eigh_xy_none), index=2
+      %p2 = f32[5,8,8]{2,1,0} parameter(2), sharding={devices=[1,2,2]<=[4]}
+      %eigh_none_xy = (f32[5,8]{1,0}, f32[5,8]{1,0}, f32[5,8,8]{2,1,0}, f32[5,8,8]{2,1,0}, f32[5,8,8]{2,1,0}, f32[5,8,8]{2,1,0}) custom-call(%p2, %p2, %p2, %p2),
+        custom_call_target="EighTpu",
+        operand_layout_constraints={f32[5,8,8]{2,1,0}, f32[5,8,8]{2,1,0}, f32[5,8,8]{2,1,0}, f32[5,8,8]{2,1,0}}
+      %w_none_xy = f32[5,8]{1,0} get-tuple-element(%eigh_none_xy), index=0
+      %v_none_xy = f32[5,8,8]{2,1,0} get-tuple-element(%eigh_none_xy), index=2
+      ROOT %out = (f32[8]{0}, f32[8,8]{1,0}, f32[6,8]{1,0}, f32[6,8,8]{2,1,0}, f32[5,8]{1,0}, f32[5,8,8]{2,1,0}) tuple(%w_2d, %v_2d, %w_xy_none, %v_xy_none, %w_none_xy, %v_none_xy)
+    })"));
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  EXPECT_NE(FindInstruction(module.get(), xla::HloOpcode::kAllGather), nullptr);
+  std::vector<Shape> customCallShapes;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == xla::HloOpcode::kCustomCall) {
+      EXPECT_EQ(inst->custom_call_target(), "EighTpu");
+      customCallShapes.push_back(inst->shape());
+    }
+  }
+  ASSERT_EQ(customCallShapes.size(), 3);
+  auto expectedTuple = [](const Shape& w, const Shape& v) {
+    return ShapeUtil::MakeTupleShape({w, w, v, v, v, v});
+  };
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      customCallShapes[0], expectedTuple(ShapeUtil::MakeShape(F32, {8}),
+                                         ShapeUtil::MakeShape(F32, {8, 8}))));
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      customCallShapes[1],
+      expectedTuple(ShapeUtil::MakeShape(F32, {3, 8}),
+                    ShapeUtil::MakeShape(F32, {3, 8, 8}))));
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      customCallShapes[2],
+      expectedTuple(ShapeUtil::MakeShape(F32, {5, 8}),
+                    ShapeUtil::MakeShape(F32, {5, 8, 8}))));
+}
+
+// End-to-end smoke test confirming valid cross-device-order reshard lowering
+// succeeds under shardy-verbose (kShardyVerbose in xla_dump_hlo_pass_re) even
+// when verifySingleMeshConsistency starts false. Because
+// VerifySingleMeshConsistencyPass leaves valid IR unchanged, invalid-IR
+// rejection and pass-level option wiring are covered in Shardy export tests.
+TEST_P(ShardyXLATest, ShardyVerboseLowersCrossDeviceOrderReshardsSmokeTest) {
+  const char* const hloString = R"(
+    HloModule main, num_partitions=8
+
+    ENTRY %main (Arg_0: f32[8,16], Arg_1: f32[8,16]) -> f32[8,16] {
+      %Arg_0 = f32[8,16]{1,0} parameter(0), sharding={devices=[2,4]<=[8]}
+      %Arg_1 = f32[8,16]{1,0} parameter(1), sharding={devices=[4,2]<=[2,4]T(1,0)}
+      ROOT %add = f32[8,16]{1,0} add(%Arg_0, %Arg_1), sharding={devices=[4,2]<=[2,4]T(1,0)}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  module->mutable_config().mutable_debug_options().set_xla_dump_hlo_pass_re(
+      std::string(kShardyVerbose));
+
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  propagationOptions.verifySingleMeshConsistency = false;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_TRUE(
+      ShapeUtil::Compatible(root->shape(), ShapeUtil::MakeShape(F32, {2, 8})));
+}
+
+struct ShardyXLADumpTestCase {
+  std::string testName;
+  std::string moduleName;
+  std::string passRe;
+  std::string moduleRe;
+  bool enableDumping;
+  bool expectDump;
+};
+
+class ShardyXLADumpTest
+    : public ShardyXLATestV2Only,
+      public ::testing::WithParamInterface<ShardyXLADumpTestCase> {};
+
+TEST_P(ShardyXLADumpTest, RespectsDumpOptions) {
+  const ShardyXLADumpTestCase& param = GetParam();
+  ASSERT_OK_AND_ASSIGN(
+      tsl::testing::TemporaryDirectory tempDir,
+      tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
+  std::string hloString = absl::StrCat("HloModule ", param.moduleName, R"(
+    ENTRY %entry {
+      p0 = f32[6,3] parameter(0)
+      p1 = f32[6,3] parameter(1)
+      copy.p0 = f32[6,3] copy(p0)
+      copy.p1 = f32[6,3] copy(p1)
+      add = f32[6,3] add(copy.p0, copy.p1), sharding={devices=[2,1]<=[2]}
+      ROOT result = f32[6,3] copy(add)
+    })");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  DebugOptions& debugOptions = module->mutable_config().mutable_debug_options();
+  debugOptions.set_xla_enable_dumping(param.enableDumping);
+  debugOptions.set_xla_dump_to(tempDir.path());
+  debugOptions.set_xla_dump_hlo_pass_re(param.passRe);
+  debugOptions.set_xla_dump_hlo_module_re(param.moduleRe);
+
+  runShardyWithStablehloImport(module.get());
+
+  std::string shardyDir = tsl::io::JoinPath(tempDir.path(), "shardy");
+  std::vector<std::string> dumpFiles;
+  ASSERT_THAT(tsl::Env::Default()->GetMatchingPaths(
+                  tsl::io::JoinPath(shardyDir, "*", "*.mlir"), &dumpFiles),
+              IsOk());
+  if (param.expectDump) {
+    EXPECT_THAT(tsl::Env::Default()->IsDirectory(shardyDir), IsOk());
+    EXPECT_THAT(dumpFiles, Not(IsEmpty()));
+  } else {
+    EXPECT_THAT(tsl::Env::Default()->IsDirectory(shardyDir), Not(IsOk()));
+    EXPECT_THAT(dumpFiles, IsEmpty());
+  }
+}
+
+TEST_F(ShardyXLATestV2Only, DumpToSpongeRespectsTestUndeclaredOutputsDir) {
+  std::string savedOutputsDir;
+  bool hadOutputsDir = tsl::io::GetTestUndeclaredOutputsDir(&savedOutputsDir);
+  absl::Cleanup restoreEnv = [&] {
+    if (hadOutputsDir) {
+      tsl::setenv("TEST_UNDECLARED_OUTPUTS_DIR", savedOutputsDir.c_str(),
+                  /*overwrite=*/true);
+    } else {
+      tsl::unsetenv("TEST_UNDECLARED_OUTPUTS_DIR");
+    }
+  };
+
+  constexpr absl::string_view kHloString = R"(
+    HloModule sponge_module
+    ENTRY %entry {
+      p0 = f32[6,3] parameter(0)
+      p1 = f32[6,3] parameter(1)
+      copy.p0 = f32[6,3] copy(p0)
+      copy.p1 = f32[6,3] copy(p1)
+      add = f32[6,3] add(copy.p0, copy.p1), sharding={devices=[2,1]<=[2]}
+      ROOT result = f32[6,3] copy(add)
+    })";
+
+  // 1. Unset TEST_UNDECLARED_OUTPUTS_DIR: should not crash or dump.
+  tsl::unsetenv("TEST_UNDECLARED_OUTPUTS_DIR");
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(kHloString));
+    DebugOptions& debugOptions =
+        module->mutable_config().mutable_debug_options();
+    debugOptions.set_xla_dump_to("sponge");
+    debugOptions.set_xla_dump_hlo_pass_re(".*shardy.*");
+    runShardyWithStablehloImport(module.get());
+  }
+
+  // 2. Empty TEST_UNDECLARED_OUTPUTS_DIR: should not dump into relative path.
+  tsl::setenv("TEST_UNDECLARED_OUTPUTS_DIR", "", /*overwrite=*/true);
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(kHloString));
+    DebugOptions& debugOptions =
+        module->mutable_config().mutable_debug_options();
+    debugOptions.set_xla_dump_to("sponge");
+    debugOptions.set_xla_dump_hlo_pass_re(".*shardy.*");
+    runShardyWithStablehloImport(module.get());
+  }
+
+  // 3. Valid TEST_UNDECLARED_OUTPUTS_DIR: dumps into that directory.
+  ASSERT_OK_AND_ASSIGN(
+      tsl::testing::TemporaryDirectory tempDir,
+      tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
+  tsl::setenv("TEST_UNDECLARED_OUTPUTS_DIR", tempDir.path().c_str(),
+              /*overwrite=*/true);
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(kHloString));
+    DebugOptions& debugOptions =
+        module->mutable_config().mutable_debug_options();
+    debugOptions.set_xla_dump_to("sponge");
+    debugOptions.set_xla_dump_hlo_pass_re(".*shardy.*");
+    runShardyWithStablehloImport(module.get());
+  }
+  std::string shardyDir = tsl::io::JoinPath(tempDir.path(), "shardy");
+  std::vector<std::string> dumpFiles;
+  ASSERT_THAT(tsl::Env::Default()->GetMatchingPaths(
+                  tsl::io::JoinPath(shardyDir, "*", "*.mlir"), &dumpFiles),
+              IsOk());
+  EXPECT_THAT(tsl::Env::Default()->IsDirectory(shardyDir), IsOk());
+  EXPECT_THAT(dumpFiles, Not(IsEmpty()));
+}
+
+constexpr absl::string_view kTestCApiCustomPartitionTarget =
+    "TestCApiCustomSPMDPartitioning";
+
+// Registers one stateless C-API custom call partitioner once per test process
+// to exercise `custom_partition_callback.cc` end-to-end.
+void ensureTestCApiCustomPartitionerRegistered() {
+  static const bool kRegistered = []() {
+    static JAX_CustomCallPartitioner_Callbacks callbacks = {};
+    callbacks.version = 0;
+    callbacks.dtor = +[](JAX_CustomCallPartitioner_Callbacks*) {};
+    callbacks.partition = +[](JAX_CustomCallPartitioner_Callbacks* /*data*/,
+                              JAX_CustomCallPartitioner_Partition_Args* args) {
+      auto parsed = jax::ReadArgs(args);
+      if (!parsed.ok()) {
+        jax::PopulateResults(parsed.status(), args);
+        return;
+      }
+      auto& [argShapes, argShardings, resultShape, resultSharding,
+             backendConfig] = *parsed;
+      HloSharding expectedS0 = HloSharding::IotaTile({2, 2});
+      HloSharding expectedS1 =
+          HloSharding::PartialTile(TileAssignment({2, 2}, {2, 2}, {1, 0}));
+      EXPECT_EQ(argShapes.size(), 2);
+      EXPECT_TRUE(
+          ShapeUtil::Equal(argShapes[0], ShapeUtil::MakeShape(F32, {8, 4})));
+      EXPECT_TRUE(
+          ShapeUtil::Equal(argShapes[1], ShapeUtil::MakeShape(F32, {4})));
+      EXPECT_TRUE(ShapeUtil::Equal(
+          resultShape,
+          ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(F32, {8, 4}),
+                                     ShapeUtil::MakeShape(F32, {4})})));
+      EXPECT_EQ(argShardings[0], expectedS0);
+      EXPECT_EQ(argShardings[1], expectedS1);
+      EXPECT_TRUE(resultSharding.has_value() && resultSharding->IsTuple());
+
+      const char* const mlirModule = R"(
+      module {
+        func.func @main(%arg0: tensor<4x2xf32>, %arg1: tensor<2xf32>)
+            -> (tensor<4x2xf32>, tensor<2xf32>) {
+          %bcast = stablehlo.broadcast_in_dim %arg1, dims = [1]
+              : (tensor<2xf32>) -> tensor<4x2xf32>
+          %sum = stablehlo.add %arg0, %bcast : tensor<4x2xf32>
+          %sq = stablehlo.multiply %arg1, %arg1 : tensor<2xf32>
+          return %sum, %sq : tensor<4x2xf32>, tensor<2xf32>
+        }
+      })";
+      jax::PopulateResults(
+          std::make_tuple(std::string(mlirModule),
+                          std::vector<HloSharding>{expectedS0, expectedS1},
+                          *resultSharding),
+          args);
+    };
+    RegisterCustomCallPartitioner(
+        kTestCApiCustomPartitionTarget,
+        jax::CreateCApiCustomCallPartitioner(&callbacks));
+    return true;
+  }();
+  (void)kRegistered;
+}
+
+// Lightweight C++ `CustomCallPartitioner` backed by a test lambda.
+class LambdaCustomCallPartitioner : public CustomCallPartitioner {
+ public:
+  using PartitionFn =
+      std::function<absl::StatusOr<std::optional<CustomCallPartitionResult>>(
+          absl::Span<const Shape> argShapes,
+          absl::Span<const std::optional<HloSharding>> argShardings,
+          const Shape& resultShape,
+          const std::optional<HloSharding>& resultSharding,
+          absl::string_view backendConfig)>;
+
+  explicit LambdaCustomCallPartitioner(PartitionFn fn) : fn_(std::move(fn)) {}
+
+  bool SupportsMlirPartitioning() const override { return true; }
+
+  absl::StatusOr<std::optional<CustomCallPartitionResult>> PartitionToMlir(
+      absl::Span<const Shape> argShapes,
+      absl::Span<const std::optional<HloSharding>> argShardings,
+      const Shape& resultShape,
+      const std::optional<HloSharding>& resultSharding,
+      absl::string_view backendConfig) const override {
+    return fn_(argShapes, argShardings, resultShape, resultSharding,
+               backendConfig);
+  }
+
+ private:
+  PartitionFn fn_;
+};
+
+// Registers a unique `CustomCallPartitioner` for the active test instantiation
+// and points every custom call in `insts` at its target name.
+void registerTestCustomCallPartitioner(
+    absl::Span<HloInstruction* const> insts,
+    std::unique_ptr<CustomCallPartitioner> partitioner,
+    absl::string_view suffix = "") {
+  static std::atomic<int64_t> nextId{0};
+  std::string target = absl::StrCat(
+      "TestCustomSPMD_", UnitTest::GetInstance()->current_test_info()->name(),
+      suffix, "_", nextId.fetch_add(1, std::memory_order_relaxed));
+  RegisterCustomCallPartitioner(target, std::move(partitioner));
+  for (HloInstruction* inst : insts) {
+    inst->set_custom_call_target(target);
+  }
+}
+
+void registerTestCustomCallPartitioner(
+    absl::Span<HloInstruction* const> insts,
+    LambdaCustomCallPartitioner::PartitionFn fn,
+    absl::string_view suffix = "") {
+  registerTestCustomCallPartitioner(
+      insts, std::make_unique<LambdaCustomCallPartitioner>(std::move(fn)),
+      suffix);
+}
+
+// Verifies multi-operand, multi-result tuple C-API custom call partitioning
+// passes exact global shapes and V2 shardings and lowers @main cleanly without
+// introducing boundary collectives when shardings already match.
+TEST_P(ShardyXLATest, CustomSPMDPartitioningMultiResultTuple) {
+  ensureTestCApiCustomPartitionerRegistered();
+  const char* const hloString = R"(
+    HloModule main, num_partitions=4
+
+    ENTRY %main {
+      %p0 = f32[8,4] parameter(0), sharding={devices=[2,2]<=[4]}
+      %p1 = f32[4] parameter(1), sharding={devices=[2,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+      ROOT %call = (f32[8,4], f32[4]) custom-call(%p0, %p1),
+        custom_call_target="TestCApiCustomSPMDPartitioning",
+        sharding={{devices=[2,2]<=[4]}, {devices=[2,2]<=[2,2]T(1,0) last_tile_dim_replicate}}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  EXPECT_EQ(FindInstruction(module.get(), xla::HloOpcode::kCustomCall),
+            nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), xla::HloOpcode::kAllGather), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), xla::HloOpcode::kCollectivePermute),
+            nullptr);
+  const HloComputation* entry = module->entry_computation();
+  EXPECT_TRUE(ShapeUtil::Compatible(entry->parameter_instruction(0)->shape(),
+                                    ShapeUtil::MakeShape(F32, {4, 2})));
+  EXPECT_TRUE(ShapeUtil::Compatible(entry->parameter_instruction(1)->shape(),
+                                    ShapeUtil::MakeShape(F32, {2})));
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      entry->root_instruction()->shape(),
+      ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(F32, {4, 2}),
+                                 ShapeUtil::MakeShape(F32, {2})})));
+}
+
+// Verifies that when the partition callback overrides operand and result
+// shardings (e.g. forcing replication on sharded inputs/outputs), Shardy emits
+// the required boundary collective reshards.
+TEST_P(ShardyXLATest, CustomSPMDPartitioningShardingOverride) {
+  const char* const hloString = R"(
+    HloModule main, num_partitions=4
+
+    ENTRY %main {
+      %p0 = f32[8,4] parameter(0), sharding={devices=[2,2]<=[4]}
+      ROOT %call = f32[8,4] custom-call(%p0),
+        custom_call_target="Placeholder",
+        sharding={devices=[2,2]<=[4]},
+        frontend_attributes={xla.sdy.sharding_rule="#sdy.op_sharding_rule<([i, j])->([i, j]) {i=8, j=4}, custom>"}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+
+  registerTestCustomCallPartitioner(
+      {FindInstruction(module.get(), "call")},
+      [](absl::Span<const Shape> /*argShapes*/,
+         absl::Span<const std::optional<HloSharding>> argShardings,
+         const Shape& /*resultShape*/,
+         const std::optional<HloSharding>& resultSharding,
+         absl::string_view /*backendConfig*/)
+          -> absl::StatusOr<std::optional<CustomCallPartitionResult>> {
+        EXPECT_EQ(argShardings[0], HloSharding::IotaTile({2, 2}));
+        EXPECT_EQ(resultSharding, HloSharding::IotaTile({2, 2}));
+        const char* const mlirModule = R"(
+      module {
+        func.func @main(%arg0: tensor<8x4xf32>) -> tensor<8x4xf32> {
+          %neg = stablehlo.negate %arg0 : tensor<8x4xf32>
+          return %neg : tensor<8x4xf32>
+        }
+      })";
+        return CustomCallPartitionResult{
+            std::string(mlirModule),
+            {HloSharding::Replicate()},
+            HloSharding::Replicate(),
+        };
+      });
+
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  EXPECT_EQ(FindInstruction(module.get(), xla::HloOpcode::kCustomCall),
+            nullptr);
+  EXPECT_NE(FindInstruction(module.get(), xla::HloOpcode::kAllGather), nullptr);
+  EXPECT_NE(FindInstruction(module.get(), xla::HloOpcode::kDynamicSlice),
+            nullptr);
+  const HloInstruction* negate =
+      FindInstruction(module.get(), xla::HloOpcode::kNegate);
+  ASSERT_NE(negate, nullptr);
+  EXPECT_TRUE(ShapeUtil::Compatible(negate->shape(),
+                                    ShapeUtil::MakeShape(F32, {8, 4})));
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      module->entry_computation()->root_instruction()->shape(),
+      ShapeUtil::MakeShape(F32, {4, 2})));
+}
+
+// Verifies uneven global shape partitioning (`f32[14]` across 4 shards ->
+// shard shape `f32[4]`) passes unpadded `f32[14]` to callbacks and inserts
+// pad-to-16 before partitioning and slice-to-14 after gathering.
+TEST_P(ShardyXLATest, CustomSPMDPartitioningUnevenPadding) {
+  const char* const hloString = R"(
+    HloModule main, num_partitions=4
+
+    ENTRY %main {
+      %p0 = f32[14] parameter(0)
+      %call0 = f32[14] custom-call(%p0),
+        custom_call_target="Placeholder",
+        sharding={devices=[4]<=[4]}
+      %call1 = f32[14] custom-call(%call0),
+        custom_call_target="Placeholder",
+        sharding={devices=[4]<=[4]}
+      ROOT %out = f32[14] add(%call1, %call1)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+
+  auto callCount = std::make_shared<int>(0);
+  registerTestCustomCallPartitioner(
+      {FindInstruction(module.get(), "call0"),
+       FindInstruction(module.get(), "call1")},
+      [callCount](absl::Span<const Shape> argShapes,
+                  absl::Span<const std::optional<HloSharding>> /*argShardings*/,
+                  const Shape& resultShape,
+                  const std::optional<HloSharding>& /*resultSharding*/,
+                  absl::string_view /*backendConfig*/)
+          -> absl::StatusOr<std::optional<CustomCallPartitionResult>> {
+        ++(*callCount);
+        // Verify that the callback receives unpadded f32[14], not f32[16].
+        EXPECT_TRUE(
+            ShapeUtil::Equal(argShapes[0], ShapeUtil::MakeShape(F32, {14})));
+        EXPECT_TRUE(
+            ShapeUtil::Equal(resultShape, ShapeUtil::MakeShape(F32, {14})));
+        const char* const mlirModule = R"(
+      module {
+        func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+          %dbl = stablehlo.add %arg0, %arg0 : tensor<4xf32>
+          return %dbl : tensor<4xf32>
+        }
+      })";
+        return CustomCallPartitionResult{
+            std::string(mlirModule),
+            {HloSharding::IotaTile({4})},
+            HloSharding::IotaTile({4}),
+        };
+      });
+
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  EXPECT_EQ(*callCount, 2);
+  EXPECT_EQ(FindInstruction(module.get(), xla::HloOpcode::kCustomCall),
+            nullptr);
+  EXPECT_NE(FindInstruction(module.get(), xla::HloOpcode::kPad), nullptr);
+  EXPECT_NE(FindInstruction(module.get(), xla::HloOpcode::kSlice), nullptr);
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      module->entry_computation()->root_instruction()->shape(),
+      ShapeUtil::MakeShape(F32, {14})));
+}
+
+// Verifies callback module inlining across multiple custom calls and Stage 6
+// outer collectives: helper calls are inlined and DCE'd, `xla.scaled_dot`
+// composite decompositions and colliding RGV3 `sdy.mesh` symbols are renamed
+// uniquely (while unused `sdy.mesh` symbols are dropped), and positive channel
+// handles are shifted without breaking paired send/recv channels.
+TEST_P(ShardyXLATest, CustomSPMDPartitioningInlineCallbackModule) {
+  const char* const hloString = R"(
+    HloModule main, num_partitions=4
+
+    ENTRY %main {
+      %p0 = f32[8,4] parameter(0), sharding={devices=[2,2]<=[4]}
+      %call0 = f32[8,4] custom-call(%p0),
+        custom_call_target="Placeholder",
+        sharding={devices=[2,2]<=[4]}
+      ROOT %call1 = f32[8,4] custom-call(%call0),
+        custom_call_target="Placeholder",
+        sharding={devices=[2,1,2]<=[4] last_tile_dim_replicate}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+
+  registerTestCustomCallPartitioner(
+      {FindInstruction(module.get(), "call0")},
+      [](absl::Span<const Shape>, absl::Span<const std::optional<HloSharding>>,
+         const Shape&, const std::optional<HloSharding>&, absl::string_view)
+          -> absl::StatusOr<std::optional<CustomCallPartitionResult>> {
+        const char* const mlirModule = R"(
+      module {
+        func.func @helper(%x: tensor<4x2xf32>) -> tensor<4x2xf32> {
+          %neg = stablehlo.negate %x : tensor<4x2xf32>
+          return %neg : tensor<4x2xf32>
+        }
+        func.func private @scaled_dot_decomp(%x: tensor<4x2xf32>) -> tensor<4x2xf32> {
+          %add = stablehlo.add %x, %x : tensor<4x2xf32>
+          return %add : tensor<4x2xf32>
+        }
+        func.func @main(%arg0: tensor<4x2xf32>) -> tensor<4x2xf32> {
+          %h = call @helper(%arg0) : (tensor<4x2xf32>) -> tensor<4x2xf32>
+          %tok = stablehlo.after_all : !stablehlo.token
+          %send_tok = "stablehlo.send"(%h, %tok) {
+            channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+            is_host_transfer = false
+          } : (tensor<4x2xf32>, !stablehlo.token) -> !stablehlo.token
+          %recv:2 = "stablehlo.recv"(%send_tok) {
+            channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+            is_host_transfer = false
+          } : (!stablehlo.token) -> (tensor<4x2xf32>, !stablehlo.token)
+          %ar = "stablehlo.all_reduce"(%recv#0) ({
+          ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):
+            %sum = stablehlo.add %lhs, %rhs : tensor<f32>
+            stablehlo.return %sum : tensor<f32>
+          }) {
+            channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+            replica_groups = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>,
+            use_global_device_ids
+          } : (tensor<4x2xf32>) -> tensor<4x2xf32>
+          %c = stablehlo.composite "xla.scaled_dot" %ar {
+            decomposition = @scaled_dot_decomp
+          } : (tensor<4x2xf32>) -> tensor<4x2xf32>
+          return %c : tensor<4x2xf32>
+        }
+      })";
+        return CustomCallPartitionResult{
+            std::string(mlirModule),
+            {HloSharding::IotaTile({2, 2})},
+            HloSharding::IotaTile({2, 2}),
+        };
+      },
+      "_0");
+  registerTestCustomCallPartitioner(
+      {FindInstruction(module.get(), "call1")},
+      [](absl::Span<const Shape>, absl::Span<const std::optional<HloSharding>>,
+         const Shape&, const std::optional<HloSharding>&, absl::string_view)
+          -> absl::StatusOr<std::optional<CustomCallPartitionResult>> {
+        const char* const mlirModule = R"(
+      module {
+        sdy.mesh @mesh = <["x"=2, "y"=2]>
+        sdy.mesh @unused_mesh = <["u"=4]>
+        func.func private @scaled_dot_decomp(%x: tensor<4x2xf32>) -> tensor<4x2xf32> {
+          %mul = stablehlo.multiply %x, %x : tensor<4x2xf32>
+          return %mul : tensor<4x2xf32>
+        }
+        func.func @main(%arg0: tensor<4x2xf32>) -> tensor<4x2xf32> {
+          %ar = "stablehlo.all_reduce"(%arg0) ({
+          ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):
+            %sum = stablehlo.add %lhs, %rhs : tensor<f32>
+            stablehlo.return %sum : tensor<f32>
+          }) {
+            channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+            replica_groups = #stablehlo.replica_group_mesh_axes<
+                mesh = @mesh, axes = [#stablehlo.axis_ref<name = "x">]>,
+            use_global_device_ids
+          } : (tensor<4x2xf32>) -> tensor<4x2xf32>
+          %c = stablehlo.composite "xla.scaled_dot" %ar {
+            decomposition = @scaled_dot_decomp
+          } : (tensor<4x2xf32>) -> tensor<4x2xf32>
+          return %c : tensor<4x2xf32>
+        }
+      })";
+        return CustomCallPartitionResult{
+            std::string(mlirModule),
+            {HloSharding::IotaTile({2, 2})},
+            HloSharding::IotaTile({2, 2}),
+        };
+      },
+      "_1");
+
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  EXPECT_NE(FindInstruction(module.get(), HloOpcode::kNegate), nullptr);
+  for (const HloComputation* comp : module->computations()) {
+    EXPECT_THAT(comp->name(), ::testing::Not(HasSubstr("helper")));
+  }
+
+  std::vector<const HloInstruction*> compositeCalls;
+  absl::flat_hash_set<int64_t> nonSendRecvChannels;
+  int64_t sendChannel = -1;
+  int64_t recvChannel = -1;
+  for (const HloInstruction* inst :
+       module->entry_computation()->MakeInstructionPostOrder()) {
+    if (inst->opcode() == HloOpcode::kCall) {
+      EXPECT_TRUE(inst->is_composite());
+      compositeCalls.push_back(inst);
+    }
+    if (const auto* ch = DynCast<HloChannelInstruction>(inst);
+        ch && ch->channel_id().has_value()) {
+      EXPECT_GT(*ch->channel_id(), 0);
+      if (inst->opcode() == HloOpcode::kSend) {
+        sendChannel = *ch->channel_id();
+      } else if (inst->opcode() == HloOpcode::kRecv) {
+        recvChannel = *ch->channel_id();
+      } else if (inst->opcode() != HloOpcode::kSendDone &&
+                 inst->opcode() != HloOpcode::kRecvDone) {
+        EXPECT_TRUE(nonSendRecvChannels.insert(*ch->channel_id()).second);
+      }
+    }
+  }
+  ASSERT_EQ(compositeCalls.size(), 2);
+  EXPECT_EQ(compositeCalls[0]->to_apply()->root_instruction()->opcode(),
+            HloOpcode::kAdd);
+  EXPECT_EQ(compositeCalls[1]->to_apply()->root_instruction()->opcode(),
+            HloOpcode::kMultiply);
+  EXPECT_EQ(compositeCalls[1]->operand(0)->opcode(), HloOpcode::kAllReduce);
+  EXPECT_EQ(
+      compositeCalls[1]->operand(0)->device_list()->flattened_replica_groups(),
+      (std::vector<std::vector<int64_t>>{{0, 2}, {1, 3}}));
+  EXPECT_GT(sendChannel, 0);
+  EXPECT_EQ(sendChannel, recvChannel);
+  EXPECT_FALSE(nonSendRecvChannels.contains(sendChannel));
+  EXPECT_GE(nonSendRecvChannels.size(), 3);
+}
+
+// Verifies custom call partitioning inside a partially manual computation on a
+// non-iota mesh shards only along the remaining free mesh axes and remaps
+// physical device IDs to logical mesh coordinates.
+TEST_P(ShardyXLATest, CustomSPMDPartitioningManualComputationPartialManual) {
+  const char* const hloString = R"(
+    HloModule sdy_manual_partial, num_partitions=4,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["a"=2, "b"=2], device_ids=[2, 0, 3, 1]>}}
+
+    xla.sdy.manual_computation_body.0 {
+      %arg0 = f32[4,8] parameter(0)
+      ROOT %call = f32[4,8] custom-call(%arg0),
+        custom_call_target="Placeholder",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{}, {\"b\"}]>"}
+    }
+
+    ENTRY %main {
+      %p0 = f32[8,8] parameter(0), sharding={devices=[2,2]2,0,3,1},
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"a\"}, {\"b\"}]>"}
+      %g2l = (f32[4,8]) custom-call(%p0), custom_call_target="xla.sdy.GlobalToLocalShape",
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {\"b\"}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>"
+        }
+      %local_param = f32[4,8] get-tuple-element(%g2l), index=0
+      %call = f32[4,8] call(%local_param), to_apply=xla.sdy.manual_computation_body.0
+      ROOT %l2g = f32[8,8] custom-call(%call), custom_call_target="xla.sdy.LocalToGlobalShape",
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {\"b\"}]>]>"
+        }
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+
+  registerTestCustomCallPartitioner(
+      {FindInstruction(module.get(), "call")},
+      [](absl::Span<const Shape> argShapes,
+         absl::Span<const std::optional<HloSharding>> argShardings,
+         const Shape& /*resultShape*/,
+         const std::optional<HloSharding>& resultSharding,
+         absl::string_view /*backendConfig*/)
+          -> absl::StatusOr<std::optional<CustomCallPartitionResult>> {
+        EXPECT_TRUE(
+            ShapeUtil::Equal(argShapes[0], ShapeUtil::MakeShape(F32, {4, 8})));
+        if (!argShardings[0].has_value()) {
+          return absl::InternalError("Expected argShardings[0]");
+        }
+        EXPECT_EQ(argShardings[0]->ToString(),
+                  "{devices=[1,2,2]2,3,0,1 last_tile_dim_replicate}");
+        EXPECT_EQ(resultSharding, argShardings[0]);
+        const char* const mlirModule = R"(
+      module {
+        func.func @main(%arg0: tensor<4x4xf32>) -> tensor<4x4xf32> {
+          %mul = stablehlo.multiply %arg0, %arg0 : tensor<4x4xf32>
+          return %mul : tensor<4x4xf32>
+        }
+      })";
+        return CustomCallPartitionResult{
+            std::string(mlirModule),
+            {*argShardings[0]},
+            *argShardings[0],
+        };
+      });
+
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardy(module.get(), /*stablehloImport=*/false,
+            /*runSdyShardingPropagation=*/true, /*expectChanged=*/true,
+            propagationOptions);
+
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kCustomCall), nullptr);
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      module->entry_computation()->root_instruction()->shape(),
+      ShapeUtil::MakeShape(F32, {4, 4})));
+}
+
+// Verifies V3 `NamedSharding` returns from C++ partitioners take the direct
+// path when the mesh matches `resolvedMesh` (even with different axis names on
+// a non-iota mesh) and fall back cleanly to V2 tile factorization when the
+// callback uses a differently factored mesh.
+TEST_P(ShardyXLATest, CustomSPMDPartitioningNamedShardingDirectAndFallback) {
+  const char* const hloString = R"(
+    HloModule sdy_named_sharding, num_partitions=4,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["a"=2, "b"=2], device_ids=[2, 0, 3, 1]>}}
+
+    ENTRY %main {
+      %p0 = f32[8,4] parameter(0),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"a\"}, {\"b\"}]>"}
+      %call0 = f32[8,4] custom-call(%p0),
+        custom_call_target="Placeholder",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {\"b\"}]>]>"}
+      %call1 = f32[8,4] custom-call(%call0),
+        custom_call_target="Placeholder",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"a\", \"b\"}, {}]>]>"}
+      ROOT %out = f32[8,4] custom-call(%call1),
+        custom_call_target="xla.sdy.FuncResultSharding",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{\"a\", \"b\"}, {}]>]>"}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+
+  // Matching non-iota mesh with different axis names -> direct NamedSharding
+  // conversion path without V3ToV2Sharding.
+  registerTestCustomCallPartitioner(
+      {FindInstruction(module.get(), "call0")},
+      [](absl::Span<const Shape>, absl::Span<const std::optional<HloSharding>>,
+         const Shape&, const std::optional<HloSharding>&, absl::string_view)
+          -> absl::StatusOr<std::optional<CustomCallPartitionResult>> {
+        Mesh matchingMesh(Array<int64_t>({{2, 0}, {3, 1}}), {"x", "y"});
+        HloSharding named(NamedSharding(
+            matchingMesh,
+            {NamedSharding::DimensionSharding({AxisRef(0)}, /*is_closed=*/true),
+             NamedSharding::DimensionSharding({AxisRef(1)},
+                                              /*is_closed=*/true)}));
+        const char* const mlirModule = R"(
+      module {
+        func.func @main(%arg0: tensor<4x2xf32>) -> tensor<4x2xf32> {
+          %neg = stablehlo.negate %arg0 : tensor<4x2xf32>
+          return %neg : tensor<4x2xf32>
+        }
+      })";
+        return CustomCallPartitionResult{
+            std::string(mlirModule),
+            {named},
+            named,
+        };
+      },
+      "_direct");
+
+  // Differently factored 1D mesh -> V3ToV2Sharding + tile factorization
+  // fallback across ["a"=2, "b"=2].
+  registerTestCustomCallPartitioner(
+      {FindInstruction(module.get(), "call1")},
+      [](absl::Span<const Shape>, absl::Span<const std::optional<HloSharding>>,
+         const Shape&, const std::optional<HloSharding>&, absl::string_view)
+          -> absl::StatusOr<std::optional<CustomCallPartitionResult>> {
+        Array<int64_t> flatDevices({4});
+        flatDevices.SetValues({2, 0, 3, 1});
+        Mesh flatMesh(std::move(flatDevices), {"flat"});
+        HloSharding named(NamedSharding(
+            flatMesh,
+            {NamedSharding::DimensionSharding({AxisRef(0)}, /*is_closed=*/true),
+             NamedSharding::DimensionSharding({}, /*is_closed=*/true)}));
+        const char* const mlirModule = R"(
+      module {
+        func.func @main(%arg0: tensor<2x4xf32>) -> tensor<2x4xf32> {
+          %add = stablehlo.add %arg0, %arg0 : tensor<2x4xf32>
+          return %add : tensor<2x4xf32>
+        }
+      })";
+        return CustomCallPartitionResult{
+            std::string(mlirModule),
+            {named},
+            named,
+        };
+      },
+      "_fallback");
+
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardy(module.get(), /*stablehloImport=*/false,
+            /*runSdyShardingPropagation=*/true, /*expectChanged=*/true,
+            propagationOptions);
+
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kCustomCall), nullptr);
+  const HloInstruction* negate =
+      FindInstruction(module.get(), HloOpcode::kNegate);
+  ASSERT_NE(negate, nullptr);
+  EXPECT_TRUE(ShapeUtil::Compatible(negate->shape(),
+                                    ShapeUtil::MakeShape(F32, {4, 2})));
+  const HloInstruction* add = FindInstruction(module.get(), HloOpcode::kAdd);
+  ASSERT_NE(add, nullptr);
+  EXPECT_TRUE(
+      ShapeUtil::Compatible(add->shape(), ShapeUtil::MakeShape(F32, {2, 4})));
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      module->entry_computation()->root_instruction()->shape(),
+      ShapeUtil::MakeShape(F32, {2, 4})));
+}
+
+// Verifies that GSPMD-only `CustomCallPartitioner` subclasses (which inherit
+// `SupportsMlirPartitioning() == false`) are skipped by Shardy's MLIR custom
+// call partitioner without invoking `PartitionToMlir`.
+TEST_P(ShardyXLATest, CustomSPMDPartitioningSkipsGspmdOnlyPartitioner) {
+  class GspmdOnlyCustomCallPartitioner : public CustomCallPartitioner {
+   public:
+    absl::StatusOr<std::optional<CustomCallPartitionResult>> PartitionToMlir(
+        absl::Span<const Shape>, absl::Span<const std::optional<HloSharding>>,
+        const Shape&, const std::optional<HloSharding>&,
+        absl::string_view) const override {
+      ADD_FAILURE() << "PartitionToMlir must not be called for GSPMD-only "
+                       "CustomCallPartitioner";
+      return absl::InternalError("unexpected PartitionToMlir call");
+    }
+  };
+
+  const char* const hloString = R"(
+    HloModule main, num_partitions=4
+
+    ENTRY %main {
+      %p0 = f32[8,4] parameter(0), sharding={devices=[2,2]<=[4]}
+      ROOT %call = f32[8,4] custom-call(%p0),
+        custom_call_target="Placeholder",
+        sharding={devices=[2,2]<=[4]},
+        frontend_attributes={xla.sdy.sharding_rule="#sdy.op_sharding_rule<([i, j])->([i, j]) {i=8, j=4}>"}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+
+  registerTestCustomCallPartitioner(
+      {FindInstruction(module.get(), "call")},
+      std::make_unique<GspmdOnlyCustomCallPartitioner>());
+
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(),
+                               /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+
+  const HloInstruction* call =
+      FindInstruction(module.get(), HloOpcode::kCustomCall);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(
+      ShapeUtil::Compatible(call->shape(), ShapeUtil::MakeShape(F32, {4, 2})));
+}
+
+// Verifies that partition callback errors and invalid callback MLIR modules
+// abort ShardyXLA cleanly and surface diagnostic messages.
+TEST_P(ShardyXLATest, CustomSPMDPartitioningCallbackErrorPropagated) {
+  const char* const hloString = R"(
+    HloModule main, num_partitions=4
+
+    ENTRY %main {
+      %p0 = f32[8,4] parameter(0), sharding={devices=[2,2]<=[4]}
+      ROOT %call = f32[8,4] custom-call(%p0),
+        custom_call_target="Placeholder",
+        sharding={devices=[2,2]<=[4]}
+    })";
+  auto runExpectingError = [&](LambdaCustomCallPartitioner::PartitionFn fn,
+                               absl::string_view suffix,
+                               const char* expectedSubstring) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hloString));
+    registerTestCustomCallPartitioner({FindInstruction(module.get(), "call")},
+                                      std::move(fn), suffix);
+    bool enableV3 = GetParam() ==
+                    xla::test_only::ShardingFormatPicker::ShardingType::kNamed;
+    module->mutable_config()
+        .mutable_debug_options()
+        .set_xla_enable_hlo_sharding_v3(enableV3);
+    module->add_frontend_attribute(std::string(xla::sdy::kImportMhloShardings),
+                                   "t");
+    xla::test_only::ShardingFormatPicker formatPicker(GetParam());
+    ASSERT_THAT(formatPicker.Run(module.get()), IsOk());
+
+    mlir::sdy::PropagationOptions propagationOptions;
+    propagationOptions.partitionerStage =
+        mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+    EXPECT_THAT(
+        ShardyXLA(/*runSdyShardingPropagation=*/true, propagationOptions)
+            .Run(module.get()),
+        StatusIs(absl::StatusCode::kUnknown, HasSubstr(expectedSubstring)));
+  };
+
+  runExpectingError(
+      [](absl::Span<const Shape>, absl::Span<const std::optional<HloSharding>>,
+         const Shape&, const std::optional<HloSharding>&, absl::string_view)
+          -> absl::StatusOr<std::optional<CustomCallPartitionResult>> {
+        return absl::InvalidArgumentError("Mismatch in result shapes");
+      },
+      "_err", "Mismatch in result shapes");
+
+  runExpectingError(
+      [](absl::Span<const Shape>, absl::Span<const std::optional<HloSharding>>,
+         const Shape&, const std::optional<HloSharding>&, absl::string_view)
+          -> absl::StatusOr<std::optional<CustomCallPartitionResult>> {
+        return CustomCallPartitionResult{
+            std::string("not valid mlir {"),
+            {HloSharding::IotaTile({2, 2})},
+            HloSharding::IotaTile({2, 2}),
+        };
+      },
+      "_bad_mlir", "failed to parse custom call partitioner MLIR module");
+
+  runExpectingError(
+      [](absl::Span<const Shape>, absl::Span<const std::optional<HloSharding>>,
+         const Shape&, const std::optional<HloSharding>&, absl::string_view)
+          -> absl::StatusOr<std::optional<CustomCallPartitionResult>> {
+        const char* const wrongTypeMlir = R"(
+      module {
+        func.func @main(%arg0: tensor<8x4xf32>) -> tensor<8x4xf32> {
+          return %arg0 : tensor<8x4xf32>
+        }
+      })";
+        return CustomCallPartitionResult{
+            std::string(wrongTypeMlir),
+            {HloSharding::IotaTile({2, 2})},
+            HloSharding::IotaTile({2, 2}),
+        };
+      },
+      "_type_mismatch", "does not match tiled local type");
+
+  runExpectingError(
+      [](absl::Span<const Shape>, absl::Span<const std::optional<HloSharding>>,
+         const Shape&, const std::optional<HloSharding>&, absl::string_view)
+          -> absl::StatusOr<std::optional<CustomCallPartitionResult>> {
+        const char* const recursiveMainMlir = R"(
+      module {
+        func.func @main(%arg0: tensor<4x2xf32>) -> tensor<4x2xf32> {
+          %0 = call @main(%arg0) : (tensor<4x2xf32>) -> tensor<4x2xf32>
+          return %0 : tensor<4x2xf32>
+        }
+      })";
+        return CustomCallPartitionResult{
+            std::string(recursiveMainMlir),
+            {HloSharding::IotaTile({2, 2})},
+            HloSharding::IotaTile({2, 2}),
+        };
+      },
+      "_recursive_main", "@main cannot be referenced");
+
+  runExpectingError(
+      [](absl::Span<const Shape>, absl::Span<const std::optional<HloSharding>>,
+         const Shape&, const std::optional<HloSharding>&, absl::string_view)
+          -> absl::StatusOr<std::optional<CustomCallPartitionResult>> {
+        const char* const topLevelSymMlir = R"(
+      module {
+        module @extra {}
+        func.func @main(%arg0: tensor<4x2xf32>) -> tensor<4x2xf32> {
+          return %arg0 : tensor<4x2xf32>
+        }
+      })";
+        return CustomCallPartitionResult{
+            std::string(topLevelSymMlir),
+            {HloSharding::IotaTile({2, 2})},
+            HloSharding::IotaTile({2, 2}),
+        };
+      },
+      "_unexpected_top_level_op", "unexpected top-level op");
+
+  // Also verify that binding an already-manual enclosing axis is rejected.
+  const char* const manualHlo = R"(
+    HloModule sdy_manual_overlap, num_partitions=4,
+      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["a"=2, "b"=2]>}}
+
+    xla.sdy.manual_computation_body.0 {
+      %arg0 = f32[4,8] parameter(0)
+      ROOT %call = f32[4,8] custom-call(%arg0),
+        custom_call_target="Placeholder",
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{}, {\"b\"}]>"}
+    }
+
+    ENTRY %main {
+      %p0 = f32[8,8] parameter(0),
+        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"a\"}, {\"b\"}]>"}
+      %g2l = (f32[4,8]) custom-call(%p0), custom_call_target="xla.sdy.GlobalToLocalShape",
+        frontend_attributes={
+          xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {\"b\"}]>]>",
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>"
+        }
+      %local_param = f32[4,8] get-tuple-element(%g2l), index=0
+      %call = f32[4,8] call(%local_param), to_apply=xla.sdy.manual_computation_body.0
+      ROOT %l2g = f32[8,8] custom-call(%call), custom_call_target="xla.sdy.LocalToGlobalShape",
+        frontend_attributes={
+          xla.sdy.manual_axes="#sdy<manual_axes{\"a\"}>",
+          xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{\"a\"}, {\"b\"}]>]>"
+        }
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> manualModule,
+                       ParseAndReturnVerifiedModule(manualHlo));
+  registerTestCustomCallPartitioner(
+      {FindInstruction(manualModule.get(), "call")},
+      [](absl::Span<const Shape>, absl::Span<const std::optional<HloSharding>>,
+         const Shape&, const std::optional<HloSharding>&, absl::string_view)
+          -> absl::StatusOr<std::optional<CustomCallPartitionResult>> {
+        const char* const mlirModule = R"(
+      module {
+        func.func @main(%arg0: tensor<2x4xf32>) -> tensor<2x4xf32> {
+          return %arg0 : tensor<2x4xf32>
+        }
+      })";
+        return CustomCallPartitionResult{
+            std::string(mlirModule),
+            {HloSharding::IotaTile({2, 2})},
+            HloSharding::IotaTile({2, 2}),
+        };
+      },
+      "_manual_overlap");
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  EXPECT_THAT(
+      ShardyXLA(/*runSdyShardingPropagation=*/true, propagationOptions)
+          .Run(manualModule.get()),
+      StatusIs(absl::StatusCode::kUnknown, HasSubstr("already manual")));
+}
+
+TEST_P(ShardyXLATest, ConvertGlobalToLocalComplexReduceScatterAndPredConvert) {
+  const char* const hloString = R"(
+    HloModule complex_spmd, num_partitions=4
+
+    ENTRY %main {
+      %lhs = c64[8,16] parameter(0), sharding={devices=[1,4]<=[4]}
+      %rhs = c64[16,8] parameter(1), sharding={devices=[4,1]<=[4]}
+      %dot = c64[8,8] dot(%lhs, %rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={devices=[4,1]<=[4]}
+      %c128_in = c128[8,8] parameter(2), sharding={devices=[4,1]<=[4]}
+      %mask = pred[8,8] convert(%c128_in), sharding={devices=[4,1]<=[4]}
+      ROOT %out = (c64[8,8], pred[8,8]) tuple(%dot, %mask)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardy(module.get(), /*stablehloImport=*/true,
+            /*runSdyShardingPropagation=*/true, /*expectChanged=*/true,
+            propagationOptions);
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_TRUE(root->shape().IsTuple());
+  EXPECT_EQ(root->shape().tuple_shapes(0), ShapeUtil::MakeShape(C64, {2, 8}));
+  EXPECT_EQ(root->shape().tuple_shapes(1), ShapeUtil::MakeShape(PRED, {2, 8}));
+  EXPECT_THAT(root->operand(0), op::ReduceScatter());
+  EXPECT_THAT(root->operand(1), op::Compare());
+}
+
+// NOLINTEND(misc-override-with-different-visibility)
+
+INSTANTIATE_TEST_SUITE_P(
+    ShardyXLADumpTests, ShardyXLADumpTest,
+    ValuesIn<ShardyXLADumpTestCase>({
+        {/*testName=*/"HloModuleRegexMatching",
+         /*moduleName=*/"matching_module",
+         /*passRe=*/".*shardy.*",
+         /*moduleRe=*/"matching_module",
+         /*enableDumping=*/true,
+         /*expectDump=*/true},
+        {/*testName=*/"HloModuleRegexNonMatching",
+         /*moduleName=*/"other_module",
+         /*passRe=*/".*shardy.*",
+         /*moduleRe=*/"matching_module",
+         /*enableDumping=*/true,
+         /*expectDump=*/false},
+        {/*testName=*/"VerboseHloModuleRegexMatching",
+         /*moduleName=*/"matching_module",
+         /*passRe=*/"shardy-verbose",
+         /*moduleRe=*/"matching_module",
+         /*enableDumping=*/true,
+         /*expectDump=*/true},
+        {/*testName=*/"VerboseHloModuleRegexNonMatching",
+         /*moduleName=*/"other_module",
+         /*passRe=*/"shardy-verbose",
+         /*moduleRe=*/"matching_module",
+         /*enableDumping=*/true,
+         /*expectDump=*/false},
+        {/*testName=*/"EmptyModuleRegexDumpsAllModules",
+         /*moduleName=*/"any_module",
+         /*passRe=*/".*shardy.*",
+         /*moduleRe=*/"",
+         /*enableDumping=*/true,
+         /*expectDump=*/true},
+        {/*testName=*/"DisabledWhenXlaEnableDumpingIsFalse",
+         /*moduleName=*/"matching_module",
+         /*passRe=*/".*shardy.*",
+         /*moduleRe=*/"matching_module",
+         /*enableDumping=*/false,
+         /*expectDump=*/false},
+    }),
+    [](const ::testing::TestParamInfo<ShardyXLADumpTestCase>& info) {
+      return info.param.testName;
+    });
+
+INSTANTIATE_TEST_SUITE_P(
+    ShardyXLATestInstantiation, ShardyXLATest,
+    ::testing::Values(
+        xla::test_only::ShardingFormatPicker::ShardingType::kBestEffortV2,
+        xla::test_only::ShardingFormatPicker::ShardingType::kNamed));
+
+}  // namespace
 
 }  // namespace sdy
 }  // namespace xla

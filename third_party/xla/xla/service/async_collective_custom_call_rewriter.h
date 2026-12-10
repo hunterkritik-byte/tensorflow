@@ -16,37 +16,7 @@ limitations under the License.
 #ifndef XLA_SERVICE_ASYNC_COLLECTIVE_CUSTOM_CALL_REWRITER_H_
 #define XLA_SERVICE_ASYNC_COLLECTIVE_CUSTOM_CALL_REWRITER_H_
 
-#include "absl/container/flat_hash_set.h"
-#include "absl/status/statusor.h"
-#include "absl/strings/string_view.h"
-#include "xla/hlo/ir/hlo_module.h"
-#include "xla/hlo/pass/hlo_pass_interface.h"
-
-namespace xla {
-
-// Convert fake async collective custom calls to async collective instructions.
-// The fake async collective custom calls are temporary workaround to unblock
-// the development of async collective operations. This pass should be removed
-// once the stable HLO async collective are fully supported.
-class AsyncCollectiveCustomCallRewriter : public HloModulePass {
- public:
-  explicit AsyncCollectiveCustomCallRewriter(
-      bool use_legacy_collectives = false)
-      : use_legacy_collectives_(use_legacy_collectives) {}
-
-  absl::string_view name() const override {
-    return "async-collective-custom-call-rewriter";
-  }
-
- protected:
-  absl::StatusOr<bool> RunImpl(
-      HloModule* module,
-      const absl::flat_hash_set<absl::string_view>& execution_threads) override;
-
- private:
-  bool use_legacy_collectives_;
-};
-
-}  // namespace xla
+// IWYU pragma: private, include "xla/hlo/transforms/collectives/async_collective_custom_call_rewriter.h"
+#include "xla/hlo/transforms/collectives/async_collective_custom_call_rewriter.h"  // IWYU pragma: export // INLINER_FORWARD_TO
 
 #endif  // XLA_SERVICE_ASYNC_COLLECTIVE_CUSTOM_CALL_REWRITER_H_

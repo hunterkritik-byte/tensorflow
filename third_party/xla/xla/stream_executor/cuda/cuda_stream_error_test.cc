@@ -21,10 +21,10 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
-#include "absl/status/status_matchers.h"
+#include "absl/status/status_matchers.h"  // IWYU pragma: keep
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/service/gpu/launch_dimensions.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/service/gpu/stream_executor_util.h"
 #include "xla/stream_executor/cuda/cuda_executor.h"
 #include "xla/stream_executor/cuda/cuda_platform_id.h"
@@ -46,17 +46,17 @@ class CudaStreamTest : public ::testing::Test {
 
  private:
   void SetUp() override {
-    TF_ASSERT_OK_AND_ASSIGN(Platform * platform,
-                            stream_executor::PlatformManager::PlatformWithId(
-                                stream_executor::cuda::kCudaPlatformId));
-    TF_ASSERT_OK_AND_ASSIGN(StreamExecutor * executor,
-                            platform->ExecutorForDevice(0));
+    ASSERT_OK_AND_ASSIGN(Platform * platform,
+                         stream_executor::PlatformManager::PlatformWithId(
+                             stream_executor::cuda::kCudaPlatformId));
+    ASSERT_OK_AND_ASSIGN(StreamExecutor * executor,
+                         platform->ExecutorForDevice(0));
     executor_ = reinterpret_cast<CudaExecutor*>(executor);
   }
 };
 
 TEST_F(CudaStreamTest, StreamErrorPropagatesToCallback) {
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<CudaStream> stream,
       CudaStream::Create(executor_, /*priority=*/std::nullopt));
   static constexpr absl::string_view kPtx = R"(
@@ -70,16 +70,15 @@ TEST_F(CudaStreamTest, StreamErrorPropagatesToCallback) {
         ret;
       }
     )";
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Kernel> kernel,
       xla::gpu::CreateKernel("IllegalAccess", 0, kPtx, stream->parent(), 0));
   std::pair<tsl::Promise<void>, tsl::Future<void>> promise_and_future =
       tsl::MakePromise<>();
   auto& promise = promise_and_future.first;
   auto& future = promise_and_future.second;
-  EXPECT_THAT(xla::gpu::ExecuteKernelOnStream(*kernel, {},
-                                              xla::gpu::LaunchDimensions(1, 1),
-                                              std::nullopt, stream.get()),
+  EXPECT_THAT(xla::gpu::ExecuteKernelOnStream(
+                  *kernel, {}, xla::gpu::LaunchDimensions(1, 1), stream.get()),
               absl_testing::IsOk());
   EXPECT_THAT(stream->DoHostCallbackWithStatus(
                   [&promise]() {
@@ -95,7 +94,7 @@ TEST_F(CudaStreamTest, StreamErrorPropagatesToCallback) {
 }
 
 TEST_F(CudaStreamTest, StreamSuccessPropagatesToCallback) {
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<CudaStream> stream,
       CudaStream::Create(executor_, /*priority=*/std::nullopt));
   static constexpr absl::string_view kPtx = R"(
@@ -106,16 +105,15 @@ TEST_F(CudaStreamTest, StreamSuccessPropagatesToCallback) {
         ret;
       }
     )";
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<Kernel> kernel,
       xla::gpu::CreateKernel("NoOp", 0, kPtx, stream->parent(), 0));
   std::pair<tsl::Promise<void>, tsl::Future<void>> promise_and_future =
       tsl::MakePromise<>();
   auto& promise = promise_and_future.first;
   auto& future = promise_and_future.second;
-  EXPECT_THAT(xla::gpu::ExecuteKernelOnStream(*kernel, {},
-                                              xla::gpu::LaunchDimensions(1, 1),
-                                              std::nullopt, stream.get()),
+  EXPECT_THAT(xla::gpu::ExecuteKernelOnStream(
+                  *kernel, {}, xla::gpu::LaunchDimensions(1, 1), stream.get()),
               absl_testing::IsOk());
   EXPECT_THAT(stream->DoHostCallbackWithStatus(
                   [&promise]() {

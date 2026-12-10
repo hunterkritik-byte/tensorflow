@@ -159,7 +159,6 @@ cc_library(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/functional:bind_front",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/memory",
@@ -210,7 +209,7 @@ cc_library(
         ":coordination_service_agent",
         ":coordination_service_error_util",
         ":coordination_service_proto_cc",
-        "//xla/service:global_device_id",
+        "//xla/runtime:device_id",
         "//xla/tsl/platform:status",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/status",
@@ -282,7 +281,6 @@ xla_cc_test(
         "//xla/tsl/platform:status",
         "//xla/tsl/platform:test",
         "//xla/tsl/protobuf:coordination_config_proto_cc_impl",
-        "@com_github_grpc_grpc//:grpc++",
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
@@ -296,6 +294,7 @@ xla_cc_test(
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
+        "@grpc//:grpc++",
     ],
 )
 
@@ -322,8 +321,8 @@ cc_library(
         "//xla/tsl/distributed_runtime/rpc:grpc_util",
         "//xla/tsl/platform:env",
         "//xla/tsl/platform:status",
-        "@com_github_grpc_grpc//:grpc++",
         "@com_google_absl//absl/log",
+        "@grpc//:grpc++",
         "@tsl//tsl/platform:protobuf",
     ],
 )
@@ -342,9 +341,9 @@ cc_library(
         "//xla/tsl/distributed_runtime/rpc:grpc_call",
         "//xla/tsl/distributed_runtime/rpc:grpc_util",
         "//xla/tsl/platform:env",
-        "@com_github_grpc_grpc//:grpc++",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/synchronization",
+        "@grpc//:grpc++",
     ],
 )

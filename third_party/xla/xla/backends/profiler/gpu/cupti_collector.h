@@ -20,11 +20,14 @@ limitations under the License.
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/profiler/gpu/cupti_buffer_events.h"
 #include "xla/tsl/profiler/utils/xplane_builder.h"
@@ -86,7 +89,7 @@ class CuptiTraceCollector {
   explicit CuptiTraceCollector(const CuptiTracerCollectorOptions& options)
       : options_(options),
         annotation_map_(options.max_annotation_strings, options.num_gpus) {}
-  virtual ~CuptiTraceCollector() {}
+  virtual ~CuptiTraceCollector() = default;
 
   // Producer side functions (i.e. called by CuptiTracer).
   virtual void AddEvent(CuptiTracerEvent&& event) = 0;
@@ -124,7 +127,15 @@ class CuptiTraceCollector {
 
   virtual uint64_t GetProfileStartTimeNs() const { return 0; }
 
-  uint64_t GetTracingEndTimeNs() const { return tracing_end_time_ns_; }
+  // Returns an error rather than a sentinel timestamp when tracing did not
+  // record a valid end time.
+  absl::StatusOr<uint64_t> GetTracingEndTimeNs() const {
+    if (!tracing_end_time_ns_.has_value()) {
+      return absl::FailedPreconditionError(
+          "CUPTI tracing end timestamp is unavailable");
+    }
+    return *tracing_end_time_ns_;
+  }
 
   AnnotationMap* annotation_map() { return &annotation_map_; }
 
@@ -138,9 +149,16 @@ class CuptiTraceCollector {
   absl::flat_hash_map<std::pair<uint32_t, uint64_t>, absl::string_view>
       graph_node_annotations_ = {};
 
+  // Records the launch stream for a CUDA graph launch callback event so that
+  // activity events from the graph's internal stream(s) can be mapped back to
+  // the launch stream even when callback events themselves are not exported.
+  virtual void RecordGraphLaunchStream(uint32_t device_id,
+                                       uint32_t correlation_id,
+                                       int64_t stream_id) {}
+
  private:
   AnnotationMap annotation_map_;
-  uint64_t tracing_end_time_ns_ = 0;
+  std::optional<uint64_t> tracing_end_time_ns_;
 
   CuptiTraceCollector(const CuptiTraceCollector&) = delete;
   void operator=(const CuptiTraceCollector&) = delete;

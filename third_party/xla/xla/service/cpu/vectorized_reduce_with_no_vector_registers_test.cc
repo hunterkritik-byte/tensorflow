@@ -23,13 +23,13 @@ limitations under the License.
 #include "absl/memory/memory.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Triple.h"
-#include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/test.h"
@@ -37,7 +37,6 @@ limitations under the License.
 #include "xla/service/cpu/cpu_compiler.h"
 #include "xla/service/cpu/test_target_triple_helper.h"
 #include "xla/util.h"
-#include "tsl/platform/statusor.h"
 
 namespace xla {
 namespace {
@@ -68,8 +67,11 @@ absl::StatusOr<unsigned int> GetTargetVectorRegisterByteSize(
           /*TT=*/target_triple, /*CPU=*/"", /*Features=*/"",
           llvm::TargetOptions{},
           /*RM=*/std::nullopt));
-  cpu::TargetMachineFeatures target_machine_features(target_machine.get());
-  return target_machine_features.vector_register_byte_size(*function);
+  llvm::TargetTransformInfo tti =
+      target_machine->getTargetTransformInfo(*function);
+  return tti.getRegisterBitWidth(
+             llvm::TargetTransformInfo::RGK_FixedWidthVector) /
+         8;
 }
 
 TEST_F(CodegenReduceOnArchWithNoVectorRegisters, Test) {
@@ -89,20 +91,19 @@ ENTRY main {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
-                          ParseAndReturnVerifiedModule(text));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(text));
   cpu::CpuCompiler cpu_compiler;
 
   // Check that the GetTargetVectorRegisterByteSize is itself working.
-  TF_ASSERT_OK_AND_ASSIGN(
-      unsigned vector_register_byte_size_for_x86_64,
-      GetTargetVectorRegisterByteSize(kTargetTripleForHost));
+  ASSERT_OK_AND_ASSIGN(unsigned vector_register_byte_size_for_x86_64,
+                       GetTargetVectorRegisterByteSize(kTargetTripleForHost));
   ASSERT_EQ(vector_register_byte_size_for_x86_64, 16);
 
   std::string triple = "i686-none-android";
 
-  TF_ASSERT_OK_AND_ASSIGN(unsigned vector_register_byte_size,
-                          GetTargetVectorRegisterByteSize(triple));
+  ASSERT_OK_AND_ASSIGN(unsigned vector_register_byte_size,
+                       GetTargetVectorRegisterByteSize(triple));
 
   // This test is supposed to check whether the XLA CPU vectorized reduction
   // codegen works correctly for architectures that do not have vector
@@ -117,7 +118,7 @@ ENTRY main {
       /*entry_point_name=*/"main",
       cpu::CpuAotCompilationOptions::RelocationModel::BigPic);
 
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       std::vector<std::unique_ptr<CompiledModule>> aot_compilation_result,
       cpu_compiler.CompileAheadOfTime(std::move(hlo_module),
                                       aot_compilation_options));

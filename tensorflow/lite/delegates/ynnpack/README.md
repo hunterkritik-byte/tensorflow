@@ -47,3 +47,16 @@ configure the YNNPACK delegate:
 *   **`--ynnpack_no_excess_precision=true|false`** (default: `false`):
     Enable `YNN_FLAG_NO_EXCESS_PRECISION`. YNNPACK will not promote tensors to
     higher precision as a performance optimization.
+
+*   **`--ynnpack_enable_blockwise_quantization=true|false`** (default: `false`):
+    Enable support for blockwise quantization on non-MoE ops (MoE ops always
+    enable blockwise quantization).
+
+*   **`--ynnpack_sdpa_dot_type=auto|int8|fp32|fp16|bf16`** (default: `auto`):
+    The type of the operands of the dot products in scaled dot product
+    attention ops. With `auto`, the operands are multiplied in the more precise
+    of their two types, and the less precise operand is dequantized or
+    converted to that type. With `int8`, quantized operands are multiplied as
+    `int8`, and a floating point operand multiplied with a quantized operand is
+    dynamically quantized. With a floating point type, the operands are
+    dequantized or converted to that type before they are multiplied.

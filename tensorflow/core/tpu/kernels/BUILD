@@ -16,10 +16,7 @@
 # TPU Kernel Implementations
 
 load("@rules_python//python:proto.bzl", "py_proto_library")
-load(
-    "@xla//xla/tsl:tsl.bzl",
-    "internal_visibility",
-)
+load("@xla//xla/tsl:tsl.bzl", "internal_visibility")
 load(
     "//tensorflow:tensorflow.bzl",
     "if_google",
@@ -122,12 +119,32 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
-        "@com_google_highway//:hwy",
-        "@com_google_highway//hwy/contrib/sort:vqsort",
+        "@highway//:hwy",
+        "@highway//hwy/contrib/sort:vqsort",
         "@tsl//tsl/profiler/lib:traceme",
         "@xla//xla:util",
         "@xla//xla/tpu:tpu_api",
         "@xla//xla/tpu:tpu_ops_c_api_hdrs",
+    ],
+)
+
+tf_cc_test(
+    name = "sparse_core_preprocess_ops_test",
+    srcs = ["sparse_core_preprocess_ops_test.cc"],
+    deps = [
+        ":sparse_core_preprocess_ops",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "//tensorflow/core:testlib",
+        "//tensorflow/core/framework:tensor_testutil",
+        "//tensorflow/core/framework:types_proto_cc",
+        "//tensorflow/core/kernels:ops_testutil",
+        "//tensorflow/core/tpu/ops:sparse_core_preprocess_ops",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
+        "@xla//xla/tsl/lib/core:status_test_util",
     ],
 )
 
@@ -222,9 +239,11 @@ tf_kernel_library(
         "//tensorflow/core:framework",
         "//tensorflow/core:protos_all_cc",
         "//tensorflow/core/ops:tpu_replication_ops_op_lib",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
-        "@tsl//tsl/platform:bfloat16",
+        "@com_google_absl//absl/synchronization",
     ],
     alwayslink = 1,
 )
@@ -241,12 +260,13 @@ tf_cc_test(
         "//tensorflow/core:test_main",
         "//tensorflow/core:testlib",
         "//tensorflow/core/framework:tensor_testutil",
+        "//tensorflow/core/kernels:ops_testutil",
         "@com_google_absl//absl/status",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
         "@tsl//tsl/platform:bfloat16",
         "@xla//xla/tsl/platform:errors",
+        "@xla//xla/tsl/platform:status",
+        "@xla//xla/tsl/platform:test_benchmark",
     ],
 )
 
@@ -337,10 +357,10 @@ cc_library(
     name = "tpu_compile_op_support",
     srcs = ["tpu_compile_op_support.cc"],
     hdrs = ["tpu_compile_op_support.h"],
-    visibility = [
+    visibility = internal_visibility([
         ":friends",
         "//tensorflow/compiler/mlir/tfrt:__subpackages__",
-    ],
+    ]),
     deps = [
         "//tensorflow/compiler/tf2xla:xla_compiler",
         "//tensorflow/core:framework",
@@ -647,13 +667,14 @@ cc_library(
         "//tensorflow/compiler/tf2xla:xla_compiler",
         "//tensorflow/core:framework",
         "//tensorflow/core/platform:statusor",
-        "//tensorflow/core/platform:types",
         "//tensorflow/core/tpu:tpu_defs",
+        "//tensorflow/core/util:image_resizer_state",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
         "@xla//xla:shape_util",
         "@xla//xla/hlo/builder:xla_builder",
         "@xla//xla/hlo/builder/lib:constants",
+        "@xla//xla/hlo/builder/lib:slicing",
         "@xla//xla/tsl/platform:statusor",
     ],
     alwayslink = True,
@@ -764,6 +785,30 @@ cc_library(
         "@xla//xla/tsl/platform:statusor",
     ] + if_static(["//tensorflow/core/common_runtime:rendezvous_mgr"]),
     alwayslink = 1,
+)
+
+tf_cc_test(
+    name = "tpu_functional_ops_test",
+    srcs = ["tpu_functional_ops_test.cc"],
+    deps = [
+        ":tpu_functional_ops",
+        ":tpu_ordinal_selector",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:ops",
+        "//tensorflow/core:protos_all_cc",
+        "//tensorflow/core:testlib",
+        "//tensorflow/core/kernels:array",
+        "//tensorflow/core/kernels:function_ops",
+        "//tensorflow/core/kernels:ops_testutil",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/tpu:tpu_api",
+        "@xla//xla/tpu:tpu_ops_c_api_hdrs",
+        "@xla//xla/tsl/lib/core:status_test_util",
+    ],
 )
 
 cc_library(
@@ -882,6 +927,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/compiler/jit:flags",
+        "//tensorflow/core:framework",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",

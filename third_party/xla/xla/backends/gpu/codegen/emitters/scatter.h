@@ -29,12 +29,12 @@ limitations under the License.
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/util.h"
@@ -204,6 +204,9 @@ class ScatterWithDistributedIndices : public ScatterFusion {
  private:
   // Creates a 2D vector to store the accumulated updates in each thread.
   mlir::Value InitializeAccumulator(mlir::ImplicitLocOpBuilder& b) const;
+
+  IndexingMap ComputeThreadIdToUpdateIdMap(
+      mlir::MLIRContext* mlir_context) const;
 
   // The number of warps that process a single slice of the update.
   int64_t num_warps_per_slice_;

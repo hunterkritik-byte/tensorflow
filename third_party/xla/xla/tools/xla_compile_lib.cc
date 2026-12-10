@@ -25,20 +25,25 @@ limitations under the License.
 
 #include "google/protobuf/duration.pb.h"
 #include "absl/base/call_once.h"
+#include "absl/base/casts.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "llvm-c/Target.h"
+#include "llvm/TargetParser/Host.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "google/protobuf/text_format.h"
+#include "xla/backends/cpu/export_hlo.h"
 #include "xla/backends/cpu/target_machine_options.h"
+#include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
+#include "xla/backends/gpu/export_hlo.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -46,14 +51,12 @@ limitations under the License.
 #include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
-#include "xla/pjrt/stream_executor_executable.h"
+#include "xla/pjrt/se/stream_executor_executable.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/cpu_compiler.h"
-#include "xla/service/cpu/export_hlo.h"
+#include "xla/service/cpu/cpu_symbol_repository.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/autotuning/autotuner_cache.h"
-#include "xla/service/gpu/export_hlo.h"
 #include "xla/service/gpu/gpu_symbol_repository.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
@@ -168,6 +171,19 @@ static absl::StatusOr<std::string> CompileGpuExecutable(
                        GetStreamExecutor(platform, 0));
 
       aot_options.set_executor(stream_executor);
+    } else {
+      // Needed to make existing paths that compile CuDNN FMHA custom calls
+      // pass.
+      // TODO(b/505264161): Remove this when the flag is enabled by default.
+      DebugOptions& debug_options =
+          hlo_module->mutable_config().mutable_debug_options();
+      const DebugOptions::CudnnDevicelessCompilationMode mode =
+          debug_options.xla_gpu_cudnn_deviceless_compilation_mode();
+      if (mode == DebugOptions::CUDNN_DEVICELESS_COMPILATION_UNSET ||
+          mode == DebugOptions::CUDNN_DEVICELESS_COMPILATION_DISABLED) {
+        debug_options.set_xla_gpu_cudnn_deviceless_compilation_mode(
+            DebugOptions::CUDNN_DEVICELESS_COMPILATION_AUTO);
+      }
     }
 
     // We need the optimized module, so we call RunHloPasses ourselves above.
@@ -227,14 +243,22 @@ absl::StatusOr<std::string> CompileExecutable(
     std::optional<Compiler::GpuTargetConfig> gpu_target_config,
     std::optional<Compiler::CpuTargetConfig> cpu_target_config,
     int32_t num_partitions, int32_t num_replicas, CompilationResult& result,
-    absl::string_view target_platform_version, bool use_attached_device) {
+    absl::string_view target_platform_version, bool use_attached_device,
+    const CpuSanitizerOptions& cpu_sanitizer_options) {
   if (backend == BackendType::kCpu) {
+    if (num_replicas > 1) {
+      hlo_module->mutable_config().set_replica_count(num_replicas);
+    }
+    if (num_partitions > 1) {
+      hlo_module->mutable_config().set_num_partitions(num_partitions);
+    }
     std::optional<cpu::TargetMachineOptions> target_options = std::nullopt;
     if (cpu_target_config.has_value()) {
       target_options = cpu_target_config->cpu_target_machine_options;
     }
     return AotCompileCpuExecutable(std::move(hlo_module),
-                                   std::move(target_options));
+                                   std::move(target_options), &result,
+                                   cpu_sanitizer_options);
   }
   return CompileGpuExecutable(std::move(hlo_module),
                               std::move(gpu_target_config), result,
@@ -312,14 +336,24 @@ ReadModuleFromSymbolRepo(absl::string_view symbol_repo,
   return mod;
 }
 
-static std::unique_ptr<Compiler::GpuTargetConfig> ReadTargetConfigFromModule(
-    HloModuleAndMetadata* mod, BackendType backend) {
-  if (backend == BackendType::kGpu) {
-    if (auto* data = static_cast<gpu::GpuBackendSpecificData*>(
-            mod->backend_specific_data.get());
-        data != nullptr) {
-      return std::move(mod->target_config);
-    }
+static std::unique_ptr<Compiler::GpuTargetConfig> ReadGpuTargetConfigFromModule(
+    HloModuleAndMetadata* mod) {
+  if (auto* data = absl::down_cast<gpu::GpuBackendSpecificData*>(
+          mod->backend_specific_data.get());
+      data != nullptr) {
+    return std::move(mod->target_config);
+  }
+
+  return nullptr;
+}
+
+static std::unique_ptr<Compiler::CpuTargetConfig> ReadCpuTargetConfigFromModule(
+    HloModuleAndMetadata* mod) {
+  if (auto* data = absl::down_cast<cpu::CpuBackendSpecificData*>(
+          mod->backend_specific_data.get());
+      data != nullptr && data->target_machine_options.has_value()) {
+    return std::make_unique<Compiler::CpuTargetConfig>(
+        *data->target_machine_options);
   }
 
   return nullptr;
@@ -330,9 +364,10 @@ namespace internal {
 absl::StatusOr<bool> LoadAutotuneDataFromModule(HloModuleAndMetadata* mod,
                                                 BackendType backend) {
   if (backend == BackendType::kGpu) {
-    if (auto* data = static_cast<gpu::GpuBackendSpecificData*>(
+    if (auto* data = absl::down_cast<gpu::GpuBackendSpecificData*>(
             mod->backend_specific_data.get());
         data != nullptr && data->autotune_results.has_value() &&
+        !data->autotune_results->results().empty() &&
         mod->hlo_module->config().debug_options().xla_gpu_autotune_level() >
             0) {
       ABSL_RETURN_IF_ERROR(
@@ -426,6 +461,7 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
       (options.platform == "gpu" ? BackendType::kGpu : BackendType::kCpu);
 
   std::optional<Compiler::GpuTargetConfig> gpu_cfg = std::nullopt;
+  std::optional<Compiler::CpuTargetConfig> cpu_cfg = std::nullopt;
   absl::string_view symbol_repo = options.repo_options.symbol_repo;
   if (absl::string_view symbol_id = options.repo_options.symbol_id;
       !symbol_id.empty()) {
@@ -433,7 +469,17 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
                      ReadModuleFromSymbolRepo(symbol_repo, symbol_id, backend));
 
     hlo_module = std::move(mod->hlo_module);
-    gpu_cfg = std::move(*ReadTargetConfigFromModule(mod.get(), backend));
+    if (backend == BackendType::kGpu) {
+      if (auto target_config = ReadGpuTargetConfigFromModule(mod.get());
+          target_config != nullptr) {
+        gpu_cfg = std::move(*target_config);
+      }
+    } else if (backend == BackendType::kCpu) {
+      if (auto target_config = ReadCpuTargetConfigFromModule(mod.get());
+          target_config != nullptr) {
+        cpu_cfg = std::move(*target_config);
+      }
+    }
   } else {
     ABSL_ASSIGN_OR_RETURN(hlo_module, LoadModule(options.module_path));
   }
@@ -470,6 +516,13 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
 
     ABSL_ASSIGN_OR_RETURN(found_autotune, internal::LoadAutotuneDataFromModule(
                                          optimized_mod.get(), backend));
+    if (backend == BackendType::kCpu && !cpu_cfg.has_value()) {
+      if (auto target_config =
+              ReadCpuTargetConfigFromModule(optimized_mod.get());
+          target_config != nullptr) {
+        cpu_cfg = std::move(*target_config);
+      }
+    }
   }
 
   xla::TimerStats stats;
@@ -485,23 +538,15 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
     }
   });
   // Run AOT compilation.
-  std::optional<Compiler::CpuTargetConfig> cpu_cfg = std::nullopt;
-
   if (backend == BackendType::kGpu) {
     if (absl::string_view gpu_target_config_path =
             options.gpu_options.gpu_target_config_path;
         !gpu_target_config_path.empty()) {
       // Parse GpuTargetConfig.
-      std::string gpu_target_config_string;
-      ABSL_RETURN_IF_ERROR(tsl::ReadFileToString(tsl::Env::Default(),
-                                            std::string(gpu_target_config_path),
-                                            &gpu_target_config_string));
       stream_executor::GpuTargetConfigProto gpu_target_config_proto;
-
-      if (!tsl::protobuf::TextFormat::ParseFromString(
-              gpu_target_config_string, &gpu_target_config_proto)) {
-        return FailedPrecondition("Failed to parse GpuTargetConfigProto");
-      }
+      ABSL_RETURN_IF_ERROR(tsl::ReadTextProto(tsl::Env::Default(),
+                                         gpu_target_config_path,
+                                         &gpu_target_config_proto));
 
       ABSL_ASSIGN_OR_RETURN(gpu_cfg, Compiler::GpuTargetConfig::FromProto(
                                     gpu_target_config_proto));
@@ -518,11 +563,35 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
       gpu_cfg = std::nullopt;
     }
   } else if (backend == BackendType::kCpu) {
-    cpu::TargetMachineOptions target_machine_options(
-        options.cpu_options.target_triple, options.cpu_options.target_cpu,
-        options.cpu_options.target_features);
-    cpu_cfg =
-        std::make_optional<Compiler::CpuTargetConfig>(target_machine_options);
+    if (absl::string_view cpu_target_config_path =
+            options.cpu_options.cpu_target_config_path;
+        !cpu_target_config_path.empty()) {
+      xla::cpu::TargetMachineOptionsProto proto;
+      ABSL_RETURN_IF_ERROR(tsl::ReadTextProto(tsl::Env::Default(),
+                                         cpu_target_config_path, &proto));
+      ABSL_ASSIGN_OR_RETURN(cpu::TargetMachineOptions target_machine_options,
+                       cpu::TargetMachineOptions::FromProto(proto));
+      cpu_cfg =
+          std::make_optional<Compiler::CpuTargetConfig>(target_machine_options);
+    } else if (!options.cpu_options.target_triple.empty() ||
+               !options.cpu_options.target_cpu.empty() ||
+               !options.cpu_options.target_features.empty()) {
+      std::string target_triple = options.cpu_options.target_triple;
+      if (target_triple.empty()) {
+        if (cpu_cfg.has_value() &&
+            cpu_cfg->cpu_target_machine_options.has_value() &&
+            !cpu_cfg->cpu_target_machine_options->triple().empty()) {
+          target_triple = cpu_cfg->cpu_target_machine_options->triple();
+        } else {
+          target_triple = llvm::sys::getDefaultTargetTriple();
+        }
+      }
+      cpu::TargetMachineOptions target_machine_options(
+          target_triple, options.cpu_options.target_cpu,
+          options.cpu_options.target_features);
+      cpu_cfg =
+          std::make_optional<Compiler::CpuTargetConfig>(target_machine_options);
+    }
   }
   if (use_shardy_partitioner) {
     hlo_module->mutable_config().set_use_shardy_partitioner(true);
@@ -556,7 +625,8 @@ absl::Status XlaCompileMain(const XlaCompileOptions& options) {
       std::move(hlo_module), backend, std::move(gpu_cfg), std::move(cpu_cfg),
       num_partitions, num_replicas, compilation_result,
       options.gpu_options.target_platform_version,
-      options.gpu_options.use_attached_device);
+      options.gpu_options.use_attached_device,
+      options.cpu_options.sanitizer_options);
   *compilation_result.mutable_status() = tsl::StatusToProto(result.status());
   if (!result.ok()) {
     return result.status();

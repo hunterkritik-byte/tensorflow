@@ -15,8 +15,10 @@ limitations under the License.
 
 #include <memory>
 #include <numeric>
+#include <set>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
@@ -45,7 +47,6 @@ limitations under the License.
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_ops.h"
 #include "tensorflow/compiler/mlir/tensorflow/ir/tf_types.h"
 #include "tensorflow/compiler/mlir/tfrt/transforms/ifrt/ifrt_constants.h"
-#include "xla/service/computation_placer.h"
 #include "xla/xla_data.pb.h"
 #include "tensorflow/core/platform/protobuf.h"  // IWYU pragma: keep
 #include "tensorflow/core/protobuf/tpu/compile_metadata.pb.h"
@@ -66,6 +67,33 @@ class SinkVariableAsNamedArrayPass
   void runOnOperation() override {
     mlir::ModuleOp module = getOperation();
     mlir::OpBuilder builder(&getContext());
+
+    // Record, as a module attribute, the variables that are modified in this
+    // module. The runtime uses the union of these reports across all compiled
+    // modules to classify host-needed variables at IfrtModelContext::Freeze()
+    // time (freeze-time host variable mode). Each entry is the
+    // [container, shared_name] of the `tf.VarHandleOp`: the runtime name also
+    // depends on the device when the container is empty.
+    {
+      std::set<std::pair<std::string, std::string>> modified;
+      module.walk([&](mlir::TF::VarHandleOp var_handle) {
+        for (mlir::Operation* user : var_handle->getUsers()) {
+          if (llvm::isa<mlir::TF::AssignVariableOp>(user)) {
+            modified.insert({var_handle.getContainer().str(),
+                             var_handle.getSharedName().str()});
+            break;
+          }
+        }
+      });
+      if (!modified.empty()) {
+        llvm::SmallVector<mlir::Attribute> entries;
+        for (const auto& [container, shared_name] : modified) {
+          entries.push_back(builder.getStrArrayAttr({container, shared_name}));
+        }
+        module->setAttr("tf_ifrt.modified_variable_names",
+                        builder.getArrayAttr(entries));
+      }
+    }
 
     // Rewrite ReadVariableOp with IfrtLoadVariableOp
     llvm::SmallDenseMap<mlir::TF::ReadVariableOp, mlir::TF::IfrtLoadVariableOp>

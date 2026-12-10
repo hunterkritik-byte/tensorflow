@@ -17,9 +17,9 @@ limitations under the License.
 
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/python/ifrt/attribute_map.h"
 #include "xla/python/ifrt/execute_options.pb.h"
 #include "xla/python/ifrt/serdes_version.h"
@@ -38,6 +38,10 @@ absl::Status ExecuteOptions::ToProto(ExecuteOptionsProto& proto,
     return absl::FailedPreconditionError(
         absl::StrCat("Unsupported ", version.version_number(),
                      " for ExecuteOptions serialization"));
+  }
+  if (fill_recovery_future) {
+    return absl::UnimplementedError(
+        "ExecuteOptions::ToProto does not support fill_recovery_future");
   }
 
   proto.Clear();

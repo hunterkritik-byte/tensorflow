@@ -20,10 +20,12 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <queue>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
@@ -33,22 +35,22 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "xla/error/error_codes.h"
+#include "xla/error_util.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/transforms/simplifiers/hlo_cse.h"
 #include "xla/layout.h"
 #include "xla/literal_util.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/computation_layout.h"
 #include "xla/service/hlo_buffer.h"
-#include "xla/service/hlo_cse.h"
 #include "xla/service/hlo_value.h"
 #include "xla/service/host_offload_utils.h"
 #include "xla/service/memory_annotations.h"
@@ -108,6 +110,110 @@ void PrintTrace(InstructionAndShapeIndex instruction_and_shape_index,
   }
 }
 
+bool IsLeafInHostMemory(const HloInstruction* instruction,
+                        const ShapeIndex& index) {
+  const Shape& subshape = ShapeUtil::GetSubshape(instruction->shape(), index);
+  return subshape.has_layout() &&
+         subshape.layout().memory_space() == Layout::kHostMemorySpace;
+}
+
+// Returns true if `instr` carries a stack trace or file-and-line location,
+// avoiding `GetStackTraceStringFromMetadata()`'s "<no source information>"
+// placeholder when only `op_name` or empty metadata is present.
+bool HasSourceLocation(const HloInstruction* instr) {
+  return instr->has_metadata() &&
+         (!instr->GetStackTraceFromMetadata().empty() ||
+          (!instr->metadata().source_file().empty() &&
+           instr->metadata().source_line() != 0));
+}
+
+// Returns an InvalidArgument error if any while loop array leaf has a different
+// memory space at the while output or body root than at its initial operand,
+// in either direction (host values entering device loop state, or device
+// values entering host loop state). Checks both the while instruction and body
+// root because an unannotated host-to-device DynamicUpdateSlice root keeps its
+// output in device memory even when the caller while is marked as host memory.
+absl::Status ValidateWhileLoopMemorySpaces(
+    const HloModule* module,
+    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  for (HloComputation* computation :
+       module->MakeComputationPostOrder(execution_threads)) {
+    for (HloInstruction* instruction :
+         computation->MakeInstructionPostOrder()) {
+      if (instruction->opcode() != HloOpcode::kWhile) {
+        continue;
+      }
+      const HloInstruction* init = instruction->operand(0);
+      const HloComputation* body = instruction->while_body();
+      const HloInstruction* root = body->root_instruction();
+      ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachSubshapeWithStatus(
+          instruction->shape(),
+          [&](const Shape& subshape, const ShapeIndex& index) -> absl::Status {
+            if (!subshape.IsArray()) {
+              return absl::OkStatus();
+            }
+            const bool init_in_host = IsLeafInHostMemory(init, index);
+            if (IsLeafInHostMemory(instruction, index) == init_in_host &&
+                IsLeafInHostMemory(root, index) == init_in_host) {
+              return absl::OkStatus();
+            }
+            const HloInstruction* value = root;
+            for (int64_t tuple_index : index) {
+              if (value->opcode() != HloOpcode::kTuple) {
+                break;
+              }
+              value = value->operand(tuple_index);
+            }
+            const std::string value_description =
+                (value->has_metadata() && !value->metadata().op_name().empty())
+                    ? absl::StrFormat("\"%s\" (op_name=\"%s\")", value->name(),
+                                      value->metadata().op_name())
+                    : absl::StrFormat("\"%s\"", value->name());
+            const std::string location =
+                index.empty()
+                    ? ""
+                    : absl::StrFormat(" at tuple index %s", index.ToString());
+            absl::Status status;
+            if (init_in_host) {
+              status = InvalidArgument(
+                  "Device memory value %s reaches the root of body computation "
+                  "\"%s\" for while loop \"%s\"%s, whose initial value is in "
+                  "host memory. While loop state must stay in a consistent "
+                  "memory space across iterations; move the body output to "
+                  "host memory (for example, with jax.device_put(..., "
+                  "jax.memory.Space.Host)) or initialize that loop state in "
+                  "device memory.",
+                  value_description, body->name(), instruction->name(),
+                  location);
+            } else {
+              status = InvalidArgument(
+                  "Host memory or host compute value %s reaches the root of "
+                  "body computation \"%s\" for while loop \"%s\"%s, whose "
+                  "initial value is in device memory. While loop state must "
+                  "stay in a consistent memory space across iterations; move "
+                  "host inputs or the body output to device memory (for "
+                  "example, with jax.device_put(..., jax.memory.Space.Device)) "
+                  "or initialize that loop state in host memory.",
+                  value_description, body->name(), instruction->name(),
+                  location);
+            }
+            const HloInstruction* const candidates[] = {value, root,
+                                                        instruction};
+            for (const HloInstruction* candidate : candidates) {
+              if (HasSourceLocation(candidate)) {
+                status = WrapWithPythonStacktrace(
+                    std::move(status),
+                    candidate->GetStackTraceStringFromMetadata(/*indent=*/2));
+                break;
+              }
+            }
+            return status;
+          }));
+    }
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 absl::StatusOr<std::vector<int64_t>>
@@ -139,8 +245,13 @@ bool HostOffloader::InstructionIsAllowedBetweenDsAndMoveToDevice(
     const HloInstruction* instruction) const {
   if (instruction->opcode() == HloOpcode::kReduce) {
     // TODO(b/333902007): Remove this once trivial reduces no longer appear.
+    // A variadic reduce has a tuple shape; the verifier guarantees all its
+    // elements have the same dimensions, so the first one is representative.
+    const Shape& output_shape = instruction->shape().IsTuple()
+                                    ? instruction->shape().tuple_shapes(0)
+                                    : instruction->shape();
     return ShapeUtil::TrueNumDimensions(instruction->operand(0)->shape()) ==
-           ShapeUtil::TrueNumDimensions(instruction->shape());
+           ShapeUtil::TrueNumDimensions(output_shape);
   }
   if (instruction->opcode() == HloOpcode::kReshape) {
     return ShapeUtil::ReshapeIsBitcast(instruction->operand(0)->shape(),
@@ -171,14 +282,16 @@ absl::StatusOr<bool> HostOffloader::WalkDownHostMemoryOffloadPaths(
       starting_instruction_and_index.shape_index.ToString(),
       insert_copy_before);
   bool changed = false;
-  absl::flat_hash_set<HloInstruction*> mth_custom_calls_to_remove;
-  absl::flat_hash_set<HloInstruction*> slices_to_dynamify;
-  absl::flat_hash_set<HloInstruction*> custom_calls_to_insert_copies_before;
-  absl::flat_hash_set<HloInstruction*> x64_split_instructions;
+  HloInstructionSet mth_custom_calls_to_remove;
+  HloInstructionSet slices_to_dynamify;
+  HloInstructionSet custom_calls_to_insert_copies_before;
+  HloInstructionSet x64_split_instructions;
   std::vector<InstructionAndShapeIndex> buffers_to_set_to_host_memory;
   // std::vector<HloInstruction*> move_to_host_dynamic_update_slices;
   HloInstruction* starting_instruction =
       starting_instruction_and_index.instruction;
+  const CallGraph& call_graph =
+      GetOrBuildCallGraph(starting_instruction->GetModule());
   std::queue<InstructionAndShapeIndex> queue;
   absl::flat_hash_map<InstructionAndShapeIndex, InstructionAndShapeIndex>
       previous;
@@ -230,10 +343,8 @@ absl::StatusOr<bool> HostOffloader::WalkDownHostMemoryOffloadPaths(
         // When setting the memory space of a parameter, also set the memory
         // space of the call site of the computation with this parameter if that
         // caller is an async-start.
-        std::unique_ptr<CallGraph> call_graph =
-            CallGraph::Build(instruction->GetModule());
         std::vector<HloInstruction*> callers =
-            call_graph->GetComputationCallers(instruction->parent());
+            call_graph.GetComputationCallers(instruction->parent());
         for (HloInstruction* caller : callers) {
           if (caller->opcode() == HloOpcode::kAsyncStart) {
             ShapeIndex tmp_index = instruction_and_shape_index.shape_index;
@@ -338,9 +449,22 @@ absl::StatusOr<bool> HostOffloader::WalkDownHostMemoryOffloadPaths(
       const Shape& output_shape = ShapeUtil::GetSubshape(
           instruction->GetModule()->entry_computation_layout().result_shape(),
           instruction_and_shape_index.shape_index);
-      CHECK(output_shape.has_layout())
-          << "Expecting output shape of entry computation to have a layout.";
-      if (output_shape.layout().memory_space() == Layout::kHostMemorySpace) {
+      // The output may be a tuple (e.g. a variadic reduce is the root); it is
+      // output streamed when every leaf is in host memory.
+      bool output_in_host_memory = true;
+      ShapeUtil::ForEachLeafShape(
+          output_shape, [&](const Shape& leaf, const ShapeIndex&) {
+            if (!leaf.IsArray()) {
+              // Tokens (e.g. in a send result) have no layout and no data.
+              return;
+            }
+            CHECK(leaf.has_layout())
+                << "Expecting output shape of entry computation to have a "
+                   "layout.";
+            output_in_host_memory &=
+                leaf.layout().memory_space() == Layout::kHostMemorySpace;
+          });
+      if (output_in_host_memory) {
         VLOG(2) << absl::StreamFormat(
             "Memory offloaded starting from %s is output streamed",
             starting_instruction_and_index.ToString());
@@ -357,15 +481,19 @@ absl::StatusOr<bool> HostOffloader::WalkDownHostMemoryOffloadPaths(
           starting_instruction->name());
     }
     // Push successors onto the queue to be visited.
-    ABSL_ASSIGN_OR_RETURN(
-        const std::vector<InstructionAndShapeIndex> successors,
-        host_offload_utils::GetSuccessors(instruction_and_shape_index));
+    ABSL_ASSIGN_OR_RETURN(const std::vector<InstructionAndShapeIndex> successors,
+                     host_offload_utils::GetSuccessors(
+                         instruction_and_shape_index, call_graph));
     for (const InstructionAndShapeIndex& successor : successors) {
       if (VLOG_IS_ON(1)) {
         previous.emplace(successor, instruction_and_shape_index);
       }
       const Shape& successor_shape = ShapeUtil::GetSubshape(
           successor.instruction->shape(), successor.shape_index);
+      if (successor_shape.IsToken()) {
+        // A token (e.g. the result of send-done) carries no data to offload.
+        continue;
+      }
       if (successor_shape.has_layout() &&
           successor_shape.layout().memory_space() == Layout::kHostMemorySpace) {
         // When a successor shape already has host memory space, we know that
@@ -385,6 +513,7 @@ absl::StatusOr<bool> HostOffloader::WalkDownHostMemoryOffloadPaths(
   if (insert_copy_before) {
     const std::vector<InstructionAndShapeIndex> predecessors =
         host_offload_utils::GetPredecessors(starting_instruction_and_index,
+                                            call_graph,
                                             operand_index.value_or(0));
     CHECK_EQ(predecessors.size(), 1);
     ABSL_ASSIGN_OR_RETURN(
@@ -607,10 +736,9 @@ absl::StatusOr<bool> HostOffloader::InsertCopyBetween(
     // To insert a copy between an instruction and a parameter means we actually
     // want to insert a copy between the instruction and the call site of the
     // computation with this parameter.
-    std::unique_ptr<CallGraph> call_graph =
-        CallGraph::Build(after_instruction->GetModule());
-    auto callers =
-        call_graph->GetComputationCallers(after_instruction->parent());
+    const std::vector<HloInstruction*> callers =
+        GetOrBuildCallGraph(after_instruction->GetModule())
+            .GetComputationCallers(after_instruction->parent());
     for (HloInstruction* caller : callers) {
       const auto indices =
           caller->OperandIndices(before_instruction_and_index.instruction);
@@ -686,10 +814,12 @@ HostOffloader::GetStartingInstructions(
   // 2. Does "normal" memory offloading.
   std::vector<InstructionAndShapeIndex> result;
   std::queue<InstructionAndShapeIndex> queue;
+  const CallGraph& call_graph =
+      GetOrBuildCallGraph(custom_call_instruction->GetModule());
   ABSL_ASSIGN_OR_RETURN(
       const std::vector<InstructionAndShapeIndex> successors_of_custom_call,
       host_offload_utils::GetSuccessors(
-          InstructionAndShapeIndex(custom_call_instruction)));
+          InstructionAndShapeIndex(custom_call_instruction), call_graph));
   for (const InstructionAndShapeIndex& successor : successors_of_custom_call) {
     queue.push(successor);
   }
@@ -708,8 +838,9 @@ HostOffloader::GetStartingInstructions(
       continue;
     }
     // Is a logical bitcast/reshape, we won't offload this yet.
-    ABSL_ASSIGN_OR_RETURN(const std::vector<InstructionAndShapeIndex> successors,
-                     host_offload_utils::GetSuccessors(instruction_and_shape));
+    ABSL_ASSIGN_OR_RETURN(
+        const std::vector<InstructionAndShapeIndex> successors,
+        host_offload_utils::GetSuccessors(instruction_and_shape, call_graph));
     for (const InstructionAndShapeIndex& successor : successors) {
       queue.push(successor);
     }
@@ -725,9 +856,11 @@ absl::StatusOr<bool> HostOffloader::SliceLeadsToMoveToDeviceCustomCall(
         slice->opcode() == HloOpcode::kSlice)
       << "This function must only be called with a slice or dynamic slice.";
   std::queue<InstructionAndShapeIndex> queue;
+  const CallGraph& call_graph = GetOrBuildCallGraph(slice->GetModule());
   ABSL_ASSIGN_OR_RETURN(
       const std::vector<InstructionAndShapeIndex> successors_of_slice,
-      host_offload_utils::GetSuccessors(InstructionAndShapeIndex(slice)));
+      host_offload_utils::GetSuccessors(InstructionAndShapeIndex(slice),
+                                        call_graph));
   for (const InstructionAndShapeIndex& successor : successors_of_slice) {
     queue.push(successor);
   }
@@ -750,8 +883,9 @@ absl::StatusOr<bool> HostOffloader::SliceLeadsToMoveToDeviceCustomCall(
           HloOpcodeString(slice->opcode()), slice->name(), slice->name());
       return false;
     }
-    ABSL_ASSIGN_OR_RETURN(const std::vector<InstructionAndShapeIndex> successors,
-                     host_offload_utils::GetSuccessors(instruction_and_shape));
+    ABSL_ASSIGN_OR_RETURN(
+        const std::vector<InstructionAndShapeIndex> successors,
+        host_offload_utils::GetSuccessors(instruction_and_shape, call_graph));
     for (const InstructionAndShapeIndex& successor : successors) {
       queue.push(successor);
     }
@@ -773,6 +907,8 @@ absl::Status HostOffloader::CreateAllocateBufferForDynamicUpdateSlice(
   // Walk the graph up. We expect to find a broadcast. Also, while walking up
   // the graph, set host memory space on everything between the AllocateBuffer
   // and the DynamicUpdateSlice.
+  const CallGraph& call_graph =
+      GetOrBuildCallGraph(dynamic_update_slice->GetModule());
   std::queue<InstructionAndShapeIndex> queue;
   queue.push(InstructionAndShapeIndex(dynamic_update_slice));
   std::optional<InstructionAndShapeIndex> previous_instruction_and_shape =
@@ -807,19 +943,17 @@ absl::Status HostOffloader::CreateAllocateBufferForDynamicUpdateSlice(
           // Buffer comes from one parameter. Stop the process.
           return absl::OkStatus();
         }
-        return absl::InvalidArgumentError(
-            absl::StrFormat("Entry computation parameter \"%s\" (shape index "
-                            "%s) is not in host memory space.",
-                            instruction->name(), shape_index.ToString()));
+        return InvalidArgument(
+            "Entry computation parameter \"%s\" (shape index "
+            "%s) is not in host memory space.",
+            instruction->name(), shape_index.ToString());
       }
 
       // If this is a parameter of a while_body, we also need to find the
       // matching parameter in the while_condition and set the memory spaces
       // there.
-      std::unique_ptr<CallGraph> call_graph =
-          CallGraph::Build(instruction->GetModule());
       const std::vector<HloInstruction*> callers =
-          call_graph->GetComputationCallers(instruction->parent());
+          call_graph.GetComputationCallers(instruction->parent());
       for (HloInstruction* caller : callers) {
         if (caller->opcode() == HloOpcode::kWhile) {
           // This parameter belongs to a while.
@@ -851,10 +985,10 @@ absl::Status HostOffloader::CreateAllocateBufferForDynamicUpdateSlice(
             nested_queue.pop();
             if (!host_offload_utils::IsValidDuringPureMemoryOffload(
                     nested_instruction_and_shape.instruction)) {
-              return absl::InvalidArgumentError(absl::StrFormat(
+              return InvalidArgument(
                   "Tensor which is moved to host is used by an invalid "
                   "instruction (\"%s\") during while condition body.",
-                  nested_instruction_and_shape.instruction->name()));
+                  nested_instruction_and_shape.instruction->name());
             }
             SetMemorySpace(
                 ShapeUtil::GetMutableSubshape(
@@ -863,8 +997,8 @@ absl::Status HostOffloader::CreateAllocateBufferForDynamicUpdateSlice(
                 Layout::kHostMemorySpace);
             ABSL_ASSIGN_OR_RETURN(
                 const std::vector<InstructionAndShapeIndex> successors,
-                host_offload_utils::GetSuccessors(
-                    nested_instruction_and_shape));
+                host_offload_utils::GetSuccessors(nested_instruction_and_shape,
+                                                  call_graph));
             for (const InstructionAndShapeIndex& successor : successors) {
               nested_queue.push(successor);
             }
@@ -888,9 +1022,10 @@ absl::Status HostOffloader::CreateAllocateBufferForDynamicUpdateSlice(
       // instruction that we're walking up the graph from.
       CHECK(previous_instruction_and_shape.has_value())
           << "We expect to have a previous instruction at this point.";
-      ABSL_ASSIGN_OR_RETURN(std::vector<InstructionAndShapeIndex> successors,
-                       host_offload_utils::GetSuccessors(
-                           InstructionAndShapeIndex(instruction, shape_index)));
+      ABSL_ASSIGN_OR_RETURN(
+          std::vector<InstructionAndShapeIndex> successors,
+          host_offload_utils::GetSuccessors(
+              InstructionAndShapeIndex(instruction, shape_index), call_graph));
       for (const InstructionAndShapeIndex& successor : successors) {
         if (ShapeUtil::GetSubshape(successor.instruction->shape(),
                                    successor.shape_index)
@@ -944,7 +1079,7 @@ absl::Status HostOffloader::CreateAllocateBufferForDynamicUpdateSlice(
       return absl::OkStatus();
     }
     const std::vector<InstructionAndShapeIndex> predecessors =
-        host_offload_utils::GetPredecessors(instruction_and_shape);
+        host_offload_utils::GetPredecessors(instruction_and_shape, call_graph);
     for (const InstructionAndShapeIndex& predecessor : predecessors) {
       HloInstruction* predecessor_instruction = predecessor.instruction;
       if (predecessor_instruction->opcode() == HloOpcode::kBroadcast) {
@@ -1024,10 +1159,10 @@ absl::Status HostOffloader::CreateAllocateBufferForDynamicUpdateSlice(
     }
   }
   if (!found_broadcast) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("DynamicUpdateSlice \"%s\"'s first operand is not the "
-                        "result of a broadcast.",
-                        dynamic_update_slice->name()));
+    return InvalidArgument(
+        "DynamicUpdateSlice \"%s\"'s first operand is not the "
+        "result of a broadcast.",
+        dynamic_update_slice->name());
   }
   return absl::OkStatus();
 }
@@ -1116,9 +1251,8 @@ absl::Status ValidateAsyncComputationStructure(HloComputation* computation) {
       continue;
     }
 
-    return absl::InternalError(
-        absl::StrCat("Unexpected instruction found in async computation: ",
-                     instr->ToString()));
+    return InternalStrCat("Unexpected instruction found in async computation: ",
+                          instr->ToString());
   }
 
   return absl::OkStatus();
@@ -1243,6 +1377,7 @@ absl::StatusOr<bool> HostOffloader::HandleRedundantCopiesBackToHost(
 
   const Shape& entry_computation_shape =
       module->entry_computation_layout().result_layout().shape();
+  const CallGraph& call_graph = GetOrBuildCallGraph(module);
 
   // We collect all usages per output index, stopping at any non host
   // instruction.
@@ -1306,11 +1441,12 @@ absl::StatusOr<bool> HostOffloader::HandleRedundantCopiesBackToHost(
             }
           }
 
-          ABSL_ASSIGN_OR_RETURN(
-              std::vector<InstructionAndShapeIndex> successors,
-              host_offload_utils::GetSuccessors(InstructionAndShapeIndex(
-                  instruction_and_shape_index.instruction,
-                  instruction_and_shape_index.shape_index)));
+          ABSL_ASSIGN_OR_RETURN(std::vector<InstructionAndShapeIndex> successors,
+                           host_offload_utils::GetSuccessors(
+                               InstructionAndShapeIndex(
+                                   instruction_and_shape_index.instruction,
+                                   instruction_and_shape_index.shape_index),
+                               call_graph));
 
           // Check if any of the successors needs to be on device.
           for (InstructionAndShapeIndex& successor : successors) {
@@ -1495,9 +1631,19 @@ absl::StatusOr<bool> HostOffloader::HandlePallasKernels(HloModule* module) {
   return changed;
 }
 
+const CallGraph& HostOffloader::GetOrBuildCallGraph(const HloModule* module) {
+  if (call_graph_ == nullptr) {
+    call_graph_ = CallGraph::Build(module);
+  }
+  return *call_graph_;
+}
+
 absl::StatusOr<bool> HostOffloader::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  // Dropped on every exit so that no run sees another run's graph.
+  absl::Cleanup drop_call_graph = [this] { call_graph_.reset(); };
+
   // Start by removing all host memory space from all shapes. Host memory space
   // might have been set by other passes, however, this pass is the one which is
   // solely responsible for the propagation of host memory space throughout the
@@ -1546,6 +1692,10 @@ absl::StatusOr<bool> HostOffloader::RunImpl(
   // propagation can we know what to do with the DynamicUpdateSlice.
   ABSL_ASSIGN_OR_RETURN(bool any_dus_changed, HandleDynamicUpdateSlices());
   changed = changed || any_dus_changed;
+
+  // Run only after all host-memory propagation (including
+  // HandleDynamicUpdateSlices) has marked every host-resident while operand.
+  ABSL_RETURN_IF_ERROR(ValidateWhileLoopMemorySpaces(module, execution_threads));
 
   // Remove all MoveToDevice custom calls.
   for (HloComputation* computation :

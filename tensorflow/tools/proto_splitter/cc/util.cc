@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/tools/proto_splitter/cc/util.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <ios>
@@ -289,7 +290,7 @@ absl::StatusOr<const std::vector<Field>> GetFieldTypes(
 absl::Status SetRepeatedFieldElement(
     tsl::protobuf::Message* message,
     const tsl::protobuf::FieldDescriptor* field_desc, uint64_t field_index,
-    std::string chunk, std::function<absl::Status(void)> message_callback) {
+    std::string chunk, std::function<absl::Status()> message_callback) {
   if (field_desc->is_map())
     return absl::FailedPreconditionError("Field is a map.");
   const tsl::protobuf::Reflection* reflection = message->GetReflection();
@@ -347,10 +348,10 @@ absl::Status SetRepeatedFieldElement(
   return absl::OkStatus();
 }
 
-absl::Status SetFieldElement(
-    tsl::protobuf::Message* message,
-    const tsl::protobuf::FieldDescriptor* field_desc, std::string chunk,
-    std::function<absl::Status(void)> message_callback) {
+absl::Status SetFieldElement(tsl::protobuf::Message* message,
+                             const tsl::protobuf::FieldDescriptor* field_desc,
+                             std::string chunk,
+                             std::function<absl::Status()> message_callback) {
   const tsl::protobuf::Reflection* reflection = message->GetReflection();
 
   switch (field_desc->cpp_type()) {
@@ -799,6 +800,13 @@ absl::StatusOr<bool> OnlyContainsPb(absl::string_view prefix) {
   }
   LOG(INFO) << "Reading chunked proto from " << cpb_file;
   return false;
+}
+
+absl::Status ValidateChunkIndex(uint64_t chunk_index, size_t chunks_size) {
+  if (chunk_index < chunks_size) return absl::OkStatus();
+  return absl::FailedPreconditionError(absl::StrCat("Chunk index ", chunk_index,
+                                                    " is out of range for ",
+                                                    chunks_size, " chunks."));
 }
 
 }  // namespace tools::proto_splitter

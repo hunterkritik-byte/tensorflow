@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# proto-file: third_party/tensorflow/compiler/xla/stream_executor/device_description.proto
+# proto-message: stream_executor.GpuTargetConfigProto
+
 gpu_device_info {
   threads_per_block_limit: 1024
   threads_per_warp: 32
@@ -213,6 +216,14 @@ gpu_device_info {
         ops_per_clock: 1024
       }
     }
+    rate_infos {
+      key: 37
+      value {
+        clock_rate_ghz: 1.8295201
+        units_per_core: 4
+        ops_per_clock: 1024
+      }
+    }
   }
   thread_dim_limit_x: 1024
   thread_dim_limit_y: 1024
@@ -235,9 +246,4 @@ gpu_device_info {
   collective_memory_granularity: 2097152
 }
 platform_name: "CUDA"
-dnn_version_info {
-  major: 9
-  minor: 10
-  patch: 0
-}
 device_description_str: "NVIDIA H200 141GB HBM3e"

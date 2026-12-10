@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/mosaic/dialect/tpu/transforms/serde.h"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "llvm/ADT/StringMap.h"
@@ -42,7 +43,8 @@ namespace {
 constexpr StringRef kMangledDialect = "stable_mosaic.";
 constexpr StringRef kVersionAttrName = "stable_mosaic.version";
 
-using SerdeRuleType = jaxlib::mosaic::SerdeRuleType;
+using UpgradeRuleType = jaxlib::mosaic::UpgradeRuleType;
+using DowngradeRuleType = jaxlib::mosaic::DowngradeRuleType;
 
 LogicalResult store_upgrade(Operation* op, int version, bool&) {
   if (version < 11) {
@@ -51,7 +53,7 @@ LogicalResult store_upgrade(Operation* op, int version, bool&) {
   return success();
 }
 
-LogicalResult store_downgrade(Operation* op, int version, bool&) {
+LogicalResult store_downgrade(Operation* op, int version) {
   if (version < 11) {
     auto add_attr = op->getAttrOfType<BoolAttr>("add");
     if (!add_attr) {
@@ -80,7 +82,7 @@ LogicalResult dynamic_gather_upgrade(Operation* op, int version, bool&) {
   return success();
 }
 
-LogicalResult dynamic_gather_downgrade(Operation* op, int version, bool&) {
+LogicalResult dynamic_gather_downgrade(Operation* op, int version) {
   if (version < 5) {
     auto dimensions_attr = op->getAttrOfType<DenseI32ArrayAttr>("dimensions");
     if (!dimensions_attr) {
@@ -97,6 +99,220 @@ LogicalResult dynamic_gather_downgrade(Operation* op, int version, bool&) {
     op->setAttr("dimension",
                 mlir::IntegerAttr::get(
                     mlir::IntegerType::get(op->getContext(), 32), dimension));
+  }
+  return success();
+}
+
+LogicalResult upgrade_reduction_kind(Operation* op, ReductionKind int_max_kind,
+                                     ReductionKind int_min_kind) {
+  if (op->getNumOperands() == 0) {
+    return op->emitError("Missing input operand");
+  }
+  const auto input_type = dyn_cast<VectorType>(op->getOperand(0).getType());
+  if (!input_type) {
+    return op->emitError("Invalid input type");
+  }
+  const Type elem_type = input_type.getElementType();
+  auto kind_attr = op->getAttrOfType<ReductionKindAttr>("kind");
+  if (!kind_attr) {
+    return op->emitError("Missing or invalid kind attribute");
+  }
+  std::optional<ReductionKind> new_kind;
+  switch (kind_attr.getValue()) {
+    case ReductionKind::kMax_DEPRECATED:
+      if (isa<FloatType>(elem_type)) {
+        new_kind = ReductionKind::kMaxF;
+      } else if (isa<IntegerType>(elem_type)) {
+        new_kind = int_max_kind;
+      } else {
+        return op->emitError("Unsupported element type for max reduction");
+      }
+      break;
+    case ReductionKind::kMin_DEPRECATED:
+      if (isa<FloatType>(elem_type)) {
+        new_kind = ReductionKind::kMinF;
+      } else if (isa<IntegerType>(elem_type)) {
+        new_kind = int_min_kind;
+      } else {
+        return op->emitError("Unsupported element type for min reduction");
+      }
+      break;
+    default:
+      break;
+  }
+  if (new_kind.has_value()) {
+    op->setAttr("kind", ReductionKindAttr::get(op->getContext(), *new_kind));
+  }
+  return success();
+}
+
+LogicalResult downgrade_reduction_kind(Operation* op,
+                                       ReductionKind int_max_kind,
+                                       ReductionKind int_min_kind) {
+  auto kind_attr = op->getAttrOfType<ReductionKindAttr>("kind");
+  if (!kind_attr) {
+    return op->emitError("Missing or invalid kind attribute");
+  }
+  const ReductionKind kind = kind_attr.getValue();
+  std::optional<ReductionKind> new_kind;
+  if (kind == ReductionKind::kMaxF || kind == int_max_kind) {
+    new_kind = ReductionKind::kMax_DEPRECATED;
+  } else if (kind == ReductionKind::kMinF || kind == int_min_kind) {
+    new_kind = ReductionKind::kMin_DEPRECATED;
+  } else if (kind == ReductionKind::kMaxSI || kind == ReductionKind::kMinSI ||
+             kind == ReductionKind::kMaxUI || kind == ReductionKind::kMinUI) {
+    return op->emitOpError("Cannot downgrade reduction kind ")
+           << stringifyReductionKind(kind) << " below version 18";
+  }
+  if (new_kind.has_value()) {
+    op->setAttr("kind", ReductionKindAttr::get(op->getContext(), *new_kind));
+  }
+  return success();
+}
+
+LogicalResult scan_upgrade(Operation* op, int version, bool&) {
+  if (version < 17) {
+    if (op->getNumOperands() == 0) {
+      return op->emitError("Missing input operand for scan operation");
+    }
+    const auto input_type = dyn_cast<VectorType>(op->getOperand(0).getType());
+    if (!input_type) {
+      return op->emitError("Invalid input type for scan operation");
+    }
+    const Attribute dimension_attr = IntegerAttr::get(
+        IntegerType::get(op->getContext(), 64), input_type.getRank() - 1);
+    op->setAttr("dimension", dimension_attr);
+  }
+  if (version < 18) {
+    if (failed(upgrade_reduction_kind(op, ReductionKind::kMaxUI,
+                                      ReductionKind::kMinUI))) {
+      return failure();
+    }
+  }
+  return success();
+}
+
+LogicalResult scan_downgrade(Operation* op, int version) {
+  if (version < 18) {
+    if (failed(downgrade_reduction_kind(op, ReductionKind::kMaxUI,
+                                        ReductionKind::kMinUI))) {
+      return failure();
+    }
+  }
+  if (version < 17) {
+    if (op->getNumOperands() == 0) {
+      return op->emitError("Missing input operand for scan operation");
+    }
+    const auto input_type = dyn_cast<VectorType>(op->getOperand(0).getType());
+    if (!input_type) {
+      return op->emitError("Invalid input type for scan operation");
+    }
+    auto dimension_attr = op->getAttrOfType<IntegerAttr>("dimension");
+    if (!dimension_attr) {
+      return op->emitError("Missing or invalid dimensions attribute");
+    }
+    const int64_t dimension = dimension_attr.getInt();
+    if (dimension != input_type.getRank() - 1) {
+      return op->emitError(
+          "Can only downgrade below version 16 when dimension is the last "
+          "dimension");
+    }
+    op->removeAttr("dimension");
+  }
+  return success();
+}
+
+LogicalResult reduce_upgrade(Operation* op, int version, bool&) {
+  if (version < 18) {
+    return upgrade_reduction_kind(op, ReductionKind::kMaxSI,
+                                  ReductionKind::kMinSI);
+  }
+  return success();
+}
+
+LogicalResult reduce_downgrade(Operation* op, int version) {
+  if (version < 18) {
+    return downgrade_reduction_kind(op, ReductionKind::kMaxSI,
+                                    ReductionKind::kMinSI);
+  }
+  return success();
+}
+
+// Changes the type of the result of `op` to `new_type` and routes its uses
+// through a reshape back to the original type. RunSerde does not visit ops that
+// rules insert, and it runs upgrade rules only when deserializing and downgrade
+// rules only when serializing. So the reshape gets its final name here: plain
+// after an upgrade, mangled after a downgrade.
+void retype_result_through_reshape(Operation* op, VectorType new_type,
+                                   bool mangle_reshape) {
+  Value result = op->getResult(0);
+  OpBuilder builder(op->getContext());
+  builder.setInsertionPointAfter(op);
+  OperationState state(op->getLoc(),
+                       ((mangle_reshape ? kMangledDialect : StringRef()) +
+                        ReshapeOp::getOperationName())
+                           .str());
+  state.addTypes(result.getType());
+  state.addOperands(result);
+  Operation* reshape = builder.create(state);
+  result.setType(new_type);
+  result.replaceAllUsesExcept(reshape->getResult(0), reshape);
+}
+
+// Before version 20, tpu.reduce_index dropped the reduced dimension instead of
+// keeping it with size 1.
+LogicalResult reduce_index_upgrade(Operation* op, int version, bool&) {
+  if (version < 20) {
+    if (op->getNumOperands() != 1 || op->getNumResults() != 1) {
+      return op->emitError(
+          "Unexpected operand/result count in tpu.reduce_index");
+    }
+    const auto input_type = dyn_cast<VectorType>(op->getOperand(0).getType());
+    const auto result_type = dyn_cast<VectorType>(op->getResult(0).getType());
+    if (input_type == nullptr || result_type == nullptr) {
+      return op->emitError("Invalid operand/result type in tpu.reduce_index");
+    }
+    auto axis_attr = op->getAttrOfType<IntegerAttr>("axis");
+    if (axis_attr == nullptr) {
+      return op->emitError("Missing or invalid axis attribute");
+    }
+    const int64_t axis = axis_attr.getInt();
+    if (axis < 0 || axis >= input_type.getRank()) {
+      return op->emitError("Invalid axis in tpu.reduce_index");
+    }
+    SmallVector<int64_t> shape(input_type.getShape());
+    shape[axis] = 1;
+    retype_result_through_reshape(
+        op, VectorType::get(shape, result_type.getElementType()),
+        /*mangle_reshape=*/false);
+  }
+  return success();
+}
+
+LogicalResult reduce_index_downgrade(Operation* op, int version) {
+  if (version < 20) {
+    if (op->getNumOperands() != 1 || op->getNumResults() != 1) {
+      return op->emitError(
+          "Unexpected operand/result count in tpu.reduce_index");
+    }
+    const auto input_type = dyn_cast<VectorType>(op->getOperand(0).getType());
+    const auto result_type = dyn_cast<VectorType>(op->getResult(0).getType());
+    if (input_type == nullptr || result_type == nullptr) {
+      return op->emitError("Invalid operand/result type in tpu.reduce_index");
+    }
+    auto axis_attr = op->getAttrOfType<IntegerAttr>("axis");
+    if (axis_attr == nullptr) {
+      return op->emitError("Missing or invalid axis attribute");
+    }
+    const int64_t axis = axis_attr.getInt();
+    if (axis < 0 || axis >= input_type.getRank()) {
+      return op->emitError("Invalid axis in tpu.reduce_index");
+    }
+    SmallVector<int64_t> shape(input_type.getShape());
+    shape.erase(shape.begin() + axis);
+    retype_result_through_reshape(
+        op, VectorType::get(shape, result_type.getElementType()),
+        /*mangle_reshape=*/true);
   }
   return success();
 }
@@ -273,7 +489,7 @@ LogicalResult enqueue_dma_upgrade(Operation* op, int version, bool&) {
   return success();
 }
 
-LogicalResult enqueue_dma_downgrade(Operation* op, int version, bool&) {
+LogicalResult enqueue_dma_downgrade(Operation* op, int version) {
   if (version < 14) {
     auto segment_attr = op->getAttrOfType<DenseI32ArrayAttr>(
         OpTrait::AttrSizedOperandSegments<
@@ -348,7 +564,7 @@ LogicalResult iota_upgrade(Operation* op, int version, bool&) {
   return success();
 }
 
-LogicalResult iota_downgrade(Operation* op, int version, bool&) {
+LogicalResult iota_downgrade(Operation* op, int version) {
   if (version < 6) {
     auto dimensions_attr = op->getAttrOfType<DenseI32ArrayAttr>("dimensions");
     if (!dimensions_attr) {
@@ -383,7 +599,7 @@ LogicalResult wait_dma2_upgrade(Operation* op, int version, bool&) {
   return success();
 }
 
-LogicalResult wait_dma2_downgrade(Operation* op, int version, bool&) {
+LogicalResult wait_dma2_downgrade(Operation* op, int version) {
   if (version < 7) {
     auto operands = op->getAttrOfType<mlir::DenseI32ArrayAttr>(
         OpTrait::AttrSizedOperandSegments<
@@ -426,7 +642,7 @@ LogicalResult wait_dma_upgrade(Operation* op, int version, bool&) {
   return success();
 }
 
-LogicalResult wait_dma_downgrade(Operation* op, int version, bool&) {
+LogicalResult wait_dma_downgrade(Operation* op, int version) {
   if (version < 14) {
     auto segment_attr = op->getAttrOfType<DenseI32ArrayAttr>(
         OpTrait::AttrSizedOperandSegments<
@@ -488,7 +704,7 @@ LogicalResult semaphore_signal_upgrade(Operation* op, int version, bool&) {
   return success();
 }
 
-LogicalResult semaphore_signal_downgrade(Operation* op, int version, bool&) {
+LogicalResult semaphore_signal_downgrade(Operation* op, int version) {
   if (version < 14) {
     auto segment_attr = op->getAttrOfType<DenseI32ArrayAttr>(
         OpTrait::AttrSizedOperandSegments<
@@ -557,8 +773,7 @@ LogicalResult vector_multi_dim_reduce_upgrade(Operation* op, int version,
   return success();
 }
 
-LogicalResult vector_multi_dim_reduce_downgrade(Operation* op, int version,
-                                                bool&) {
+LogicalResult vector_multi_dim_reduce_downgrade(Operation* op, int version) {
   if (version < 3) {
     return op->emitOpError("Downgrade to version ")
            << version << " unsupported";
@@ -570,7 +785,7 @@ LogicalResult arith_constant_upgrade(Operation* op, int version, bool&) {
   return success();
 }
 
-LogicalResult arith_constant_downgrade(Operation* op, int version, bool&) {
+LogicalResult arith_constant_downgrade(Operation* op, int version) {
   // The encoding of the boolean dense elements attr changed in version 10.
   // Before, it used to be a bitpacked value, but a splat true was represented
   // by a single byte with all bits set to 1. After the change, a splat true is
@@ -594,7 +809,6 @@ LogicalResult arith_constant_downgrade(Operation* op, int version, bool&) {
   }
   return success();
 }
-
 LogicalResult reinterpret_cast_upgrade(Operation* op, int version, bool&) {
   if (version < 15) {
     bool dynamic_offset = op->getNumOperands() > 1;
@@ -602,19 +816,46 @@ LogicalResult reinterpret_cast_upgrade(Operation* op, int version, bool&) {
                 mlir::DenseI32ArrayAttr::get(op->getContext(),
                                              {1, dynamic_offset ? 1 : 0, 0}));
   }
+  if (version < 16) {
+    auto operand_segment_sizes =
+        op->getAttrOfType<DenseI32ArrayAttr>("operandSegmentSizes");
+    llvm::SmallVector<int32_t> new_sizes(operand_segment_sizes.asArrayRef());
+    new_sizes.push_back(0);
+    op->setAttr("operandSegmentSizes",
+                mlir::DenseI32ArrayAttr::get(op->getContext(), new_sizes));
+  }
   return success();
 }
 
-LogicalResult reinterpret_cast_downgrade(Operation* op, int version, bool&) {
+LogicalResult reinterpret_cast_downgrade(Operation* op, int version) {
+  if (version < 16) {
+    auto operand_segment_sizes =
+        op->getAttrOfType<DenseI32ArrayAttr>("operandSegmentSizes");
+    if (operand_segment_sizes[3] > 0) {
+      return op->emitOpError(
+          "Can only downgrade below version 16 when dynamic_strides is "
+          "empty");
+    }
+
+    op->setAttr(
+        "operandSegmentSizes",
+        mlir::DenseI32ArrayAttr::get(
+            op->getContext(), operand_segment_sizes.asArrayRef().drop_back()));
+  }
+
   if (version < 15) {
     auto operand_segment_sizes =
         op->getAttrOfType<DenseI32ArrayAttr>("operandSegmentSizes");
-    if (operand_segment_sizes && operand_segment_sizes.asArrayRef()[2] > 0) {
-      return op->emitOpError(
-          "Can only downgrade below version 15 when dynamic_sizes is empty");
+    if (operand_segment_sizes) {
+      auto array_ref = operand_segment_sizes.asArrayRef();
+      if (array_ref.size() >= 3 && array_ref[2] > 0) {
+        return op->emitOpError(
+            "Can only downgrade below version 15 when dynamic_sizes is empty");
+      }
     }
     op->removeAttr("operandSegmentSizes");
   }
+
   if (version < 12) {
     if (op->getNumOperands() == 2) {
       return op->emitOpError(
@@ -624,15 +865,20 @@ LogicalResult reinterpret_cast_downgrade(Operation* op, int version, bool&) {
   return success();
 }
 
+#include "xla/mosaic/dialect/tpu/transforms/tpu_matmul_serde.inc"
+
 LogicalResult matmul_upgrade(Operation* op, int version, bool&) {
   if (version < 13) {
     op->setAttr("transpose_lhs_hint",
                 mlir::BoolAttr::get(op->getContext(), false));
   }
-  return success();
+  return matmul_extensions_upgrade(op, version);
 }
 
-LogicalResult matmul_downgrade(Operation* op, int version, bool&) {
+LogicalResult matmul_downgrade(Operation* op, int version) {
+  if (failed(matmul_extensions_downgrade(op, version))) {
+    return failure();
+  }
   if (version < 13) {
     auto transpose_lhs_hint_attr =
         op->getAttrOfType<BoolAttr>("transpose_lhs_hint");
@@ -649,12 +895,49 @@ LogicalResult matmul_downgrade(Operation* op, int version, bool&) {
   return success();
 }
 
-const llvm::StringMap<SerdeRuleType>& upgrade_rules() {
-  static auto rules = new llvm::StringMap<SerdeRuleType>{
+LogicalResult repeat_upgrade(Operation* op, int version, bool& erased) {
+  if (op->getNumOperands() != 1 || op->getNumResults() != 1) {
+    return op->emitError("Unexpected operand/result count in tpu.repeat");
+  }
+  auto dimension_attr = op->getAttrOfType<IntegerAttr>("dimension");
+  auto times_attr = op->getAttrOfType<IntegerAttr>("times");
+  if (!dimension_attr || !times_attr) {
+    return op->emitError("Missing dimension or times attribute in tpu.repeat");
+  }
+  Value source = op->getOperand(0);
+  int32_t times = times_attr.getInt();
+  if (times == 1) {
+    op->replaceAllUsesWith(ValueRange{source});
+  } else {
+    OpBuilder builder(op);
+    SmallVector<Value> operands(times, source);
+    Value concat =
+        ConcatenateOp::create(builder, op->getLoc(), op->getResult(0).getType(),
+                              operands, dimension_attr.getInt());
+    op->replaceAllUsesWith(ValueRange{concat});
+  }
+  op->erase();
+  erased = true;
+  return success();
+}
+
+LogicalResult alloca_union_downgrade(Operation* op, int version) {
+  if (version < 22) {
+    return op->emitOpError("Downgrade to version ")
+           << version << " unsupported";
+  }
+  return success();
+}
+
+const llvm::StringMap<UpgradeRuleType>& upgrade_rules() {
+  static auto rules = new llvm::StringMap<UpgradeRuleType>{
       {EnqueueDMAOp::getOperationName(), enqueue_dma_upgrade},
       {WaitDMA2Op::getOperationName(), wait_dma2_upgrade},
       {WaitDMAOp::getOperationName(), wait_dma_upgrade},
       {DynamicGatherOp::getOperationName(), dynamic_gather_upgrade},
+      {ScanOp::getOperationName(), scan_upgrade},
+      {ReduceOp::getOperationName(), reduce_upgrade},
+      {ReduceIndexOp::getOperationName(), reduce_index_upgrade},
       {IotaOp::getOperationName(), iota_upgrade},
       {SemaphoreSignalOp::getOperationName(), semaphore_signal_upgrade},
       {vector::MultiDimReductionOp::getOperationName(),
@@ -663,16 +946,21 @@ const llvm::StringMap<SerdeRuleType>& upgrade_rules() {
       {arith::ConstantOp::getOperationName(), arith_constant_upgrade},
       {ReinterpretCastOp::getOperationName(), reinterpret_cast_upgrade},
       {MatmulOp::getOperationName(), matmul_upgrade},
+      {"tpu.repeat", repeat_upgrade},
   };
   return *rules;
 }
 
-const llvm::StringMap<SerdeRuleType>& downgrade_rules() {
-  static auto rules = new llvm::StringMap<SerdeRuleType>{
+const llvm::StringMap<DowngradeRuleType>& downgrade_rules() {
+  static auto rules = new llvm::StringMap<DowngradeRuleType>{
+      {AllocaUnionOp::getOperationName(), alloca_union_downgrade},
       {EnqueueDMAOp::getOperationName(), enqueue_dma_downgrade},
       {WaitDMA2Op::getOperationName(), wait_dma2_downgrade},
       {WaitDMAOp::getOperationName(), wait_dma_downgrade},
       {DynamicGatherOp::getOperationName(), dynamic_gather_downgrade},
+      {ScanOp::getOperationName(), scan_downgrade},
+      {ReduceOp::getOperationName(), reduce_downgrade},
+      {ReduceIndexOp::getOperationName(), reduce_index_downgrade},
       {IotaOp::getOperationName(), iota_downgrade},
       {SemaphoreSignalOp::getOperationName(), semaphore_signal_downgrade},
       {StoreOp::getOperationName(), store_downgrade},

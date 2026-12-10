@@ -26,12 +26,16 @@ load("//xla:xla.default.bzl", "xla_cc_test", "xla_py_test_deps")
 load(
     "//xla/tests:backend_defs.bzl",
     _ALL_BACKENDS = "ALL_BACKENDS",
+    _ALL_HARDWARE_BACKENDS = "ALL_HARDWARE_BACKENDS",
+    _AMD_GPU_ANY_BACKEND = "AMD_GPU_ANY_BACKEND",
     _AMD_GPU_DEFAULT_BACKENDS = "AMD_GPU_DEFAULT_BACKENDS",
     _DEFAULT_BACKENDS = "DEFAULT_BACKENDS",
     _DEFAULT_DISABLED_BACKENDS = "DEFAULT_DISABLED_BACKENDS",
     _GPU_BACKENDS = "GPU_BACKENDS",
     _GPU_DEFAULT_BACKENDS = "GPU_DEFAULT_BACKENDS",
+    _INTEL_GPU_ANY_BACKEND = "INTEL_GPU_ANY_BACKEND",
     _INTEL_GPU_DEFAULT_BACKENDS = "INTEL_GPU_DEFAULT_BACKENDS",
+    _NVIDIA_GPU_ANY_BACKEND = "NVIDIA_GPU_ANY_BACKEND",
     _NVIDIA_GPU_BACKENDS = "NVIDIA_GPU_BACKENDS",
     _NVIDIA_GPU_DEFAULT_BACKENDS = "NVIDIA_GPU_DEFAULT_BACKENDS",
     _prepare_gpu_backend_data = "prepare_gpu_backend_data",
@@ -47,14 +51,38 @@ load("//xla/tsl/platform/default:cuda_build_defs.bzl", "is_cuda_configured")
 
 visibility(DEFAULT_LOAD_VISIBILITY)
 
+ALL_HARDWARE_BACKENDS = _ALL_HARDWARE_BACKENDS
+AMD_GPU_ANY_BACKEND = _AMD_GPU_ANY_BACKEND
 AMD_GPU_DEFAULT_BACKENDS = _AMD_GPU_DEFAULT_BACKENDS
 DEFAULT_DISABLED_BACKENDS = _DEFAULT_DISABLED_BACKENDS
 GPU_BACKENDS = _GPU_BACKENDS
 GPU_DEFAULT_BACKENDS = _GPU_DEFAULT_BACKENDS
+INTEL_GPU_ANY_BACKEND = _INTEL_GPU_ANY_BACKEND
 INTEL_GPU_DEFAULT_BACKENDS = _INTEL_GPU_DEFAULT_BACKENDS
+NVIDIA_GPU_ANY_BACKEND = _NVIDIA_GPU_ANY_BACKEND
 NVIDIA_GPU_BACKENDS = _NVIDIA_GPU_BACKENDS
 NVIDIA_GPU_DEFAULT_BACKENDS = _NVIDIA_GPU_DEFAULT_BACKENDS
 prepare_gpu_backend_data = _prepare_gpu_backend_data
+
+def get_sc_offload_backend_args(
+        enable_sparse_core_copy_offloading = True,  # @unused
+        enable_sparse_core_fusion_offloading = True,  # @unused
+        enable_sparse_core_mismatch_detector = None,  # @unused
+        args = [],  # @unused
+        backend_args = {}):
+    """Returns `backend_args` unchanged: SparseCore offloading flags only apply to internal TPU tests.
+
+    Args:
+      enable_sparse_core_copy_offloading: Unused.
+      enable_sparse_core_fusion_offloading: Unused.
+      enable_sparse_core_mismatch_detector: Unused.
+      args: Unused.
+      backend_args: The test's `backend_args`.
+
+    Returns:
+      `backend_args`.
+    """
+    return backend_args
 
 def xla_test(
         name,
@@ -62,7 +90,6 @@ def xla_test(
         deps,
         backends = [],
         disabled_backends = DEFAULT_DISABLED_BACKENDS,
-        real_hardware_only = False,  # @unused, all backends are real hardware.
         args = [],
         tags = [],
         copts = [],
@@ -70,6 +97,7 @@ def xla_test(
         env = {},
         backend_tags = {},
         backend_args = {},
+        backend_env = {},
         backend_kwargs = {},
         linkstatic = None,
         fail_if_no_test_linked = True,
@@ -134,7 +162,6 @@ def xla_test(
         "gpu". If this list is empty, the test will be generated for all supported
         backends.
       disabled_backends: A list of backends to NOT generate tests for.
-      real_hardware_only: No-op.
       args: Test arguments for the target.
       tags: Tags for the target.
       copts: Additional copts to pass to the build.
@@ -143,6 +170,8 @@ def xla_test(
       backend_tags: A dict mapping backend name to list of additional tags to
         use for that target.
       backend_args: A dict mapping backend name to list of additional args to
+        use for that target.
+      backend_env: A dict mapping backend name to dict of additional env vars to
         use for that target.
       backend_kwargs: A dict mapping backend name to list of additional keyword
         arguments to pass to strict_cc_test. Only use for kwargs that don't have a
@@ -168,9 +197,9 @@ def xla_test(
     if not backends:
         backends = _DEFAULT_BACKENDS
 
-    # Expand "gpu" backend name to specific GPU backends and update tags.
+    # Add vendor-specific GPU tags and disable backends that don't meet device requirements.
     backends, disabled_backends, backend_tags, backend_args = \
-        prepare_gpu_backend_data(backends, disabled_backends, backend_tags, backend_args, tags)
+        prepare_gpu_backend_data(backends, disabled_backends, backend_tags, backend_args)
 
     backends = [
         backend
@@ -186,6 +215,12 @@ def xla_test(
         this_backend_kwargs = dict(kwargs)
         for k, v in backend_kwargs.get(backend, {}).items():
             this_backend_kwargs[k] = v
+
+        # Set flaky attribute if "flaky" tag is present (either globally or per-backend)
+        has_flaky_tag = "flaky" in kwargs.get("tags", []) or "flaky" in this_backend_tags
+        if has_flaky_tag and not this_backend_kwargs.get("flaky", False):
+            this_backend_kwargs["flaky"] = True
+
         this_backend_data = []
         backend_deps = []
         if backend == "cpu":
@@ -251,13 +286,22 @@ def xla_test(
         modifiers = backend.split("_")
         device = modifiers.pop(0)
 
-        this_backend_env = dict(env)
+        merged_user_env = dict(env)
+        for k, v in backend_env.get(backend, {}).items():
+            merged_user_env[k] = v
+
+        this_backend_env = dict(merged_user_env)
         for k, v in {
             "XLA_TEST_DEVICE": device,
             "XLA_TEST_DEVICE_TYPE": device_type_for_env,
             "XLA_TEST_MODIFIERS": ",".join(modifiers),
         }.items():
             this_backend_env[k] = v
+
+        if not use_legacy_runtime:
+            if "XLA_ALLOW_GET_DEFAULT_PLATFORM" in merged_user_env:
+                fail("XLA_ALLOW_GET_DEFAULT_PLATFORM should not be set multiple times.")
+            this_backend_env["XLA_ALLOW_GET_DEFAULT_PLATFORM"] = "false"
 
         xla_cc_test(
             name = test_name,
@@ -276,13 +320,17 @@ def xla_test(
 
         if backend == "cpu" and test_cpu_fast_compile:
             fast_compile_test_name = test_name + "_fast_compile"
-            fast_compile_env = dict(env)
+            fast_compile_env = dict(merged_user_env)
             for k, v in {
                 "XLA_TEST_DEVICE": device,
                 "XLA_TEST_DEVICE_TYPE": device_type_for_env,
                 "XLA_TEST_MODIFIERS": ",".join(modifiers),
             }.items():
                 fast_compile_env[k] = v
+            if not use_legacy_runtime:
+                if "XLA_ALLOW_GET_DEFAULT_PLATFORM" in merged_user_env:
+                    fail("XLA_ALLOW_GET_DEFAULT_PLATFORM should not be set multiple times.")
+                fast_compile_env["XLA_ALLOW_GET_DEFAULT_PLATFORM"] = "false"
             if "XLA_FLAGS" in fast_compile_env:
                 fast_compile_env["XLA_FLAGS"] += " --xla_cpu_opt_preset=FAST_COMPILE"
             else:

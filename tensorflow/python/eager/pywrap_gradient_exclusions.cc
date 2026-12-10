@@ -20,6 +20,8 @@ limitations under the License.
 
 #include "tensorflow/python/eager/pywrap_gradient_exclusions.h"
 
+#include <array>
+
 #include "absl/types/optional.h"
 #include "tensorflow/core/lib/gtl/flatmap.h"
 #include "tensorflow/core/lib/gtl/flatset.h"
@@ -50,7 +52,7 @@ auto OpGradientInfoInit(const T &a) {
 
 absl::optional<tensorflow::gtl::FlatSet<int>> OpGradientUnusedInputIndices(
     const tensorflow::string &op_name) {
-  static std::array<OpIndexInfo, 367> a = {{
+  static std::array<OpIndexInfo, 365> a = {{
       {"Acosh"},
       {"AllToAll", 1, {0}},
       {"ApproximateEqual"},
@@ -111,7 +113,6 @@ absl::optional<tensorflow::gtl::FlatSet<int>> OpGradientUnusedInputIndices(
       {"DiagPart"},
       {"DrawBoundingBoxes"},
       {"EditDistance"},
-      {"Elu"},
       {"EncodeBase64"},
       {"EnsureShape"},
       {"Enter"},
@@ -269,6 +270,7 @@ absl::optional<tensorflow::gtl::FlatSet<int>> OpGradientUnusedInputIndices(
       {"ResizeBilinear", 1, {1}},
       {"ResizeBilinearGrad"},
       {"ResizeNearestNeighbor", 1, {1}},
+      {"ResizeNearestNeighborGrad", 1, {1}},
       {"Reverse", 1, {0}},
       {"ReverseSequence", 1, {0}},
       {"ReverseV2", 1, {0}},
@@ -293,11 +295,9 @@ absl::optional<tensorflow::gtl::FlatSet<int>> OpGradientUnusedInputIndices(
       {"SdcaFprint"},
       {"SegmentSum", 1, {0}},
       {"Select", 1, {2}},
-      {"Selu"},
       {"SerializeTensor"},
       {"SetSize"},
       {"Shape"},
-      {"Sigmoid"},
       {"Size"},
       {"Slice", 1, {2}},
       {"Softmax"},
@@ -394,8 +394,8 @@ absl::optional<tensorflow::gtl::FlatSet<int>> OpGradientUnusedInputIndices(
       {"TensorListScatter", 1, {2}},
       {"TensorListScatterV2", 2, {2, 3}},
       {"TensorListStack"},
-      {"TensorScatterAdd", 2, {0, 2}},
-      {"TensorScatterSub", 2, {0, 2}},
+      {"TensorScatterAdd", 1, {0}},
+      {"TensorScatterSub", 1, {0}},
       {"TensorScatterUpdate", 1, {0}},
       {"TensorStridedSliceUpdate", 1, {0}},
       {"TensorSummary"},
@@ -430,13 +430,14 @@ absl::optional<tensorflow::gtl::FlatSet<int>> OpGradientUnusedInputIndices(
 
 absl::optional<tensorflow::gtl::FlatSet<int>> OpGradientUnusedOutputIndices(
     const tensorflow::string &op_name) {
-  static std::array<OpIndexInfo, 486> a = {{
+  static std::array<OpIndexInfo, 491> a = {{
       {"Abs"},
       {"AccumulateNV2"},
       {"Acos"},
       {"Add"},
       {"AddN"},
       {"AddV2"},
+      {"AdjustContrastv2"},
       {"AllToAll"},
       {"Angle"},
       {"ApproxTopK", 1, {0}},
@@ -529,6 +530,7 @@ absl::optional<tensorflow::gtl::FlatSet<int>> OpGradientUnusedOutputIndices(
       {"DynamicPartition"},
       {"EditDistance"},
       {"Einsum"},
+      {"Elu"},
       {"EluGrad"},
       {"EncodeBase64"},
       {"EncodeProto"},
@@ -731,6 +733,7 @@ absl::optional<tensorflow::gtl::FlatSet<int>> OpGradientUnusedOutputIndices(
       {"ResizeBilinear"},
       {"ResizeBilinearGrad"},
       {"ResizeNearestNeighbor"},
+      {"ResizeNearestNeighborGrad"},
       {"ResourceGather"},
       {"ResourceGatherNd"},
       {"Reverse"},
@@ -759,6 +762,7 @@ absl::optional<tensorflow::gtl::FlatSet<int>> OpGradientUnusedOutputIndices(
       {"SegmentMean"},
       {"SegmentSum"},
       {"Select"},
+      {"Selu"},
       {"SeluGrad"},
       {"SerializeTensor"},
       {"SetSize"},
@@ -772,6 +776,7 @@ absl::optional<tensorflow::gtl::FlatSet<int>> OpGradientUnusedOutputIndices(
       {"Softplus"},
       {"SoftplusGrad"},
       {"Softsign"},
+      {"SoftsignGrad"},
       {"SpaceToBatch"},
       {"SpaceToBatchND"},
       {"SpaceToDepth"},

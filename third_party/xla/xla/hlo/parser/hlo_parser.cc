@@ -57,9 +57,9 @@ limitations under the License.
 #include "xla/comparison_util.h"
 #include "xla/hlo/ir/collective_op_group_mode.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
-#include "xla/hlo/ir/hlo_domain_metadata.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instruction_utils.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -67,7 +67,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_original_value_util.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/ir/hlo_sharding.h"
-#include "xla/hlo/ir/hlo_sharding_metadata.h"
 #include "xla/hlo/ir/mesh_and_axis.h"
 #include "xla/hlo/ir/named_sharding.h"
 #include "xla/hlo/ir/replica_group.h"
@@ -86,6 +85,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_layout.h"
 #include "xla/shape_util.h"
+#include "xla/shuffle.h"
 #include "xla/tsl/lib/gtl/map_util.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/tuple_tree.h"
@@ -153,13 +153,15 @@ bool CanInferShape(HloOpcode code) {
     case HloOpcode::kCosh:
     case HloOpcode::kOptimizationBarrier:
     case HloOpcode::kDivide:
-    case HloOpcode::kDomain:
     case HloOpcode::kDot:
+    case HloOpcode::kDotGeneral:
     case HloOpcode::kErf:
     case HloOpcode::kExp:
+    case HloOpcode::kExp2:
     case HloOpcode::kExpm1:
     case HloOpcode::kFft:
     case HloOpcode::kFloor:
+    case HloOpcode::kFma:
     case HloOpcode::kGather:
     case HloOpcode::kGetDimensionSize:
     case HloOpcode::kSetDimensionSize:
@@ -168,6 +170,7 @@ bool CanInferShape(HloOpcode code) {
     case HloOpcode::kIsFinite:
     case HloOpcode::kLog:
     case HloOpcode::kLog1p:
+    case HloOpcode::kLog2:
     case HloOpcode::kLogistic:
     case HloOpcode::kAnd:
     case HloOpcode::kNot:
@@ -199,6 +202,7 @@ bool CanInferShape(HloOpcode code) {
     case HloOpcode::kShiftLeft:
     case HloOpcode::kShiftRightArithmetic:
     case HloOpcode::kShiftRightLogical:
+    case HloOpcode::kShuffle:
     case HloOpcode::kSign:
     case HloOpcode::kSin:
     case HloOpcode::kSinh:
@@ -238,6 +242,7 @@ bool CanInferShape(HloOpcode code) {
     case HloOpcode::kDynamicSlice:
     case HloOpcode::kDynamicUpdateSlice:
     case HloOpcode::kRaggedAllToAll:
+    case HloOpcode::kCollectiveReduce:
     case HloOpcode::kRecv:
     case HloOpcode::kRecvDone:
     case HloOpcode::kReduceScatter:
@@ -301,6 +306,9 @@ class HloParserImpl : public HloParser {
   ParseCollectiveDeviceListBaseOnly();
   bool ParseSparsityConfig(SparsityConfig* result);
   bool ParseTensorSparsityConfig(SparsityConfig::TensorSparsityConfig* result);
+  bool ParseBlockScalingConfig(BlockScalingConfig* result);
+  bool ParseTensorBlockScalingConfig(
+      BlockScalingConfig::TensorBlockScalingConfig* result);
 
  private:
   // Types of attributes.
@@ -318,6 +326,7 @@ class HloParserImpl : public HloParser {
     kFftType,
     kPaddingType,
     kComparisonDirection,
+    kComparisonOrder,
     kComparisonType,
     kWindow,
     kConvolutionDimensionNumbers,
@@ -332,12 +341,12 @@ class HloParserImpl : public HloParser {
     kMetadata,
     kFusionKind,
     kDistribution,
-    kDomain,
     kPrecisionList,
     kShape,
     kShapeList,
     kEnum,
     kRandomAlgorithm,
+    kShuffleMode,
     kPrecisionAlgorithm,
     kResultAccuracyType,
     kAliasing,
@@ -357,6 +366,7 @@ class HloParserImpl : public HloParser {
     kMode,
     kConvKind,
     kSparsityConfig,
+    kBlockScalingConfig,
     kDebugAttributesTable,
   };
 
@@ -457,12 +467,6 @@ class HloParserImpl : public HloParser {
     std::vector<int64_t> starts;
     std::vector<int64_t> limits;
     std::vector<int64_t> strides;
-  };
-
-  // The data parsed for the kDomain instruction.
-  struct DomainData {
-    std::unique_ptr<DomainMetadata> entry_metadata;
-    std::unique_ptr<DomainMetadata> exit_metadata;
   };
 
   // attributes ::= (',' attribute)*
@@ -568,9 +572,6 @@ class HloParserImpl : public HloParser {
   bool ParseBooleanListOrSingleBoolean(BoolList* boolean_list);
   bool ParseReplicaGroupsOnly(std::vector<ReplicaGroup>* replica_groups);
 
-  // Parses the metadata behind a kDOmain instruction.
-  bool ParseDomain(DomainData* domain);
-
   // Parses a sub-attribute of the window attribute, e.g.,size=1x2x3.
   bool ParseDxD(const std::string& name, std::vector<int64_t>* result);
   // Parses window's pad sub-attribute, e.g., pad=0_0x3x3.
@@ -623,11 +624,13 @@ class HloParserImpl : public HloParser {
   bool ParsePaddingType(PaddingType* result);
   bool ParsePrimitiveType(PrimitiveType* result);
   bool ParseComparisonDirection(ComparisonDirection* result);
-  bool ParseComparisonType(Comparison::Type* result);
+  bool ParseComparisonOrder(Comparison::Order* result);
+  bool ParseComparisonType(Comparison::Order* result);
   bool ParseFusionKind(HloInstruction::FusionKind* result);
   bool ParseRandomDistribution(RandomDistribution* result);
   bool ParseConvKind(ConvolutionKind* result);
   bool ParseRandomAlgorithm(RandomAlgorithm* result);
+  bool ParseShuffleMode(ShuffleMode::ModeCase* result);
   bool ParsePrecision(PrecisionConfig::Precision* result);
   bool ParseAlgorithm(PrecisionConfig::Algorithm* result);
   bool ParseResultAccuracyType(ResultAccuracy::Mode* result);
@@ -750,6 +753,11 @@ class HloParserImpl : public HloParser {
   // Tracks recursion depth to prevent stack overflow from deeply nested input.
   int current_recursion_depth_ = 0;
   StackFrameIndexProto stack_frame_index_proto_;
+
+  // Next values used to fill elided constants (`{...}`) when
+  // fill_shortform_constants_with_random_values() is set.
+  uint32_t shortform_fill_word_ = 0;
+  uint8_t shortform_fill_byte_ = 0;
 };
 
 bool SplitToInt64s(absl::string_view s, char delim, std::vector<int64_t>* out) {
@@ -819,15 +827,24 @@ absl::Status HloParserImpl::Run(HloModule* module) {
     }
   }
 
-  // There should be a 1:1 correspondence between async-start ops and
-  // async wrapped computations. Verify that each async computation has exactly
-  // one caller.
+  // Verify that each async computation is only called by async-start ops.
   for (HloComputation* computation : module->computations()) {
-    if (computation->IsAsyncComputation() &&
-        !computation->GetUniqueCaller(HloOpcode::kAsyncStart)) {
-      return InvalidArgument(
-          "Computation %s is called by more than one async op.",
-          computation->name());
+    if (computation->IsAsyncComputation()) {
+      auto callers = computation->caller_instructions();
+      for (auto* caller : callers) {
+        if (caller->opcode() != HloOpcode::kAsyncStart &&
+            caller->opcode() != HloOpcode::kAsyncUpdate &&
+            caller->opcode() != HloOpcode::kAsyncDone) {
+          return InvalidArgument(
+              "Async computation %s is called by non-async instruction "
+              "%s.",
+              computation->name(), caller->name());
+        }
+      }
+      if (callers.empty()) {
+        return InvalidArgument("Async computation %s has no callers.",
+                               computation->name());
+      }
     }
   }
 
@@ -1147,6 +1164,7 @@ bool HloParserImpl::ParseHloModule(HloModule* module,
   std::optional<
       absl::btree_map<OriginalArray, std::vector<HloModule::DebugAttributes>>>
       debug_attributes;
+  std::optional<std::string> backend_config;
 
   attrs["is_scheduled"] = {/*required=*/false, AttrTy::kBool, &is_scheduled};
   attrs["replica_count"] = {/*required=*/false, AttrTy::kInt64, &replica_count};
@@ -1174,6 +1192,8 @@ bool HloParserImpl::ParseHloModule(HloModule* module,
                                     &original_value_recovery_table};
   attrs["debug_attributes"] = {
       /*required=*/false, AttrTy::kDebugAttributesTable, &debug_attributes};
+  attrs["backend_config"] = {/*required=*/false, AttrTy::kStringOrJsonDict,
+                             &backend_config};
 
   if (!parse_module_without_header) {
     if (lexer_.GetKind() != TokKind::kw_HloModule) {
@@ -1241,6 +1261,9 @@ bool HloParserImpl::ParseHloModule(HloModule* module,
   }
   if (frontend_attributes) {
     module->set_frontend_attributes(frontend_attributes.value());
+  }
+  if (backend_config) {
+    module->set_raw_backend_config_string(*backend_config);
   }
   if (!allow_spmd_sharding_propagation_to_parameters.empty()) {
     config.set_allow_spmd_sharding_propagation_to_parameters(
@@ -1438,12 +1461,18 @@ bool HloParserImpl::ParseComputation(HloComputation** entry_computation) {
   }
   absl::btree_map<std::string, AttrConfig> attrs;
   optional<std::string> execution_thread = HloInstruction::kMainExecutionThread;
+  optional<std::string> backend_config;
   attrs["execution_thread"] = {/*required=*/false, AttrTy::kString,
                                &execution_thread};
+  attrs["backend_config"] = {/*required=*/false, AttrTy::kStringOrJsonDict,
+                             &backend_config};
   if (!ParseAttributes(attrs)) {
     return false;
   }
   computation->SetExecutionThread(*execution_thread);
+  if (backend_config) {
+    computation->set_raw_backend_config_string(*backend_config);
+  }
   if (is_entry_computation) {
     if (*entry_computation != nullptr) {
       return Error(maybe_entry_loc, "expects only one ENTRY");
@@ -1632,38 +1661,42 @@ bool HloParserImpl::ParseInstructionRhs(HloComputation::Builder* builder,
       }
     }
   }
+  // In the syntax sugar form (`<op>-start`, `<op>-update`, `<op>-done`), the
+  // wrapped computation is synthesized without its own attribute list, so the
+  // async ops' shared attributes also populate the wrapped instruction, the
+  // last op of the chain winning. In the full form (`calls=`), the wrapped
+  // computation was already parsed with its own attributes.
+  HloInstruction* const wrapped = async_wrapped_opcode.has_value()
+                                      ? instruction->async_wrapped_instruction()
+                                      : nullptr;
   if (metadata) {
     instruction->set_metadata(*metadata);
-    if (instruction->IsAsynchronous()) {
-      instruction->async_wrapped_instruction()->set_metadata(*metadata);
+    if (wrapped != nullptr) {
+      wrapped->set_metadata(*metadata);
     }
   }
   if (original_value) {
     instruction->set_original_value(*original_value);
-    if (instruction->IsAsynchronous()) {
-      instruction->async_wrapped_instruction()->set_original_value(
-          *original_value);
+    if (wrapped != nullptr) {
+      wrapped->set_original_value(*original_value);
     }
   }
   if (backend_config) {
     instruction->set_raw_backend_config_string(*backend_config);
-    if (instruction->IsAsynchronous()) {
-      instruction->async_wrapped_instruction()->set_raw_backend_config_string(
-          *backend_config);
+    if (wrapped != nullptr) {
+      wrapped->set_raw_backend_config_string(*backend_config);
     }
   }
   if (frontend_attributes) {
     instruction->set_frontend_attributes(*frontend_attributes);
-    if (instruction->IsAsynchronous()) {
-      instruction->async_wrapped_instruction()->set_frontend_attributes(
-          *frontend_attributes);
+    if (wrapped != nullptr) {
+      wrapped->set_frontend_attributes(*frontend_attributes);
     }
   }
   if (statistics_viz) {
     instruction->set_statistics_viz(*statistics_viz);
-    if (instruction->IsAsynchronous()) {
-      instruction->async_wrapped_instruction()->set_statistics_viz(
-          *statistics_viz);
+    if (wrapped != nullptr) {
+      wrapped->set_statistics_viz(*statistics_viz);
     }
   }
 
@@ -1811,9 +1844,11 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
     case HloOpcode::kAsin:
     case HloOpcode::kAsinh:
     case HloOpcode::kAtanh:
+    case HloOpcode::kExp2:
     case HloOpcode::kExpm1:
     case HloOpcode::kLog:
     case HloOpcode::kLog1p:
+    case HloOpcode::kLog2:
     case HloOpcode::kLogistic:
     case HloOpcode::kSqrt:
     case HloOpcode::kCbrt:
@@ -1886,6 +1921,7 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
     }
     // Ternary ops.
     case HloOpcode::kClamp:
+    case HloOpcode::kFma:
     case HloOpcode::kSelect: {
       if ((!preset_operands &&
            !ParseOperands(&operands, builder, /*expected_size=*/3)) ||
@@ -1952,6 +1988,35 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
           *shape, operands, dimensions->at(0), std::move(device_list),
           constrain_layout ? *constrain_layout : false, channel_id,
           use_global_device_ids ? *use_global_device_ids : false));
+    }
+    case HloOpcode::kCollectiveReduce: {
+      std::unique_ptr<CollectiveDeviceListBase> device_list =
+          std::make_unique<CollectiveDeviceList>(std::vector<ReplicaGroup>{});
+      optional<HloComputation*> to_apply;
+      optional<int64_t> channel_id;
+      optional<bool> constrain_layout;
+      optional<bool> use_global_device_ids;
+      optional<bool> has_dynamic_root;
+      attrs["to_apply"] = {/*required=*/true, AttrTy::kHloComputation,
+                           &to_apply};
+      attrs["replica_groups"] = {
+          /*required=*/false, AttrTy::kCollectiveDeviceListBase, &device_list};
+      attrs["channel_id"] = {/*required=*/false, AttrTy::kInt64, &channel_id};
+      attrs["constrain_layout"] = {/*required=*/false, AttrTy::kBool,
+                                   &constrain_layout};
+      attrs["use_global_device_ids"] = {/*required=*/false, AttrTy::kBool,
+                                        &use_global_device_ids};
+      attrs["has_dynamic_root"] = {/*required=*/false, AttrTy::kBool,
+                                   &has_dynamic_root};
+      if ((!preset_operands && !ParseOperands(&operands, builder)) ||
+          !ParseAttributes(attrs, allow_attributes, shape)) {
+        return nullptr;
+      }
+      return builder->AddInstruction(HloInstruction::CreateCollectiveReduce(
+          *shape, operands, *to_apply, std::move(device_list),
+          constrain_layout.value_or(false), channel_id,
+          use_global_device_ids.value_or(false),
+          has_dynamic_root.value_or(false)));
     }
     case HloOpcode::kAllReduce:
     case HloOpcode::kAllReduceStart:
@@ -2172,26 +2237,22 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
           return nullptr;
         }
       }
-      // async-{update,done} expect their one singular operand to be the
-      // previous async op.
+      HloInstruction* async_producer = nullptr;
+      // async-{update,done} expect their first operand to be the previous async
+      // op or an allowed async intermediary.
       if (opcode == HloOpcode::kAsyncUpdate ||
           opcode == HloOpcode::kAsyncDone) {
         if (operands.empty()) {
           TokenError("No operand found for AsyncUpdate and AsyncDone");
           return nullptr;
         }
-        if (!operands[0]->IsAsynchronous()) {
-          TokenError(
-              "AsyncUpdate and AsyncDone expect an asynchronous "
-              "operation as their first operand.");
-          return nullptr;
-        }
         if (operands[0]->opcode() == HloOpcode::kAsyncDone) {
           TokenError(
-              "AsyncDone cannot be the first operand of an AsyncUpdate "
-              "or AsyncDone.");
+              "AsyncUpdate and AsyncDone cannot have AsyncDone as operand.");
           return nullptr;
         }
+        async_producer =
+            hlo_instruction_utils::async::FindAsyncProducer(operands[0]);
       }
       optional<std::string> async_execution_thread;
       attrs["async_execution_thread"] = {/*required=*/false, AttrTy::kString,
@@ -2200,7 +2261,8 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
       optional<
           std::vector<std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>>
           output_to_operand_aliasing;
-      if (opcode == HloOpcode::kAsyncStart) {
+      if (opcode == HloOpcode::kAsyncStart ||
+          opcode == HloOpcode::kAsyncUpdate) {
         attrs["output_to_operand_aliasing"] = {/*required=*/false,
                                                AttrTy::kInstructionAliasing,
                                                &output_to_operand_aliasing};
@@ -2227,24 +2289,33 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
           // and pass them to construct the async-wrapped computation.
           // Any mismatch between the actual operands and the expected shapes
           // in the wrapped computation will be caught by the verifier.
-          async_computation = CreateAsyncWrappedComputation(
-              *async_wrapped_opcode, /*result_shape=*/shape->tuple_shapes(1),
-              /*operand_shapes=*/shape->tuple_shapes(0).tuple_shapes(), attrs,
-              allow_attributes);
-
-          if (!async_computation) {
+          HloComputation* async_wrapped_computation =
+              CreateAsyncWrappedComputation(
+                  *async_wrapped_opcode,
+                  /*result_shape=*/shape->tuple_shapes(1),
+                  /*operand_shapes=*/shape->tuple_shapes(0).tuple_shapes(),
+                  attrs, allow_attributes);
+          // Check the raw pointer: storing it would engage the optional even
+          // when it is null.
+          if (async_wrapped_computation == nullptr) {
             return nullptr;
           }
+          async_computation = async_wrapped_computation;
         } else {
           // Since async-{update,done} will inherit the computation from
           // async-start, we'll only need to make sure it matches what was
           // specified explicitly.
-          if (operands[0]->async_wrapped_opcode() != *async_wrapped_opcode) {
-            TokenError(
-                StrFormat("Expect async wrapped opcode to be %s, but got %s",
-                          HloOpcodeString(operands[0]->async_wrapped_opcode()),
-                          HloOpcodeString(*async_wrapped_opcode)));
-            return nullptr;
+          if (async_producer != nullptr &&
+              HloAsyncInstruction::ClassOf(async_producer)) {
+            auto* async_op = Cast<HloAsyncInstruction>(async_producer);
+            if (async_op->async_chain_start() != nullptr &&
+                async_op->async_wrapped_opcode() != *async_wrapped_opcode) {
+              TokenError(
+                  StrFormat("Expect async wrapped opcode to be %s, but got %s",
+                            HloOpcodeString(async_op->async_wrapped_opcode()),
+                            HloOpcodeString(*async_wrapped_opcode)));
+              return nullptr;
+            }
           }
         }
       } else {
@@ -2264,20 +2335,29 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
       // specified matches what is inherited.
       if (opcode == HloOpcode::kAsyncUpdate ||
           opcode == HloOpcode::kAsyncDone) {
-        if (async_execution_thread &&
-            operands[0]->async_execution_thread() != *async_execution_thread) {
-          TokenError(StrFormat(
-              "Expect async_execution_thread to be %s, but got %s",
-              operands[0]->async_execution_thread(), *async_execution_thread));
-          return nullptr;
-        }
-        if (async_computation &&
-            operands[0]->async_wrapped_computation() != *async_computation) {
-          TokenError(
-              StrFormat("Expect async_wrapped_computation to be %s, but got %s",
-                        operands[0]->async_wrapped_computation()->name(),
-                        (*async_computation)->name()));
-          return nullptr;
+        if (async_producer != nullptr &&
+            HloAsyncInstruction::ClassOf(async_producer)) {
+          auto* async_op = Cast<HloAsyncInstruction>(async_producer);
+          if (async_op->async_chain_start() != nullptr) {
+            if (async_execution_thread &&
+                async_op->async_execution_thread() != *async_execution_thread) {
+              TokenError(StrFormat(
+                  "Expect async_execution_thread to be %s, but got %s",
+                  async_op->async_execution_thread(), *async_execution_thread));
+              return nullptr;
+            }
+            if (async_computation &&
+                async_op->async_wrapped_computation() != *async_computation) {
+              TokenError(StrFormat(
+                  "Expect async_wrapped_computation to be %s, but got %s",
+                  async_op->async_wrapped_computation() != nullptr
+                      ? async_op->async_wrapped_computation()->name()
+                      : "nullptr",
+                  (*async_computation != nullptr) ? (*async_computation)->name()
+                                                  : "nullptr"));
+              return nullptr;
+            }
+          }
         }
       }
 
@@ -2298,31 +2378,49 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
       }
       if (opcode == HloOpcode::kAsyncUpdate) {
         // Create async-update.
-        HloInstruction* async_update = builder->AddInstruction(
-            HloInstruction::CreateAsyncUpdate(*shape, operands));
+        HloInstruction* async_update =
+            builder->AddInstruction(HloInstruction::CreateAsyncUpdate(
+                *shape, operands, async_wrapped_opcode,
+                async_computation ? *async_computation : nullptr));
         //  We update async_wrapped_computation with the parsed shape,
         //  if there is mismatch, the verifier will catch it.
-        if (async_wrapped_opcode) {
+        if (async_wrapped_opcode &&
+            async_update->async_wrapped_computation() != nullptr) {
           UpdateAsyncWrappedComputation(
               async_update->async_wrapped_computation(),
               /*result_shape=*/shape->tuple_shapes(1),
               /*operand_shapes=*/shape->tuple_shapes(0).tuple_shapes());
         }
+
+        if (output_to_operand_aliasing.has_value()) {
+          Cast<HloAsyncUpdateInstruction>(async_update)
+              ->set_output_to_operand_aliasing(
+                  std::move(*output_to_operand_aliasing));
+        }
         return async_update;
       }
 
       // Create async-done.
-      HloInstruction* async_done = builder->AddInstruction(
-          HloInstruction::CreateAsyncDone(*shape, operands[0]));
-
-      const Shape& operand_shape = async_done->operand(0)->shape();
+      HloInstruction* async_done =
+          builder->AddInstruction(HloInstruction::CreateAsyncDone(
+              *shape, operands[0], async_wrapped_opcode,
+              async_computation ? *async_computation : nullptr));
 
       if (async_wrapped_opcode) {
-        UpdateAsyncWrappedComputation(
-            async_done->async_wrapped_computation(),
-            /*result_shape=*/*shape,
-            /*operand_shapes=*/
-            operand_shape.tuple_shapes(0).tuple_shapes());
+        const HloInstruction* async_start =
+            async_producer != nullptr
+                ? hlo_instruction_utils::async::FindAsyncStart(async_producer)
+                : nullptr;
+        const Shape& operand_shape = async_start != nullptr
+                                         ? async_start->shape()
+                                         : async_done->operand(0)->shape();
+        if (async_done->async_wrapped_computation() != nullptr) {
+          UpdateAsyncWrappedComputation(
+              async_done->async_wrapped_computation(),
+              /*result_shape=*/*shape,
+              /*operand_shapes=*/
+              operand_shape.tuple_shapes(0).tuple_shapes());
+        }
       }
       return async_done;
     }
@@ -2370,6 +2468,22 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
         TokenError("DynamicReshape requires at least one operand.");
         return nullptr;
       }
+      if (!shape->IsArray() || !operands[0]->shape().IsArray() ||
+          ShapeUtil::StaticExtentProduct(*shape) !=
+              ShapeUtil::StaticExtentProduct(operands[0]->shape())) {
+        TokenError(
+            StrCat("expects the same number of elements in result shape ",
+                   ShapeUtil::HumanString(*shape), " and operand shape ",
+                   ShapeUtil::HumanString(operands[0]->shape())));
+        return nullptr;
+      }
+      if (operands.size() - 1 != shape->dimensions().size()) {
+        TokenError(
+            StrCat("expects one dim size operand per result dimension; got ",
+                   operands.size() - 1, " for ", shape->dimensions().size(),
+                   " result dimensions"));
+        return nullptr;
+      }
       return builder->AddInstruction(HloInstruction::CreateDynamicReshape(
           *shape, operands[0],
           absl::Span<HloInstruction* const>(operands).subspan(1)));
@@ -2381,6 +2495,16 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
       if ((!preset_operands &&
            !ParseOperands(&operands, builder, /*expected_size=*/1)) ||
           !ParseAttributes(attrs, allow_attributes, shape)) {
+        return nullptr;
+      }
+      if (!shape->IsArray() || !operands[0]->shape().IsArray() ||
+          (!operands[0]->shape().is_unbounded_dynamic() &&
+           ShapeUtil::StaticExtentProduct(*shape) !=
+               ShapeUtil::StaticExtentProduct(operands[0]->shape()))) {
+        TokenError(
+            StrCat("expects the same number of elements in result shape ",
+                   ShapeUtil::HumanString(*shape), " and operand shape ",
+                   ShapeUtil::HumanString(operands[0]->shape())));
         return nullptr;
       }
       return builder->AddInstruction(HloInstruction::CreateReshape(
@@ -2565,8 +2689,8 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
         return nullptr;
       }
       if (!maybe_infer_shape([&] {
-            return ShapeUtil::GetTupleElementShape(operands[0]->shape(),
-                                                   *index);
+            return ShapeInference::InferGetTupleElementShape(
+                operands[0]->shape(), *index);
           })) {
         return nullptr;
       }
@@ -2613,13 +2737,13 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
       if (!window) {
         window.emplace();
       }
+      if (operands.empty()) {
+        TokenError("reduce-window expects at least one input and init operand");
+        return nullptr;
+      }
       if (operands.size() % 2) {
         TokenError(StrCat("expects an even number of operands, but has ",
                           operands.size(), " operands"));
-        return nullptr;
-      }
-      if (operands.empty()) {
-        TokenError("reduce-window expects at least one input and init operand");
         return nullptr;
       }
       if (!maybe_infer_shape([&] {
@@ -2662,9 +2786,16 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
       optional<SparsityConfig> parsed_sparsity_config;
       attrs["sparsity_config"] = {/*required=*/false, AttrTy::kSparsityConfig,
                                   &parsed_sparsity_config};
-      if ((!preset_operands &&
-           !ParseOperands(&operands, builder, /*expected_size=*/2)) ||
+      optional<BlockScalingConfig> parsed_block_scaling_config;
+      attrs["block_scaling_config"] = {/*required=*/false,
+                                       AttrTy::kBlockScalingConfig,
+                                       &parsed_block_scaling_config};
+      if ((!preset_operands && !ParseOperands(&operands, builder)) ||
           !ParseAttributes(attrs, allow_attributes, shape)) {
+        return nullptr;
+      }
+      if (!preset_operands && operands.size() < 2) {
+        Error(lexer_.GetLoc(), "expects at least 2 operands");
         return nullptr;
       }
       if (!window) {
@@ -2689,6 +2820,8 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
       }
       SparsityConfig sparsity_config =
           parsed_sparsity_config.value_or(SparsityConfig());
+      BlockScalingConfig block_scaling_config =
+          parsed_block_scaling_config.value_or(BlockScalingConfig());
       if (!maybe_infer_shape([&] {
             return ShapeInference::InferConvolveShape(
                 operands[0]->shape(), operands[1]->shape(),
@@ -2699,9 +2832,9 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
       }
       ConvolutionKind kind = convolution_kind.value_or(CONVOLUTION_KIND_UNSET);
       return builder->AddInstruction(HloInstruction::CreateConvolve(
-          *shape, /*lhs=*/operands[0], /*rhs=*/operands[1],
-          feature_group_count.value(), batch_group_count.value(), *window,
-          *dnums, precision_config, sparsity_config, kind));
+          *shape, operands, feature_group_count.value(),
+          batch_group_count.value(), *window, *dnums, precision_config,
+          sparsity_config, block_scaling_config, kind));
     }
     case HloOpcode::kFft: {
       optional<FftType> fft_type;
@@ -2742,9 +2875,11 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
     }
     case HloOpcode::kCompare: {
       optional<ComparisonDirection> direction;
-      optional<Comparison::Type> type;
+      optional<ComparisonOrder> order;
+      optional<ComparisonOrder> type;
       attrs["direction"] = {/*required=*/true, AttrTy::kComparisonDirection,
                             &direction};
+      attrs["order"] = {/*required=*/false, AttrTy::kComparisonOrder, &order};
       attrs["type"] = {/*required=*/false, AttrTy::kComparisonType, &type};
       if ((!preset_operands &&
            !ParseOperands(&operands, builder, /*expected_size=*/2)) ||
@@ -2757,8 +2892,21 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
           })) {
         return nullptr;
       }
+      if (order.has_value() && type.has_value()) {
+        TokenError(
+            "Cannot specify both 'type' and 'order' attributes on compare");
+        return nullptr;
+      }
+      if (order.has_value()) {
+        return builder->AddInstruction(HloInstruction::CreateCompare(
+            *shape, operands[0], operands[1], *direction, *order));
+      }
+      if (type.has_value()) {
+        return builder->AddInstruction(HloInstruction::CreateCompare(
+            *shape, operands[0], operands[1], *direction, *type));
+      }
       return builder->AddInstruction(HloInstruction::CreateCompare(
-          *shape, operands[0], operands[1], *direction, type));
+          *shape, operands[0], operands[1], *direction));
     }
     case HloOpcode::kCholesky: {
       CholeskyOptions options;
@@ -2912,13 +3060,23 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
             }
 
             int64_t scan_dim_size = operands[0]->shape().dimensions(scan_dim);
+            auto insert_scan_dim =
+                [&](const Shape& s) -> absl::StatusOr<Shape> {
+              if (scan_dim > static_cast<int64_t>(s.dimensions().size())) {
+                return InvalidArgument(
+                    "scan dimension %d is out of range for output element of "
+                    "rank %d",
+                    scan_dim, s.dimensions().size());
+              }
+              return ShapeUtil::InsertDimensionAtIndex(s, scan_dim,
+                                                       scan_dim_size);
+            };
             const Shape& root_shape = computation->root_instruction()->shape();
             if (!root_shape.IsTuple()) {
               if (*num_carries > 0) {
                 return root_shape;
               }
-              return ShapeUtil::InsertDimensionAtIndex(root_shape, scan_dim,
-                                                       scan_dim_size);
+              return insert_scan_dim(root_shape);
             }
 
             std::vector<Shape> result_shapes;
@@ -2927,8 +3085,7 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
             for (int i = 0; i < root_shapes.size(); ++i) {
               Shape result_shape = root_shapes[i];
               if (i + *num_carries < root_shapes.size()) {
-                result_shape = ShapeUtil::InsertDimensionAtIndex(
-                    result_shape, scan_dim, scan_dim_size);
+                ABSL_ASSIGN_OR_RETURN(result_shape, insert_scan_dim(result_shape));
               }
               result_shapes.emplace_back(std::move(result_shape));
             }
@@ -2997,6 +3154,43 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
       }
       return builder->AddInstruction(
           HloInstruction::CreateReverse(*shape, operands[0], *dimensions));
+    }
+    case HloOpcode::kShuffle: {
+      optional<std::vector<int64_t>> dimensions;
+      attrs["dimensions"] = {/*required=*/true, AttrTy::kBracedInt64List,
+                             &dimensions};
+      optional<ShuffleMode::ModeCase> mode;
+      attrs["mode"] = {/*required=*/true, AttrTy::kShuffleMode, &mode};
+      // Attributes below are specific to a subset of the modes, so they are
+      // optional here and checked against the mode afterwards.
+      optional<std::vector<int64_t>> shifts;
+      attrs["shifts"] = {/*required=*/false, AttrTy::kBracedInt64List, &shifts};
+      if ((!preset_operands &&
+           !ParseOperands(&operands, builder, /*expected_size=*/1)) ||
+          !ParseAttributes(attrs, allow_attributes, shape)) {
+        return nullptr;
+      }
+      ShuffleMode shuffle_mode;
+      switch (*mode) {
+        case ShuffleMode::kRotate:
+          if (!shifts.has_value()) {
+            TokenError("expects shifts for a shuffle in rotate mode");
+            return nullptr;
+          }
+          shuffle_mode = shuffle::Rotate(*shifts);
+          break;
+        case ShuffleMode::MODE_NOT_SET:
+          TokenError("expects a shuffle mode");
+          return nullptr;
+      }
+      if (!maybe_infer_shape([&] {
+            return ShapeInference::InferShuffleShape(operands[0]->shape(),
+                                                     *dimensions, shuffle_mode);
+          })) {
+        return nullptr;
+      }
+      return builder->AddInstruction(HloInstruction::CreateShuffle(
+          *shape, operands[0], *dimensions, shuffle_mode));
     }
     case HloOpcode::kSelectAndScatter: {
       optional<HloComputation*> select;
@@ -3524,7 +3718,8 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
       *custom_call_instr->mutable_precision_config() = precision_config;
       return instruction;
     }
-    case HloOpcode::kDot: {
+    case HloOpcode::kDot:
+    case HloOpcode::kDotGeneral: {
       optional<std::vector<int64_t>> lhs_contracting_dims;
       attrs["lhs_contracting_dims"] = {
           /*required=*/false, AttrTy::kBracedInt64List, &lhs_contracting_dims};
@@ -3545,8 +3740,20 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
       attrs["algorithm"] = {/*required=*/false, AttrTy::kPrecisionAlgorithm,
                             &algorithm};
 
+      optional<SparsityConfig> parsed_sparsity_config;
+      attrs["sparsity_config"] = {/*required=*/false, AttrTy::kSparsityConfig,
+                                  &parsed_sparsity_config};
+      optional<BlockScalingConfig> parsed_block_scaling_config;
+      attrs["block_scaling_config"] = {/*required=*/false,
+                                       AttrTy::kBlockScalingConfig,
+                                       &parsed_block_scaling_config};
+
       if ((!preset_operands && !ParseOperands(&operands, builder)) ||
           !ParseAttributes(attrs, allow_attributes, shape)) {
+        return nullptr;
+      }
+      if (operands.size() < 2) {
+        Error(lexer_.GetLoc(), "expects at least 2 operands");
         return nullptr;
       }
 
@@ -3573,21 +3780,30 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
         *precision_config.mutable_operand_precision() = {
             operand_precision->begin(), operand_precision->end()};
       } else {
+        // A dot-general only has precisions for lhs and rhs.
         precision_config.mutable_operand_precision()->Resize(
-            operands.size(), PrecisionConfig::DEFAULT);
+            opcode == HloOpcode::kDotGeneral ? 2 : operands.size(),
+            PrecisionConfig::DEFAULT);
       }
       if (algorithm) {
         precision_config.set_algorithm(*algorithm);
       }
+      SparsityConfig sp = parsed_sparsity_config.value_or(SparsityConfig());
+      BlockScalingConfig bs =
+          parsed_block_scaling_config.value_or(BlockScalingConfig());
       if (!maybe_infer_shape([&] {
             return ShapeInference::InferDotOpShape(
                 operands[0]->shape(), operands[1]->shape(), dnum,
-                /*preferred_element_type=*/std::nullopt);
+                /*preferred_element_type=*/std::nullopt, sp);
           })) {
         return nullptr;
       }
+      if (opcode == HloOpcode::kDotGeneral) {
+        return builder->AddInstruction(HloInstruction::CreateDotGeneral(
+            *shape, operands, dnum, precision_config, sp, bs));
+      }
       return builder->AddInstruction(HloInstruction::CreateDot(
-          *shape, operands[0], operands[1], dnum, precision_config));
+          *shape, operands, dnum, precision_config, sp, bs));
     }
     case HloOpcode::kRaggedDot: {
       optional<std::vector<int64_t>> lhs_contracting_dims;
@@ -3878,23 +4094,6 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
           operand_span.last(input_count), *update_computation, dim_numbers,
           indices_are_sorted.value(), unique_indices.value()));
     }
-    case HloOpcode::kDomain: {
-      DomainData domain;
-      attrs["domain"] = {/*required=*/true, AttrTy::kDomain, &domain};
-      if ((!preset_operands &&
-           !ParseOperands(&operands, builder, /*expected_size=*/1)) ||
-          !ParseAttributes(attrs, allow_attributes, shape)) {
-        return nullptr;
-      }
-      if (!maybe_infer_shape([&] {
-            return ShapeInference::InferUnaryOpShape(opcode, operands[0]);
-          })) {
-        return nullptr;
-      }
-      return builder->AddInstruction(HloInstruction::CreateDomain(
-          *shape, operands[0], std::move(domain.exit_metadata),
-          std::move(domain.entry_metadata)));
-    }
     case HloOpcode::kGetDimensionSize: {
       optional<std::vector<int64_t>> dimensions;
       attrs["dimensions"] = {/*required=*/true, AttrTy::kBracedInt64List,
@@ -3959,10 +4158,11 @@ bool HloParserImpl::ParseCollectiveDeviceListBase(
     return true;
   }
 
-  // If the first token is 'mesh' or 'maximal_mesh', then we are parsing a (v3)
-  // MeshAxesReplicaGroupList.
+  // If the first token is 'mesh', 'single_device', or 'maximal_mesh', then we
+  // are parsing a (v3) MeshAxesReplicaGroupList.
   if (lexer_.GetKind() == TokKind::kIdent &&
-      (lexer_.GetStrVal() == "mesh" || lexer_.GetStrVal() == "maximal_mesh")) {
+      (lexer_.GetStrVal() == "mesh" || lexer_.GetStrVal() == "single_device" ||
+       lexer_.GetStrVal() == "maximal_mesh")) {
     std::optional<Mesh> mesh;
     if (!ParseMesh(mesh)) {
       return false;
@@ -3998,6 +4198,13 @@ bool HloParserImpl::ParseCollectiveDeviceListBase(
            "device list but got "
         << tile_assignment_dimensions.size();
     return false;
+  }
+
+  if (Product(tile_assignment_dimensions) != Product(iota_reshape_dims)) {
+    return TokenError(absl::StrCat(
+        "collective device list iota size ", Product(iota_reshape_dims),
+        " does not match the tile assignment dimensions product ",
+        Product(tile_assignment_dimensions)));
   }
 
   *device_list = std::make_unique<IotaReplicaGroupList>(
@@ -4131,19 +4338,22 @@ bool HloParserImpl::ParseMesh(std::optional<Mesh>& mesh) {
   std::string kind = lexer_.GetStrVal();
   lexer_.Lex();
 
-  if (kind == "maximal_mesh") {
-    if (!ParseToken(TokKind::kLsquare, "expected '[' after maximal_mesh")) {
+  if (kind == "single_device" || kind == "maximal_mesh") {
+    if (!ParseToken(TokKind::kLsquare,
+                    absl::StrCat("expected '[' after ", kind))) {
       return false;
     }
     std::string device_ids_str;
     if (!ParseAttributeName(&device_ids_str) || device_ids_str != "device_id") {
-      return TokenError("expected device_id= attribute in maximal_mesh");
+      return TokenError(
+          absl::StrCat("expected device_id= attribute in ", kind));
     }
     int64_t device_id;
     if (!ParseInt64(&device_id)) {
       return false;
     }
-    if (!ParseToken(TokKind::kRsquare, "expected ']' to end maximal_mesh")) {
+    if (!ParseToken(TokKind::kRsquare,
+                    absl::StrCat("expected ']' to end ", kind))) {
       return false;
     }
     mesh.emplace(device_id);
@@ -4151,7 +4361,7 @@ bool HloParserImpl::ParseMesh(std::optional<Mesh>& mesh) {
   }
 
   if (kind != "mesh") {
-    return TokenError("Expected 'mesh' or 'maximal_mesh'");
+    return TokenError("Expected 'mesh', 'single_device', or 'maximal_mesh'");
   }
 
   // Parse @mesh[...]
@@ -4195,25 +4405,37 @@ bool HloParserImpl::ParseMesh(std::optional<Mesh>& mesh) {
 
   std::vector<absl::string_view> axis_names_views(axis_names_storage.begin(),
                                                   axis_names_storage.end());
+  auto set_mesh = [&](TileAssignment tile_assignment) {
+    absl::StatusOr<Mesh> parsed_mesh =
+        Mesh::TryCreate(std::move(tile_assignment), axis_names_views);
+    if (!parsed_mesh.ok()) {
+      return TokenError(parsed_mesh.status().message());
+    }
+    mesh = *std::move(parsed_mesh);
+    return true;
+  };
 
   // Optional device_ids=(...)
   std::string device_ids_str;
   bool is_device_ids = false;
   const char* ptr = lexer_.GetLoc();
-  if (ptr != nullptr) {
+  const char* const buf_end = lexer_.GetBufferEnd();
+  if (ptr != nullptr && ptr < buf_end) {
     if (*ptr == ']') {
       ptr++;
     }
-    while (*ptr == ' ' || *ptr == '\t' || *ptr == '\n' || *ptr == '\r') {
+    while (ptr < buf_end &&
+           (*ptr == ' ' || *ptr == '\t' || *ptr == '\n' || *ptr == '\r')) {
       ptr++;
     }
-    if (*ptr == ',') {
+    if (ptr < buf_end && *ptr == ',') {
       const char* lookahead_ptr = ptr + 1;
-      while (*lookahead_ptr == ' ' || *lookahead_ptr == '\t' ||
-             *lookahead_ptr == '\n' || *lookahead_ptr == '\r') {
+      while (lookahead_ptr < buf_end &&
+             (*lookahead_ptr == ' ' || *lookahead_ptr == '\t' ||
+              *lookahead_ptr == '\n' || *lookahead_ptr == '\r')) {
         lookahead_ptr++;
       }
-      absl::string_view remaining(lookahead_ptr);
+      absl::string_view remaining(lookahead_ptr, buf_end - lookahead_ptr);
       if (absl::StartsWith(remaining, "device_ids") &&
           (remaining.size() == 10 || remaining[10] == '=' ||
            remaining[10] == ' ' || remaining[10] == '\t')) {
@@ -4236,10 +4458,12 @@ bool HloParserImpl::ParseMesh(std::optional<Mesh>& mesh) {
           !ParseToken(TokKind::kRparen, "expected ')' to end device_ids")) {
         return false;
       }
-      mesh.emplace(
-          TileAssignment(axis_sizes, iota_reshape_dims, iota_transpose_perm),
-          axis_names_views);
-      return true;
+      absl::StatusOr<IotaTileAssignment> iota = IotaTileAssignment::TryCreate(
+          axis_sizes, iota_reshape_dims, iota_transpose_perm);
+      if (!iota.ok()) {
+        return TokenError(iota.status().message());
+      }
+      return set_mesh(TileAssignment(*std::move(iota)));
     }
 
     // Non-iota: d1,d2,d3...
@@ -4264,9 +4488,11 @@ bool HloParserImpl::ParseMesh(std::optional<Mesh>& mesh) {
     // device-id array (using an overflow-checked product of the axis sizes).
     int64_t num_elements = 1;
     for (int64_t axis_size : axis_sizes) {
-      if (axis_size < 0 ||
-          (axis_size != 0 &&
-           num_elements > std::numeric_limits<int64_t>::max() / axis_size)) {
+      if (axis_size <= 0) {
+        return TokenError(absl::StrCat(
+            "Mesh axis size must be positive. Axis size: ", axis_size));
+      }
+      if (num_elements > std::numeric_limits<int64_t>::max() / axis_size) {
         return TokenError("mesh size overflows int64");
       }
       num_elements *= axis_size;
@@ -4276,15 +4502,17 @@ bool HloParserImpl::ParseMesh(std::optional<Mesh>& mesh) {
           "Expected %d device_ids based on mesh axes, but got %d", num_elements,
           devices.size()));
     }
-    Array<int64_t> device_ids_array(axis_sizes);
-    absl::c_copy(devices, device_ids_array.begin());
-    mesh.emplace(device_ids_array, axis_names_views);
-    return true;
+    return set_mesh(
+        TileAssignment(std::make_shared<Array<int64_t>>(axis_sizes, devices)));
   }
 
   // Simple iota case
-  mesh.emplace(axis_sizes, axis_names_views);
-  return true;
+  absl::StatusOr<IotaTileAssignment> iota =
+      IotaTileAssignment::TryCreate(axis_sizes);
+  if (!iota.ok()) {
+    return TokenError(iota.status().message());
+  }
+  return set_mesh(TileAssignment(*std::move(iota)));
 }
 
 bool HloParserImpl::ParseAxisRef(
@@ -4333,6 +4561,10 @@ bool HloParserImpl::ParseAxisRef(
   int64_t size;
   if (!ParseInt64(&size)) {
     return false;
+  }
+  if (absl::Status status = AxisRef::ValidateSubAxis(pre_size, size);
+      !status.ok()) {
+    return TokenError(status.message());
   }
   axis = AxisRef(axis_index, {pre_size, size});
   return true;
@@ -4412,8 +4644,8 @@ bool HloParserImpl::ParseSingleSharding(
     return true;
   };
 
-  // Maximal sharding
-  if (mesh->IsMaximal()) {
+  // Single-device sharding
+  if (mesh->IsSingleDevice()) {
     std::vector<OpMetadata> metadata;
     if (!parse_metadata_if_present(metadata)) {
       return false;
@@ -4679,7 +4911,8 @@ bool HloParserImpl::ParseSingleSharding(std::optional<HloSharding>& sharding,
   }
 
   if (lexer_.GetKind() == TokKind::kIdent &&
-      (lexer_.GetStrVal() == "mesh" || lexer_.GetStrVal() == "maximal_mesh")) {
+      (lexer_.GetStrVal() == "mesh" || lexer_.GetStrVal() == "single_device" ||
+       lexer_.GetStrVal() == "maximal_mesh")) {
     std::optional<NamedSharding> named_sharding;
     if (ParseSingleSharding(named_sharding)) {
       sharding = HloSharding(std::move(*named_sharding));
@@ -4834,8 +5067,22 @@ bool HloParserImpl::ParseSingleSharding(std::optional<HloSharding>& sharding,
       CHECK(subgroup_types.empty());
       subgroup_types.push_back(OpSharding::REPLICATED);
     }
+    if (subgroup_types.size() > tile_assignment_dimensions.size()) {
+      return Error(
+          loc, absl::StrCat("last_tile_dims has ", subgroup_types.size(),
+                            " entries, but the tile assignment only has ",
+                            tile_assignment_dimensions.size(), " dimensions"));
+    }
     if (!iota_reshape_dims.empty()) {
       CHECK(devices.empty());
+      if (Product(tile_assignment_dimensions) != Product(iota_reshape_dims)) {
+        return Error(
+            loc, absl::StrCat("iota tile assignment size ",
+                              Product(iota_reshape_dims),
+                              " does not match the tile assignment dimensions "
+                              "product ",
+                              Product(tile_assignment_dimensions)));
+      }
       sharding =
           subgroup_types.empty()
               ? HloSharding::IotaTile(tile_assignment_dimensions,
@@ -4966,34 +5213,6 @@ bool HloParserImpl::ParseReplicaGroupsOnly(
   return true;
 }
 
-// domain ::= '{' 'kind=' domain_kind ',' 'entry=' entry_sharding ','
-//            'exit=' exit_sharding '}'
-bool HloParserImpl::ParseDomain(DomainData* domain) {
-  absl::btree_map<std::string, AttrConfig> attrs;
-  optional<std::string> kind;
-  optional<HloSharding> entry_sharding;
-  optional<HloSharding> exit_sharding;
-  attrs["kind"] = {/*required=*/true, AttrTy::kString, &kind};
-  attrs["entry"] = {/*required=*/true, AttrTy::kSharding, &entry_sharding};
-  attrs["exit"] = {/*required=*/true, AttrTy::kSharding, &exit_sharding};
-  if (!ParseSubAttributes(attrs)) {
-    return false;
-  }
-  if (*kind == ShardingMetadata::KindName()) {
-    auto entry_sharding_ptr =
-        std::make_unique<HloSharding>(std::move(*entry_sharding));
-    auto exit_sharding_ptr =
-        std::make_unique<HloSharding>(std::move(*exit_sharding));
-    domain->entry_metadata =
-        std::make_unique<ShardingMetadata>(std::move(entry_sharding_ptr));
-    domain->exit_metadata =
-        std::make_unique<ShardingMetadata>(std::move(exit_sharding_ptr));
-  } else {
-    return TokenError(StrCat("unsupported domain kind: ", *kind));
-  }
-  return true;
-}
-
 // '{' name+ '}'
 bool HloParserImpl::ParseInstructionNames(
     std::vector<HloInstruction*>* instructions) {
@@ -5007,7 +5226,12 @@ bool HloParserImpl::ParseInstructionNames(
     if (!ParseName(&name)) {
       return Error(loc, "expects a instruction name");
     }
-    std::pair<HloInstruction*, LocTy>* instr = FindInstruction(name);
+    std::optional<Shape> default_shape;
+    if (tsl::gtl::FindOrNull(current_name_table(), name) == nullptr) {
+      default_shape = ShapeUtil::MakeNil();
+    }
+    std::pair<HloInstruction*, LocTy>* instr =
+        FindInstruction(name, default_shape);
     if (!instr) {
       return TokenError(StrFormat("instruction '%s' is not defined", name));
     }
@@ -5248,8 +5472,8 @@ bool HloParserImpl::SetValueInLiteralHelper(LocTy loc, ParsedElemT value,
   const ParsedElemComponentT parsed_real_value = GetReal(value);
   auto literal_real_value =
       static_cast<LiteralNativeComponentT>(parsed_real_value);
-  if (std::is_floating_point_v<ParsedElemT> ||
-      std::is_same_v<ParsedElemT, std::complex<double>>) {
+  if constexpr (std::is_floating_point_v<ParsedElemT> ||
+                std::is_same_v<ParsedElemT, std::complex<double>>) {
     if (!handle_nan(parsed_real_value, &literal_real_value)) {
       return false;
     }
@@ -5258,7 +5482,7 @@ bool HloParserImpl::SetValueInLiteralHelper(LocTy loc, ParsedElemT value,
   auto literal_imag_value =
       static_cast<LiteralNativeComponentT>(parsed_imag_value);
   if constexpr (std::is_same_v<ParsedElemT, std::complex<double>>) {
-    if (!handle_nan(parsed_real_value, &literal_imag_value)) {
+    if (!handle_nan(parsed_imag_value, &literal_imag_value)) {
       return false;
     }
   }
@@ -5528,11 +5752,13 @@ bool HloParserImpl::ParseDenseLiteral(Literal* literal, const Shape& shape) {
         if (!options_.fill_shortform_constants_with_random_values()) {
           break;
         }
-        // Fill data with deterministic (garbage) values. Use static to avoid
-        // creating identical constants which could potentially got CSE'ed
-        // away. This is a best-effort approach to make sure replaying a HLO
-        // gives us same optimized HLO graph.
-        static uint32_t data = 0;
+        // Fill data with deterministic (garbage) values. The counters keep
+        // running across the elided constants of one parse, so constants of
+        // the same shape get different values and are not CSE'ed away. They
+        // are parser members rather than statics, so every parse of the same
+        // text produces the same values, regardless of what was parsed before
+        // or on which thread. This is a best effort approach to make sure
+        // replaying an HLO gives us the same optimized HLO graph.
 
         // According to the System V ABI not all 8 bit values are valid booleans
         // - only the values 0 and 1 are allowed. So to avoid undefined
@@ -5546,13 +5772,14 @@ bool HloParserImpl::ParseDenseLiteral(Literal* literal, const Shape& shape) {
             (shape.element_type() == PRED) ? kBooleanMask : kNoMask;
 
         uint32_t* raw_data = static_cast<uint32_t*>(literal->untyped_data());
-        for (int64_t i = 0; i < literal->size_bytes() / 4; ++i) {
-          raw_data[i] = data++ & mask;
+        const int64_t num_words = literal->size_bytes() / 4;
+        for (int64_t i = 0; i < num_words; ++i) {
+          raw_data[i] = shortform_fill_word_++ & mask;
         }
+        // The bytes after the last whole word.
         uint8_t* raw_data_int8 = static_cast<uint8_t*>(literal->untyped_data());
-        static uint8_t data_int8 = 0;
-        for (int64_t i = 0; i < literal->size_bytes() % 4; ++i) {
-          raw_data_int8[literal->size_bytes() / 4 + i] = data_int8++ & mask;
+        for (int64_t i = num_words * 4; i < literal->size_bytes(); ++i) {
+          raw_data_int8[i] = shortform_fill_byte_++ & mask;
         }
         break;
       }
@@ -5826,8 +6053,7 @@ bool HloParserImpl::ParseSubAttributes(
   // Check that all required attrs were seen.
   // Check that all required attrs were seen.
   for (const auto& attr_it : attrs) {
-    if (attr_it.second.required &&
-        seen_attrs.find(attr_it.first) == seen_attrs.end()) {
+    if (attr_it.second.required && !seen_attrs.contains(attr_it.first)) {
       return Error(loc, StrFormat("sub-attribute %s is expected but not seen",
                                   attr_it.first));
     }
@@ -5851,8 +6077,7 @@ bool HloParserImpl::ParseAttributes(
 
   // Check that all required attrs were seen.
   for (const auto& attr_it : attrs) {
-    if (attr_it.second.required &&
-        seen_attrs.find(attr_it.first) == seen_attrs.end()) {
+    if (attr_it.second.required && !seen_attrs.contains(attr_it.first)) {
       return Error(loc, StrFormat("attribute %s is expected but not seen",
                                   attr_it.first));
     }
@@ -5894,6 +6119,7 @@ bool HloParserImpl::ParseAttributeHelper(
   AttrTy attr_type = attr_it->second.attr_type;
   void* attr_out_ptr = attr_it->second.result;
   bool success = [&] {
+    // Dispatch parsing logic based on the attribute type.
     LocTy attr_loc = lexer_.GetLoc();
     switch (attr_type) {
       case AttrTy::kBool: {
@@ -5936,8 +6162,10 @@ bool HloParserImpl::ParseAttributeHelper(
         if (!ParseDouble(&result)) {
           return false;
         }
-        if (result > std::numeric_limits<float>::max() ||
-            result < std::numeric_limits<float>::lowest()) {
+        // Infinities are valid floats; finite values must fit.
+        if (std::isfinite(result) &&
+            (result > std::numeric_limits<float>::max() ||
+             result < std::numeric_limits<float>::lowest())) {
           return Error(attr_loc, "value out of range for float");
         }
         static_cast<optional<float>*>(attr_out_ptr)
@@ -5986,12 +6214,22 @@ bool HloParserImpl::ParseAttributeHelper(
             ->emplace(result);
         return true;
       }
+      case AttrTy::kComparisonOrder: {
+        Comparison::Order result;
+        if (!ParseComparisonOrder(&result)) {
+          return false;
+        }
+        static_cast<optional<Comparison::Order>*>(attr_out_ptr)
+            ->emplace(result);
+        return true;
+      }
       case AttrTy::kComparisonType: {
-        Comparison::Type result;
+        Comparison::Order result;
         if (!ParseComparisonType(&result)) {
           return false;
         }
-        static_cast<optional<Comparison::Type>*>(attr_out_ptr)->emplace(result);
+        static_cast<optional<Comparison::Order>*>(attr_out_ptr)
+            ->emplace(result);
         return true;
       }
       case AttrTy::kEnum: {
@@ -6205,9 +6443,6 @@ bool HloParserImpl::ParseAttributeHelper(
             ->emplace(result);
         return true;
       }
-      case AttrTy::kDomain: {
-        return ParseDomain(static_cast<DomainData*>(attr_out_ptr));
-      }
       case AttrTy::kPrecisionList: {
         std::vector<PrecisionConfig::Precision> result;
         if (!ParsePrecisionList(&result)) {
@@ -6241,6 +6476,15 @@ bool HloParserImpl::ParseAttributeHelper(
           return false;
         }
         static_cast<optional<RandomAlgorithm>*>(attr_out_ptr)->emplace(result);
+        return true;
+      }
+      case AttrTy::kShuffleMode: {
+        ShuffleMode::ModeCase result;
+        if (!ParseShuffleMode(&result)) {
+          return false;
+        }
+        static_cast<optional<ShuffleMode::ModeCase>*>(attr_out_ptr)
+            ->emplace(result);
         return true;
       }
       case AttrTy::kPrecisionAlgorithm: {
@@ -6353,13 +6597,22 @@ bool HloParserImpl::ParseAttributeHelper(
         static_cast<optional<SparsityConfig>*>(attr_out_ptr)->emplace(result);
         return true;
       }
+      case AttrTy::kBlockScalingConfig: {
+        BlockScalingConfig result;
+        if (!ParseBlockScalingConfig(&result)) {
+          return false;
+        }
+        static_cast<optional<BlockScalingConfig>*>(attr_out_ptr)
+            ->emplace(result);
+        return true;
+      }
     }
   }();
   if (!success) {
     return Error(loc, StrFormat("error parsing attribute %s", name));
   }
   return true;
-}
+}  // NOLINT(readability/fn_size)
 
 bool HloParserImpl::CopyAttributeToProtoMessage(
     absl::flat_hash_set<std::string> non_proto_attrs,
@@ -6370,7 +6623,7 @@ bool HloParserImpl::CopyAttributeToProtoMessage(
 
   for (const auto& p : attrs) {
     const std::string& name = p.first;
-    if (non_proto_attrs.find(name) != non_proto_attrs.end()) {
+    if (non_proto_attrs.contains(name)) {
       continue;
     }
     const tsl::protobuf::FieldDescriptor* fd =
@@ -6467,7 +6720,7 @@ bool HloParserImpl::ParseAttributesAsProtoMessage(
     // If an attribute is both specified within 'non_proto_attrs' and an
     // attribute of the proto message, we prefer the attribute of the proto
     // message.
-    if (attrs.find(attr_name) == attrs.end()) {
+    if (!attrs.contains(attr_name)) {
       non_proto_attrs_names.insert(attr_name);
       attrs[attr_name] = p.second;
     }
@@ -7056,17 +7309,22 @@ bool HloParserImpl::ParseDimLevelTypes(
 //   ::= 'T' ('(' dim_list ')')+
 // dim_list
 //   ::= /*empty*/
-//   ::= (int64_t | '*') (',' (int64_t | '*'))*
+//   ::= (int64_t | '*' | 'd') (',' (int64_t | '*' | 'd'))*
 bool HloParserImpl::ParseTiles(std::vector<Tile>* tiles) {
   auto parse_and_add_tile_dimension = [&]() {
-    int64_t i;
-    if (ParseInt64(&i)) {
-      tiles->back().add_dimensions(i);
-      return true;
-    }
     if (lexer_.GetKind() == TokKind::kAsterisk) {
       tiles->back().add_dimensions(Tile::kCombineDimension);
       lexer_.Lex();
+      return true;
+    }
+    if (lexer_.GetKind() == TokKind::kIdent && lexer_.GetStrVal() == "d") {
+      tiles->back().add_dimensions(Tile::kMatchDimension);
+      lexer_.Lex();
+      return true;
+    }
+    int64_t i;
+    if (ParseInt64(&i)) {
+      tiles->back().add_dimensions(i);
       return true;
     }
     return false;
@@ -7413,11 +7671,15 @@ bool HloParserImpl::ParseShape(Shape* result,
       return false;
     }
     if (layout.minor_to_major().size() != result->dimensions().size()) {
-      return Error(
-          lexer_.GetLoc(),
-          StrFormat("Dimensions size is %ld, but minor to major size is %ld.",
-                    result->dimensions().size(),
-                    layout.minor_to_major().size()));
+      if (layout.minor_to_major().empty() && layout.memory_space() != 0) {
+        // AUTO layout with non-default memory space.
+      } else {
+        return Error(
+            lexer_.GetLoc(),
+            StrFormat("Dimensions size is %ld, but minor to major size is %ld.",
+                      result->dimensions().size(),
+                      layout.minor_to_major().size()));
+      }
     }
     if (layout.has_physical_shape()) {
       return Error(
@@ -7553,6 +7815,12 @@ bool HloParserImpl::ParseTensorSparsityConfig(
           return Error(lexer_.GetLoc(), "expects int64_t");
         }
         result->set_stride(stride);
+      } else if (attribute == "idx") {
+        int64_t idx;
+        if (!ParseInt64(&idx)) {
+          return Error(lexer_.GetLoc(), "expects int64_t");
+        }
+        result->set_idx(idx);
       } else {
         return Error(lexer_.GetLoc(), "unknown attribute");
       }
@@ -7560,6 +7828,111 @@ bool HloParserImpl::ParseTensorSparsityConfig(
   }
   return ParseToken(TokKind::kRbrace,
                     "expects '}' at the end of TensorSparsityConfig");
+}
+
+bool HloParserImpl::ParseBlockScalingConfig(BlockScalingConfig* result) {
+  VLOG(kDebugLevel) << "ParseBlockScalingConfig";
+  if (!ParseToken(TokKind::kLbrace,
+                  "expected '{' to start BlockScalingConfig")) {
+    return false;
+  }
+  if (lexer_.GetKind() == TokKind::kRbrace) {
+    // empty
+  } else {
+    do {
+      std::string attribute;
+      if (!ParseAttributeName(&attribute)) {
+        return false;
+      }
+      if (attribute == "lhs" || attribute == "rhs") {
+        BlockScalingConfig::TensorBlockScalingConfig* tensor_config;
+        if (attribute == "lhs") {
+          tensor_config = result->mutable_lhs();
+        } else {
+          tensor_config = result->mutable_rhs();
+        }
+        if (!ParseTensorBlockScalingConfig(tensor_config)) {
+          return false;
+        }
+      } else {
+        return Error(lexer_.GetLoc(), "unknown attribute");
+      }
+    } while (lexer_.GetKind() != TokKind::kRbrace);
+  }
+  return ParseToken(TokKind::kRbrace,
+                    "expects '}' at the end of BlockScalingConfig");
+}
+
+bool HloParserImpl::ParseTensorBlockScalingConfig(
+    BlockScalingConfig::TensorBlockScalingConfig* result) {
+  VLOG(kDebugLevel) << "ParseTensorBlockScalingConfig";
+  CHECK(result != nullptr);
+  if (!ParseToken(TokKind::kLbrace,
+                  "expected '{' to start TensorBlockScalingConfig")) {
+    return false;
+  }
+  if (lexer_.GetKind() == TokKind::kRbrace) {
+    // empty
+  } else {
+    do {
+      std::string attribute;
+      if (!ParseAttributeName(&attribute)) {
+        return false;
+      }
+      if (attribute == "scale_idx") {
+        int64_t scale_idx;
+        if (!ParseInt64(&scale_idx)) {
+          return Error(lexer_.GetLoc(), "expects int64_t");
+        }
+        result->set_scale_idx(scale_idx);
+      } else if (attribute == "zero_idx") {
+        int64_t zero_idx;
+        if (!ParseInt64(&zero_idx)) {
+          return Error(lexer_.GetLoc(), "expects int64_t");
+        }
+        result->set_zero_idx(zero_idx);
+      } else if (attribute == "strides") {
+        std::vector<int64_t> strides;
+        if (!ParseDxD("strides", &strides)) {
+          return Error(lexer_.GetLoc(), "expects strides in form NxMxK");
+        }
+        for (int64_t s : strides) {
+          result->add_strides(s);
+        }
+      } else if (attribute == "steps") {
+        std::vector<int64_t> steps;
+        if (!ParseDxD("steps", &steps)) {
+          return Error(lexer_.GetLoc(), "expects steps in form NxMxK");
+        }
+        for (int64_t s : steps) {
+          result->add_steps(s);
+        }
+      } else if (attribute == "block_sizes") {
+        std::vector<int64_t> block_sizes;
+        if (!ParseDxD("block_sizes", &block_sizes)) {
+          return Error(lexer_.GetLoc(), "expects block_sizes in form NxMxK");
+        }
+        for (int64_t b : block_sizes) {
+          result->add_block_sizes(b);
+        }
+      } else if (attribute == "scale_subdimensions") {
+        std::vector<std::vector<int64_t>> scale_subdimensions;
+        if (!ParseInt64ListList(TokKind::kLbrace, TokKind::kRbrace,
+                                TokKind::kComma, &scale_subdimensions)) {
+          return Error(lexer_.GetLoc(),
+                       "expects scale_subdimensions as list of int64 lists");
+        }
+        for (const auto& subdims : scale_subdimensions) {
+          result->add_scale_subdimensions()->mutable_dimensions()->Assign(
+              subdims.begin(), subdims.end());
+        }
+      } else {
+        return Error(lexer_.GetLoc(), "unknown attribute");
+      }
+    } while (lexer_.GetKind() != TokKind::kRbrace);
+  }
+  return ParseToken(TokKind::kRbrace,
+                    "expects '}' at the end of TensorBlockScalingConfig");
 }
 
 bool HloParserImpl::ParseDxD(const std::string& name,
@@ -7684,8 +8057,11 @@ bool HloParserImpl::ParseAndAddOriginalArray(
   return true;
 }
 
-// original_value ::= '{' '<synthetic_call>' | ( '('* original_array [','] ')'*
-// | original_value ) '}'
+// original_value ::= '{' node [ ',' call_hierarchy ] '}'
+// call_hierarchy ::= '[' '"' string '"' ']'
+// node           ::= '{' [ original_array ] '}'
+//                  | '(' [ node { ',' node } ] ')'
+// original_array ::= '"' instruction_name '"' [ ' ' shape_index ]
 bool HloParserImpl::ParseOriginalValueImpl(
     std::optional<OriginalValue>& original_value) {
   VLOG(kDebugLevel) << "ParseOriginalValue";
@@ -7708,7 +8084,8 @@ bool HloParserImpl::ParseOriginalValueImpl(
     if (!ParseToken(TokKind::kRbrace, "Expects '}' to end original value")) {
       return false;
     }
-    original_value.emplace(OriginalValue::SyntheticCall());
+    original_value.emplace(TupleTree<std::optional<OriginalArray>>(),
+                           /*call_hierarchy=*/"");
     return true;
   }
 
@@ -7716,6 +8093,7 @@ bool HloParserImpl::ParseOriginalValueImpl(
       original_value_arrays;
 
   ShapeIndex leaf_shape_index;
+  std::optional<std::string> call_hierarchy;
   while (lexer_.GetKind() != TokKind::kRbrace) {
     switch (lexer_.GetKind()) {
       case TokKind::kLparen:
@@ -7728,7 +8106,23 @@ bool HloParserImpl::ParseOriginalValueImpl(
         break;
       case TokKind::kComma:
         lexer_.Lex();
-        ++leaf_shape_index.back();
+        if (lexer_.GetKind() == TokKind::kLsquare) {
+          if (call_hierarchy.has_value()) {
+            return TokenError("Duplicate call_hierarchy in original_value.");
+          }
+          lexer_.Lex();  // Eat '['.
+          std::string call_hierarchy_str;
+          if (!ParseString(&call_hierarchy_str)) {
+            return TokenError("Expects a string for call_hierarchy.");
+          }
+          call_hierarchy = std::move(call_hierarchy_str);
+          if (!ParseToken(TokKind::kRsquare,
+                          "Expects ']' to end call_hierarchy")) {
+            return false;
+          }
+        } else if (!leaf_shape_index.empty()) {
+          ++leaf_shape_index.back();
+        }
         break;
       case TokKind::kLbrace:
         if (!ParseAndAddOriginalArray(leaf_shape_index,
@@ -7738,14 +8132,18 @@ bool HloParserImpl::ParseOriginalValueImpl(
         break;
       default:
         return TokenError(
-            "Expects '[synthetic]' or a tuple tree of original arrays in "
-            "original_value field.");
+            "Expects a tuple tree of original arrays in original_value "
+            "field.");
     }
   }
 
-  lexer_.Lex();
+  if (!ParseToken(TokKind::kRbrace, "Expects '}' to end original value")) {
+    return false;
+  }
+
   original_value.emplace(TupleTree<std::optional<OriginalArray>>(
-      absl::MakeSpan(original_value_arrays)));
+                             absl::MakeSpan(original_value_arrays)),
+                         std::move(call_hierarchy));
   return true;
 }
 
@@ -7911,6 +8309,8 @@ bool HloParserImpl::ParseMetadata(OpMetadata& metadata) {
   optional<std::string> deduplicated_name;
   optional<std::string> scheduling_name;
   optional<std::string> metadata_payload;
+  optional<float> scheduler_cost_us;
+  optional<std::string> scheduler_cost_source;
   attrs["op_type"] = {/*required=*/false, AttrTy::kString, &op_type};
   attrs["op_name"] = {/*required=*/false, AttrTy::kString, &op_name};
   attrs["source_file"] = {/*required=*/false, AttrTy::kString, &source_file};
@@ -7930,6 +8330,10 @@ bool HloParserImpl::ParseMetadata(OpMetadata& metadata) {
                              &stack_frame_id};
   attrs["metadata_payload"] = {/*required=*/false, AttrTy::kString,
                                &metadata_payload};
+  attrs["scheduler_cost_us"] = {/*required=*/false, AttrTy::kFloat,
+                                &scheduler_cost_us};
+  attrs["scheduler_cost_source"] = {/*required=*/false, AttrTy::kString,
+                                    &scheduler_cost_source};
   if (!ParseSubAttributes(attrs)) {
     return false;
   }
@@ -7970,6 +8374,12 @@ bool HloParserImpl::ParseMetadata(OpMetadata& metadata) {
   }
   if (stack_frame_id) {
     metadata.set_stack_frame_id(*stack_frame_id);
+  }
+  if (scheduler_cost_us) {
+    metadata.set_scheduler_cost_us(*scheduler_cost_us);
+  }
+  if (scheduler_cost_source) {
+    metadata.set_scheduler_cost_source(*scheduler_cost_source);
   }
   if (metadata_payload) {
     metadata.mutable_metadata_payload()->set_value(*metadata_payload);
@@ -8139,13 +8549,28 @@ bool HloParserImpl::ParseComparisonDirection(ComparisonDirection* result) {
   return true;
 }
 
-bool HloParserImpl::ParseComparisonType(Comparison::Type* result) {
+bool HloParserImpl::ParseComparisonOrder(Comparison::Order* result) {
+  VLOG(kDebugLevel) << "ParseComparisonOrder";
+  if (lexer_.GetKind() != TokKind::kIdent) {
+    return TokenError("expects comparison order");
+  }
+  std::string val = lexer_.GetStrVal();
+  auto status_or_result = ShortStringToComparisonOrder(val);
+  if (!status_or_result.ok()) {
+    return TokenError(StrFormat("expects comparison order but sees: %s", val));
+  }
+  *result = status_or_result.value();
+  lexer_.Lex();
+  return true;
+}
+
+bool HloParserImpl::ParseComparisonType(Comparison::Order* result) {
   VLOG(kDebugLevel) << "ParseComparisonType";
   if (lexer_.GetKind() != TokKind::kIdent) {
     return TokenError("expects comparison type");
   }
   std::string val = lexer_.GetStrVal();
-  auto status_or_result = StringToComparisonType(val);
+  auto status_or_result = ComparisonTypeToOrder(val);
   if (!status_or_result.ok()) {
     return TokenError(StrFormat("expects comparison type but sees: %s", val));
   }
@@ -8236,6 +8661,22 @@ bool HloParserImpl::ParseRandomAlgorithm(RandomAlgorithm* result) {
     return TokenError(
         StrFormat("expects random algorithm but sees: %s, error: %s", val,
                   status_or_result.status().message()));
+  }
+  *result = status_or_result.value();
+  lexer_.Lex();
+  return true;
+}
+
+bool HloParserImpl::ParseShuffleMode(ShuffleMode::ModeCase* result) {
+  VLOG(kDebugLevel) << "ParseShuffleMode";
+  if (lexer_.GetKind() != TokKind::kIdent) {
+    return TokenError("expects shuffle mode");
+  }
+  std::string val = lexer_.GetStrVal();
+  auto status_or_result = StringToShuffleMode(val);
+  if (!status_or_result.ok()) {
+    return TokenError(StrFormat("expects shuffle mode but sees: %s, error: %s",
+                                val, status_or_result.status().message()));
   }
   *result = status_or_result.value();
   lexer_.Lex();
@@ -8856,10 +9297,14 @@ HloComputation* HloParserImpl::CreateAsyncWrappedComputation(
   // will fail and crash. When there are not enough operands at creation time
   // (when late binding is used), we add dummy operands, and update the
   // async-wrapped computation later.
-  std::optional<int8_t> async_wrapped_opcode_arity =
-      HloOpcodeArity(async_wrapped_opcode);
-  uint64_t num_async_operands = std::max<uint64_t>(
-      async_wrapped_opcode_arity.value_or(0), operand_shapes.size());
+  int64_t min_arity = HloOpcodeArity(async_wrapped_opcode).value_or(0);
+  if (async_wrapped_opcode == HloOpcode::kDot ||
+      async_wrapped_opcode == HloOpcode::kDotGeneral ||
+      async_wrapped_opcode == HloOpcode::kConvolution) {
+    min_arity = 2;
+  }
+  uint64_t num_async_operands =
+      std::max<uint64_t>(min_arity, operand_shapes.size());
 
   HloComputation::Builder async_wrapped_builder("async_wrapped");
   async_wrapped_operands.reserve(num_async_operands);
@@ -8939,7 +9384,7 @@ void HloParserImpl::UpdateAsyncWrappedComputation(
     if (i < async_wrapped_computation->num_parameters()) {
       Shape* param_shape =
           async_wrapped_computation->parameter_instruction(i)->mutable_shape();
-      if (!ShapeUtil::Compatible(
+      if (!ShapeUtil::Equal(
               *param_shape,
               called_computation->parameter_instruction(i)->shape())) {
         *param_shape = called_computation->parameter_instruction(i)->shape();
@@ -8956,7 +9401,7 @@ void HloParserImpl::UpdateAsyncWrappedComputation(
   Shape* root_shape =
       async_wrapped_computation->root_instruction()->mutable_shape();
   const Shape& result_shape = called_computation->root_instruction()->shape();
-  if (!ShapeUtil::Compatible(*root_shape, result_shape)) {
+  if (!ShapeUtil::Equal(*root_shape, result_shape)) {
     *root_shape = result_shape;
   }
 }

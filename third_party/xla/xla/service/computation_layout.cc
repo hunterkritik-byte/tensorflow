@@ -59,6 +59,20 @@ bool ComputationLayout::AnyLayoutSet() const {
              [](const ShapeLayout& s) { return s.AnyLayoutIsSet(); }) ||
          result_layout_.AnyLayoutIsSet();
 }
+bool ComputationLayout::MinorToMajorInLayoutIsSet() const {
+  return absl::c_all_of(parameter_layouts_,
+                        [](const ShapeLayout& s) {
+                          return s.MinorToMajorInLayoutIsSet();
+                        }) &&
+         result_layout_.MinorToMajorInLayoutIsSet();
+}
+bool ComputationLayout::AnyMinorToMajorInLayoutIsSet() const {
+  return absl::c_any_of(parameter_layouts_,
+                        [](const ShapeLayout& s) {
+                          return s.AnyMinorToMajorInLayoutIsSet();
+                        }) ||
+         result_layout_.AnyMinorToMajorInLayoutIsSet();
+}
 
 absl::StatusOr<std::vector<Layout>>
 ComputationLayout::FlattenedParameterLayouts() const {
@@ -149,16 +163,6 @@ ProgramShape ComputationLayout::ComputeProgramShape() const {
   }
   *program_shape.mutable_result() = result_layout_.shape();
   return program_shape;
-}
-
-bool ComputationLayout::operator==(const ComputationLayout& other) const {
-  return result_layout() == other.result_layout() &&
-         parameter_layouts() == other.parameter_layouts();
-}
-
-bool ComputationLayout::operator!=(const ComputationLayout& other) const {
-  return result_layout() != other.result_layout() ||
-         parameter_layouts() != other.parameter_layouts();
 }
 
 }  // namespace xla

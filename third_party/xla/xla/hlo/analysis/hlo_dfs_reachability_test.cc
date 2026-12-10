@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "absl/log/check.h"
 #include "absl/strings/string_view.h"
@@ -27,17 +28,19 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/literal_util.h"
-#include "xla/service/computation_placer.h"
+#include "xla/service/device_assignment.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
-#include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/platform/statusor.h"  // IWYU pragma: keep
 #include "xla/tsl/platform/test_benchmark.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
 
 namespace {
+
+using ::testing::IsEmpty;
 
 class HloDfsReachabilityTest : public HloHardwareIndependentTestBase {};
 
@@ -120,7 +123,7 @@ TEST_F(HloDfsReachabilityTest, NonTrivialReachability) {
 }
 
 TEST_F(HloDfsReachabilityTest, ReplaceInstructionAfterFusion) {
-  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
   HloModule m
 
   ENTRY main {
@@ -171,6 +174,96 @@ TEST_F(HloDfsReachabilityTest, ChannelReachability) {
   EXPECT_FALSE(reachability->IsReachable(send, recv));
   EXPECT_FALSE(reachability->IsReachable(send_done, recv));
 }
+
+TEST_F(HloDfsReachabilityTest, ControlDependencyToZeroOperandInstruction) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+  HloModule m
+
+  ENTRY main {
+    p0 = f32[] parameter(0)
+    neg = f32[] negate(p0)
+    tok0 = token[] after-all(), control-predecessors={neg}
+    ROOT tok1 = token[] after-all(), control-predecessors={tok0}
+  })"));
+  auto computation = module->entry_computation();
+  auto reachability = HloDfsReachability::Build(computation);
+  const HloInstruction* p0 = computation->parameter_instruction(0);
+  const HloInstruction* neg = p0->users()[0];
+  const HloInstruction* tok0 = neg->control_successors()[0];
+  const HloInstruction* tok1 = computation->root_instruction();
+
+  EXPECT_TRUE(reachability->IsReachable(p0, neg));
+  EXPECT_TRUE(reachability->IsReachable(neg, tok0));
+  EXPECT_TRUE(reachability->IsReachable(p0, tok0));
+  EXPECT_TRUE(reachability->IsReachable(tok0, tok1));
+  EXPECT_TRUE(reachability->IsReachable(neg, tok1));
+  EXPECT_TRUE(reachability->IsReachable(p0, tok1));
+
+  EXPECT_FALSE(reachability->IsReachable(tok1, tok0));
+  EXPECT_FALSE(reachability->IsReachable(tok0, neg));
+  EXPECT_FALSE(reachability->IsReachable(tok0, p0));
+}
+
+class FindConnectedTest
+    : public HloDfsReachabilityTest,
+      public testing::WithParamInterface<absl::string_view> {};
+
+// The batch query must agree with the pairwise one for every pair, whatever
+// the order of the candidates and whether or not they repeat.
+TEST_P(FindConnectedTest, MatchesIsConnected) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(GetParam()));
+  HloComputation* computation = module->entry_computation();
+  auto reachability = HloDfsReachability::Build(computation);
+  std::vector<HloInstruction*> all = computation->MakeInstructionPostOrder();
+  std::vector<HloInstruction*> candidates = all;
+  candidates.insert(candidates.end(), all.rbegin(), all.rend());
+
+  for (HloInstruction* from : all) {
+    EXPECT_THAT(reachability->FindConnected(from, {}), IsEmpty());
+    auto connected = reachability->FindConnected(from, candidates);
+    for (HloInstruction* to : all) {
+      const bool expected = reachability->IsConnected(from, to);
+      EXPECT_EQ(connected.contains(to), expected)
+          << from->name() << " vs " << to->name();
+      EXPECT_EQ(reachability->FindConnected(from, {to}).contains(to), expected)
+          << from->name() << " vs only " << to->name();
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Graphs, FindConnectedTest,
+    testing::Values(
+        // `a` feeds `b` through `mid` and has a control edge to `d`. `c` is
+        // unrelated to `a`.
+        R"(
+  HloModule m
+
+  ENTRY main {
+    p0 = f32[] parameter(0)
+    p1 = f32[] parameter(1)
+    a = f32[] negate(p0)
+    mid = f32[] exponential(a)
+    b = f32[] abs(mid)
+    c = f32[] negate(p1)
+    d = f32[] abs(p1), control-predecessors={a}
+    ROOT t = (f32[], f32[], f32[]) tuple(b, c, d)
+  })",
+        // A forward chain `x*` whose values are read again by a backward chain
+        // `b*`, like saved activations in a training graph.
+        R"(
+  HloModule m
+
+  ENTRY main {
+    p0 = f32[] parameter(0)
+    x1 = f32[] negate(p0)
+    x2 = f32[] negate(x1)
+    x3 = f32[] negate(x2)
+    b3 = f32[] abs(x3)
+    b2 = f32[] add(b3, x2)
+    b1 = f32[] add(b2, x1)
+    ROOT t = (f32[], f32[]) tuple(b1, x3)
+  })"));
 
 class HloDfsReachabilityBenchmark {
  public:

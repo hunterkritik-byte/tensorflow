@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/container/fixed_array.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/bind_front.h"
+#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/match.h"
@@ -42,20 +43,20 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "absl/types/optional.h"
 #include "xla/tsl/platform/criticality.h"
+#include "xla/tsl/platform/errors.h"
+#include "xla/tsl/platform/statusor.h"
 #include "tensorflow/core/common_runtime/cost_constants.h"
 #include "tensorflow/core/common_runtime/cost_measurement.h"
-#include "tensorflow/core/common_runtime/cost_measurement_registry.h"
 #include "tensorflow/core/common_runtime/cost_util.h"
 #include "tensorflow/core/common_runtime/request_cost.h"
 #include "tensorflow/core/common_runtime/request_cost_accessor.h"
-#include "tensorflow/core/common_runtime/request_cost_accessor_registry.h"
 #include "tensorflow/core/framework/allocator.h"
 #include "tensorflow/core/framework/op_kernel.h"
-#include "tensorflow/core/framework/op_requires.h"
-#include "tensorflow/core/framework/ops_util.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/framework/tensor_util.h"
+#include "tensorflow/core/framework/types.h"
+#include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/kernels/batching_util/batch_scheduler.h"
 #include "tensorflow/core/kernels/batching_util/batch_scheduler_utils.h"
 #include "tensorflow/core/kernels/batching_util/batch_stats.h"
@@ -71,24 +72,14 @@ limitations under the License.
 #include "tensorflow/core/lib/monitoring/types.h"
 #include "tensorflow/core/platform/context.h"
 #include "tensorflow/core/platform/env_time.h"
-#include "tensorflow/core/platform/errors.h"
 #include "tensorflow/core/platform/mutex.h"
-#include "tensorflow/core/platform/status.h"
-#include "tensorflow/core/platform/types.h"
-#include "tensorflow/core/profiler/lib/traceme.h"
-#include "tensorflow/core/profiler/lib/traceme_encode.h"
 #include "tensorflow/core/util/incremental_barrier.h"
-#include "tsl/platform/errors.h"
-#include "tsl/platform/statusor.h"
+#include "tsl/profiler/lib/traceme.h"
+#include "tsl/profiler/lib/traceme_encode.h"
 
 namespace tensorflow {
 namespace serving {
 namespace {
-
-constexpr int64_t kCriticalPlusCapacityFractionDenom = 2;
-constexpr int64_t kCriticalCapacityFractionDenom = 4;
-constexpr int64_t kSheddablePlusCapacityFractionDenom = 8;
-constexpr int64_t kSheddableCapacityFractionDenom = 16;
 
 using ::tensorflow::concat_split_util::Concat;
 using ::tensorflow::concat_split_util::Split;
@@ -476,6 +467,50 @@ absl::Status ConcatSplitTaskOutput(TensorMatrix& split_task_output,
   return Concat(context, to_concatenate, output_tensor);
 }
 
+// Splits `batched_output` along dimension 0 into one piece per task with the
+// given `task_sizes` and stores the pieces in `split_tensors`. The last
+// `padding_size` rows of `batched_output` are padding, which no task receives.
+//
+// If the padding is no larger than the task rows and every piece starts at an
+// aligned address, the pieces are zero-copy `Tensor::Slice` views of
+// `batched_output`. Each view holds a reference to the whole batched buffer,
+// which is freed only when the last view is released. So a task that keeps its
+// output also keeps the other tasks' rows and the padding allocated, whereas a
+// copy would keep only its own rows. Likewise, `Tensor::AllocatedBytes()` on a
+// view reports the size of the whole buffer. The padding limit keeps the buffer
+// at most twice the size of the task rows.
+//
+// Otherwise, falls back to `tensor::Split`, which copies each piece into a
+// newly allocated tensor and leaves the padding to be freed with
+// `batched_output`. Dtypes that `tensor::Split` rejects, such as DT_VARIANT
+// and DT_RESOURCE, always take this path, so they fail as before instead of
+// succeeding only for some shapes and padding sizes.
+absl::Status SplitBatchedOutputTensor(const Tensor& batched_output,
+                                      const std::vector<int64_t>& task_sizes,
+                                      int64_t padding_size,
+                                      std::vector<Tensor>* split_tensors) {
+  split_tensors->clear();
+  const Tensor task_rows =
+      batched_output.Slice(0, batched_output.dim_size(0) - padding_size);
+  const DataType dtype = batched_output.dtype();
+  if (!(DataTypeCanUseMemcpy(dtype) || dtype == DT_STRING) ||
+      padding_size > task_rows.dim_size(0)) {
+    return tensor::Split(task_rows, task_sizes, split_tensors);
+  }
+  split_tensors->reserve(task_sizes.size());
+  int64_t start = 0;
+  for (const int64_t size : task_sizes) {
+    Tensor slice = task_rows.Slice(start, start + size);
+    if (!slice.IsAligned()) {
+      split_tensors->clear();
+      return tensor::Split(task_rows, task_sizes, split_tensors);
+    }
+    split_tensors->push_back(std::move(slice));
+    start += size;
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 std::unique_ptr<BatchResourceBase::BatchTask>
@@ -498,6 +533,8 @@ BatchResourceBase::BatchTask::CreateSplitTask(
   task->forced_warmup_batch_size = this->forced_warmup_batch_size;
   task->rpc_deadline = this->rpc_deadline;
   task->is_rpc_cancelled = this->is_rpc_cancelled;
+  task->latency_priority_val = this->latency_priority_val;
+  task->admission_order_val = this->admission_order_val;
 
   return task;
 }
@@ -736,7 +773,8 @@ BatchResourceBase::GetBatcherQueueOptions(
       MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
       /*enable_priority_aware_batch_scheduler=*/false,
       /*enable_priority_aware_batch_scheduler_resplit=*/false,
-      /*enable_batching_task_lazy_cancellation=*/false);
+      /*enable_batching_task_lazy_cancellation=*/false,
+      /*per_criticality_batch_timeout_micros=*/{});
 }
 
 /*static*/ BatchResourceBase::BatcherT::QueueOptions
@@ -752,7 +790,8 @@ BatchResourceBase::GetBatcherQueueOptions(
     MixedPriorityBatchingPolicy mixed_priority_batching_policy,
     bool enable_priority_aware_batch_scheduler,
     bool enable_priority_aware_batch_scheduler_resplit,
-    bool enable_batching_task_lazy_cancellation) {
+    bool enable_batching_task_lazy_cancellation,
+    const std::vector<int64_t>& per_criticality_batch_timeout_micros) {
   BatcherT::QueueOptions batcher_queue_options;
   batcher_queue_options.input_batch_size_limit = max_batch_size;
   batcher_queue_options.max_enqueued_batches = max_enqueued_batches;
@@ -761,6 +800,12 @@ BatchResourceBase::GetBatcherQueueOptions(
       std::string(batch_padding_policy);
   if (low_priority_max_batch_size > 0) {
     batcher_queue_options.enable_priority_queue = true;
+  }
+  if (enable_priority_aware_batch_scheduler && disable_padding) {
+    LOG(WARNING) << "disable_padding is not supported when "
+                    "enable_priority_aware_batch_scheduler is true; overriding "
+                    "disable_padding to false.";
+    disable_padding = false;
   }
   LOG(INFO) << "Batcher queue options: "
             << "num_batch_threads=" << num_batch_threads << ", "
@@ -788,7 +833,9 @@ BatchResourceBase::GetBatcherQueueOptions(
             << "enable_priority_aware_batch_scheduler_resplit="
             << enable_priority_aware_batch_scheduler_resplit << ", "
             << "enable_batching_task_lazy_cancellation="
-            << enable_batching_task_lazy_cancellation;
+            << enable_batching_task_lazy_cancellation << ", "
+            << "per_criticality_batch_timeout_micros=["
+            << absl::StrJoin(per_criticality_batch_timeout_micros, ",") << "]";
   if (enable_priority_aware_batch_scheduler) {
     batcher_queue_options.enable_priority_aware_batch_scheduler = true;
 
@@ -806,6 +853,16 @@ BatchResourceBase::GetBatcherQueueOptions(
     batcher_queue_options.priority_aware_scheduler_options
         .enable_lazy_cancellation_filtering =
         enable_batching_task_lazy_cancellation;
+
+    size_t num_elements =
+        std::min(tsl::criticality::kAllCriticalitiesDescending.size(),
+                 per_criticality_batch_timeout_micros.size());
+    for (size_t i = 0; i < num_elements; ++i) {
+      auto criticality = tsl::criticality::kAllCriticalitiesDescending[i];
+      int64_t timeout = per_criticality_batch_timeout_micros[i];
+      batcher_queue_options.priority_aware_scheduler_options
+          .criticality_batch_timeout_micros[criticality] = timeout;
+    }
   }
   batcher_queue_options.high_priority_queue_options.input_batch_size_limit =
       max_batch_size;
@@ -1028,15 +1085,48 @@ absl::Status BatchResourceBase::ConcatInputTensors(
 /*static*/ absl::Status BatchResourceBase::SplitInputTask(
     std::unique_ptr<BatchTask>* input_task_ptr, int open_batch_remaining_slot,
     int max_batch_size, std::vector<std::unique_ptr<BatchTask>>* output_tasks) {
-  std::shared_ptr<BatchTask> input_task = std::move(*input_task_ptr);
-
-  const int64_t input_task_size = input_task->size();
+  BatchTask& raw_input_task = **input_task_ptr;
+  const int64_t input_task_size = raw_input_task.size();
   DCHECK_GT(input_task_size, 0);
 
   const internal::InputSplitMetadata input_split_metadata(
       input_task_size, open_batch_remaining_slot, max_batch_size);
   const absl::FixedArray<int>& task_sizes = input_split_metadata.task_sizes();
   const int num_batches = task_sizes.size();
+  const std::vector<int64_t> output_task_sizes(task_sizes.begin(),
+                                               task_sizes.end());
+
+  // Split every input tensor before taking ownership of `*input_task_ptr` or
+  // constructing `IncrementalBarrier`, so that on failure `*input_task_ptr` and
+  // `output_tasks` are left untouched.
+  const int num_input_tensors = raw_input_task.inputs.size();
+  std::vector<std::vector<Tensor>> split_tensors_per_input;
+  split_tensors_per_input.reserve(num_input_tensors);
+  for (int i = 0; i < num_input_tensors; ++i) {
+    std::vector<Tensor> split_tensors;
+    const Tensor& input_tensor = raw_input_task.inputs[i];
+    // TODO(b/154140947):
+    // Figure out the optimal implementation of Split, by using
+    // 'Tensor::Slice' and eliminating unnecessary memcpy as much as possible.
+    const absl::Status split_status =
+        Split(raw_input_task.context, input_tensor, output_task_sizes,
+              &split_tensors);
+    if (!split_status.ok()) {
+      return absl::InternalError(
+          absl::StrCat("When splitting input, Tensor split operation failed: ",
+                       split_status.message()));
+    }
+    if (split_tensors.size() != output_task_sizes.size()) {
+      return absl::InternalError(absl::StrCat(
+          "When splitting input, tensor split operation did not work as "
+          "expected; got ",
+          split_tensors.size(), " splits; expected ",
+          output_task_sizes.size()));
+    }
+    split_tensors_per_input.push_back(std::move(split_tensors));
+  }
+
+  std::shared_ptr<BatchTask> input_task = std::move(*input_task_ptr);
 
   std::optional<InputSubtaskInfo> input_subtask_info = std::nullopt;
   std::shared_ptr<TensorMatrix> split_task_output;
@@ -1067,8 +1157,9 @@ absl::Status BatchResourceBase::ConcatInputTensors(
         // the priority queue). If so, skip the output concatenation — the
         // output TensorMatrix may contain uninitialized entries that would
         // cause a crash in Concat/memcpy.
-        if (!input_task->status->status().ok()) {
-          input_task->FinishTask(input_task->status->status());
+        absl::Status task_status = input_task->status->status();
+        if (!task_status.ok()) {
+          input_task->FinishTask(task_status);
           return;
         }
         OpKernelContext* context = input_task->context;
@@ -1109,40 +1200,11 @@ absl::Status BatchResourceBase::ConcatInputTensors(
     // For re-split subtasks, this is a new temporary tensor matrix that will
     // be used to place the output of the new subtasks in the correct position.
     subtask->output = split_task_output;
+    // Move the split parts of every input tensor into the new task.
+    for (int j = 0; j < num_input_tensors; ++j) {
+      subtask->inputs.push_back(std::move(split_tensors_per_input[j][i]));
+    }
     output_tasks->push_back(std::move(subtask));
-  }
-
-  const int num_input_tensors = input_task->inputs.size();
-  std::vector<int64_t> output_task_sizes(task_sizes.begin(), task_sizes.end());
-
-  // Splits each input tensor according to `output_task_sizes`, and
-  // initializes input of `output_tasks` with split results.
-  for (int i = 0; i < num_input_tensors; ++i) {
-    std::vector<Tensor> split_tensors;
-    const Tensor& input_tensor = input_task->inputs[i];
-    // TODO(b/154140947):
-    // Figure out the optimal implementation of Split, by using
-    // 'Tensor::Slice' and eliminating unnecessary memcpy as much as possible.
-    const absl::Status split_status = Split(input_task->context, input_tensor,
-                                            output_task_sizes, &split_tensors);
-    if (!split_status.ok()) {
-      return absl::InternalError(
-          absl::StrCat("When splitting input, Tensor split operation failed: ",
-                       split_status.message()));
-    }
-    if (split_tensors.size() != output_task_sizes.size()) {
-      return absl::InternalError(absl::StrCat(
-          "When splitting input, tensor split operation did not work as "
-          "expected; got ",
-          split_tensors.size(), " splits; expected ",
-          output_task_sizes.size()));
-    }
-    for (int j = 0; j < output_tasks->size(); ++j) {
-      BatchTask& output_task = *((*output_tasks)[j]);
-      auto moved_tensor_iter = std::next(split_tensors.begin(), j);
-      // Move split parts into the new tasks
-      output_task.inputs.push_back(std::move(*moved_tensor_iter));
-    }
   }
   return absl::OkStatus();
 }
@@ -1156,14 +1218,13 @@ absl::Status BatchResourceBase::SplitOutputTensors(
         "Batch size expected to be positive; was ", batch->num_tasks()));
   }
 
-  std::vector<int64_t> task_sizes_plus_optional_padding;
-  task_sizes_plus_optional_padding.reserve(batch->num_tasks() +
-                                           unbatched_tasks.size());
+  std::vector<int64_t> task_sizes;
+  task_sizes.reserve(batch->num_tasks() + unbatched_tasks.size());
   for (int i = 0; i < batch->num_tasks(); ++i) {
-    task_sizes_plus_optional_padding.push_back(batch->task(i).size());
+    task_sizes.push_back(batch->task(i).size());
   }
   for (int i = 0; i < unbatched_tasks.size(); ++i) {
-    task_sizes_plus_optional_padding.push_back(unbatched_tasks[i]->size());
+    task_sizes.push_back(unbatched_tasks[i]->size());
   }
   int unbatched_tasks_size = GetTotalTaskSize(unbatched_tasks);
   const int padding_size =
@@ -1172,9 +1233,6 @@ absl::Status BatchResourceBase::SplitOutputTensors(
           : RoundToLowestAllowedBatchSize(batch->size() + unbatched_tasks_size,
                                           IsLowPriorityBatch(*batch)) -
                 batch->size() - unbatched_tasks_size;
-  if (padding_size > 0) {
-    task_sizes_plus_optional_padding.push_back(padding_size);
-  }
 
   DCHECK_EQ(batch->task(0).context->num_outputs(), combined_outputs.size());
   int combined_outputs_size = combined_outputs.size();
@@ -1204,22 +1262,20 @@ absl::Status BatchResourceBase::SplitOutputTensors(
     }
 
     std::vector<Tensor> split_tensor;
-    const absl::Status split_status = tensor::Split(
-        output_tensor, task_sizes_plus_optional_padding, &split_tensor);
+    const absl::Status split_status = SplitBatchedOutputTensor(
+        output_tensor, task_sizes, padding_size, &split_tensor);
     DCHECK(split_status.ok()) << split_status;
     if (!split_status.ok()) {
       return absl::InternalError(absl::StrCat("Tensor split operation failed: ",
                                               split_status.message()));
     }
-    DCHECK_EQ(split_tensor.size(), task_sizes_plus_optional_padding.size());
-    if (split_tensor.size() != task_sizes_plus_optional_padding.size()) {
-      return absl::InternalError(
-          absl::StrCat("Tensor split operation did not work as expected; got ",
-                       split_tensor.size(), " splits; expected ",
-                       task_sizes_plus_optional_padding.size()));
+    DCHECK_EQ(split_tensor.size(), task_sizes.size());
+    if (split_tensor.size() != task_sizes.size()) {
+      return absl::InternalError(absl::StrCat(
+          "Tensor split operation did not work as expected; got ",
+          split_tensor.size(), " splits; expected ", task_sizes.size()));
     }
 
-    // Ignore a possible final split_tensors entry containing the padding.
     for (int j = 0; j < batch->num_tasks(); ++j) {
       BatchTask& task = *(batch->mutable_task(j));
       if (task.is_partial) {

@@ -41,11 +41,15 @@ using ::testing::TestWithParam;
 
 constexpr DType::Kind kF64 = DType::Kind::kF64;
 constexpr DType::Kind kS32 = DType::Kind::kS32;
+constexpr DType::Kind kU8 = DType::Kind::kU8;
 constexpr DType::Kind kString = DType::Kind::kString;
+constexpr DType::Kind kBytes = DType::Kind::kBytes;
 using Strides = std::vector<int64_t>;
 
 TEST(DefaultByteStrides, ErrorsIfBadDtype) {
   EXPECT_THAT(DefaultByteStrides(DType(kString), Shape({1})),
+              Not(absl_testing::IsOk()));
+  EXPECT_THAT(DefaultByteStrides(DType(kBytes), Shape({1})),
               Not(absl_testing::IsOk()));
 }
 
@@ -97,7 +101,10 @@ INSTANTIATE_TEST_SUITE_P(
         // Non-compact strides.
         TC{"NonCompactSingleDimension", kS32, {5}, Strides({16}), 68},
         TC{"NonCompactDim0", kS32, {4, 3, 5}, Strides({120, 20, 4}), 420},
-        TC{"PaddedElements", kS32, {4, 3, 5}, Strides({120, 40, 8}), 476}),
+        TC{"PaddedElements", kS32, {4, 3, 5}, Strides({120, 40, 8}), 476},
+        // Products individually fit in int64; the accumulated span also fits.
+        TC{"U8ThreeDimsDefault", kU8, {2, 2, 2}, std::nullopt},
+        TC{"U8ThreeDimsCompactStrides", kU8, {2, 2, 2}, Strides({4, 2, 1})}),
     testing::PrintToStringParamName());
 TEST_P(ArrayMemRegionSuccess, TestCase) {
   const TC tc = GetParam();
@@ -131,13 +138,38 @@ INSTANTIATE_TEST_SUITE_P(
         // Will not be supported
         TC{"OneString", kString, {}, std::nullopt},
         TC{"ManyStrings", kString, {5}, std::nullopt},
+        TC{"OneBytes", kBytes, {}, std::nullopt},
+        TC{"ManyBytes", kBytes, {5}, std::nullopt},
         // Currently unimplemented
         TC{"NegativeByteStrides", kS32, {4, 3, 5}, Strides({-60, -20, -4})},
         TC{"ZeroByteStride", kS32, {5, 5}, Strides({0, 0})},
         TC{"SmallerByteStrideThanDataType", kS32, {5, 5}, Strides({1, 1})},
         TC{"ByteStrideIndivisibleByDataType", kS32, {5, 5}, Strides({7, 7})},
         // Bad arguments
-        TC{"NegativeShapeDimension", kS32, {-5, -5}, Strides({20, 4})}),
+        // Stride * (dim - 1) overflows int64_t — must be rejected, not silently
+        // wrap to zero (which would bypass the size check in
+        // FromMinimalMemRegion).
+        TC{"ByteStrideOverflowSingleDim",
+           kS32,
+           {5},
+           Strides({INT64_C(4611686018427387904)})},  // 2^62 * 4 = 2^64 wraps
+        TC{"ByteStrideOverflowMultiDim",
+           kS32,
+           {5, 3},
+           Strides({INT64_C(4611686018427387904), 4})},
+        // Each product stride*(dim-1) fits in int64 (the #46604 mul check
+        // succeeds) but the uint64 accumulation wraps:
+        // (INT64_MAX) + (INT64_MAX) + 2 == 2^64 == 0.
+        TC{"ByteStrideAccumOverflowUint64",
+           kU8,
+           {2, 2, 2},
+           Strides({INT64_MAX, INT64_MAX, 2})},
+        // Accumulation itself fits (INT64_MAX + INT64_MAX + 1 == UINT64_MAX);
+        // the final last-element-offset + dtype-size add is what overflows.
+        TC{"ByteStrideFinalSizeOverflowUint64",
+           kU8,
+           {2, 2, 2},
+           Strides({INT64_MAX, INT64_MAX, 1})}),
     testing::PrintToStringParamName());
 TEST_P(ArrayMemRegionFailure, TestCase) {
   const TC tc = GetParam();

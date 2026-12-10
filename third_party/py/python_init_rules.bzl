@@ -27,13 +27,11 @@ def python_init_rules(extra_patches = []):
 
     tf_http_archive(
         name = "rules_python",
-        sha256 = "8964aa1e7525fea5244ba737458694a057ada1be96a92998a41caa1983562d00",
-        strip_prefix = "rules_python-1.8.5",
-        urls = tf_mirror_urls("https://github.com/bazelbuild/rules_python/releases/download/1.8.5/rules_python-1.8.5.tar.gz"),
+        sha256 = "05088402fa356af097064dbccd7082a061171ef39fbd748fab946e9775f46a16",
+        strip_prefix = "rules_python-2.4.5",
+        urls = tf_mirror_urls("https://github.com/bazel-contrib/rules_python/releases/download/2.4.5/rules_python-2.4.5.tar.gz"),
         patch_file = [
-            "@xla//third_party/py:rules_python_pip_version.patch",
             "@xla//third_party/py:rules_python_scope.patch",
             "@xla//third_party/py:rules_python_freethreaded.patch",
-            "@xla//third_party/py:rules_python_versions.patch",
         ] + extra_patches,
     )

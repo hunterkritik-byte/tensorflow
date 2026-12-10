@@ -22,8 +22,8 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/service/executable.h"
@@ -50,15 +50,14 @@ LlvmIrGenTestBase::CompileToExecutable(std::unique_ptr<HloModule> hlo_module,
 
 void LlvmIrGenTestBase::SetIrHook(bool match_optimized_ir) {
   auto llvm_compiler = GetLLVMCompiler();
-  using std::placeholders::_1;
 
   // Add the IR inspection hook to the LLVM compiler.
   if (match_optimized_ir) {
     llvm_compiler->SetPostOptimizationHook(
-        std::bind(&LlvmIrGenTestBase::IrHook, this, _1));
+        std::bind_front(&LlvmIrGenTestBase::IrHook, this));
   } else {
     llvm_compiler->SetPreOptimizationHook(
-        std::bind(&LlvmIrGenTestBase::IrHook, this, _1));
+        std::bind_front(&LlvmIrGenTestBase::IrHook, this));
   }
 }
 

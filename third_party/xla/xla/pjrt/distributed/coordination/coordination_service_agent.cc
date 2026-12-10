@@ -30,7 +30,6 @@ limitations under the License.
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/functional/bind_front.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -134,9 +133,8 @@ absl::Status CoordinationServiceAgent::Connect() {
   request.set_incarnation(incarnation_id_.value());
   RegisterTaskResponse response;
 
-  // Give 5 seconds for any service-related timeouts to propagate.
-  const absl::Time deadline =
-      absl::Now() + config_.cluster_register_timeout + absl::Seconds(5);
+  const absl::Time deadline = absl::Now() + config_.cluster_register_timeout +
+                              config_.extra_error_propagation_time;
   int attempt = 0;
   std::default_random_engine generator;
   std::uniform_real_distribution<double> distribution(0.0, 1.0);
@@ -198,8 +196,8 @@ absl::Status CoordinationServiceAgent::Connect() {
   LOG(INFO) << "Coordination agent has successfully connected.";
   heartbeat_thread_.reset(env_->StartThread(
       tsl::ThreadOptions(), kHeartbeatThread,
-      absl::bind_front(&CoordinationServiceAgent::StartSendingHeartbeats,
-                       this)));
+      std::bind_front(&CoordinationServiceAgent::StartSendingHeartbeats,
+                      this)));
   if (config_.poll_for_error_from_service_at_startup) {
     StartPollingForError();
   }
@@ -294,6 +292,7 @@ void CoordinationServiceAgent::StartPollingForError() {
 
 void CoordinationServiceAgent::PollForErrorAsync(tsl::StatusCallback done) {
   auto call_opts = std::make_shared<tsl::CallOptions>();
+  call_opts->SetTimeout(absl::ToInt64Milliseconds(absl::InfiniteDuration()));
 
   absl::Status agent_running_status =
       ValidateRunningAgent(/*allow_disconnected=*/true);
@@ -342,6 +341,7 @@ std::shared_ptr<tsl::CallOptions> CoordinationServiceAgent::WatchTasksAsync(
   auto request = std::make_shared<WatchTasksRequest>();
   auto response = std::make_shared<WatchTasksResponse>();
   auto call_opts = std::make_shared<tsl::CallOptions>();
+  call_opts->SetTimeout(absl::ToInt64Milliseconds(absl::InfiniteDuration()));
   WatchTasksRequest* request_ptr = request.get();
   WatchTasksResponse* response_ptr = response.get();
   request->set_version_number(version_number.value_or(-1));
@@ -399,9 +399,9 @@ absl::Status CoordinationServiceAgent::Shutdown() {
     incarnations->set_service_incarnation(service_incarnation_.value());
     ShutdownTaskResponse response;
     tsl::CallOptions call_opts;
-    // Add 5s for service-related errors to propagate.
     const int64_t shutdown_timeout =
-        absl::ToInt64Milliseconds(config_.shutdown_barrier_timeout) + 5 * 1000;
+        absl::ToInt64Milliseconds(config_.shutdown_barrier_timeout +
+                                  config_.extra_error_propagation_time);
     call_opts.SetTimeout(shutdown_timeout);
 
     absl::Notification n;
@@ -498,6 +498,7 @@ std::shared_ptr<tsl::CallOptions> CoordinationServiceAgent::GetKeyValueAsync(
   VLOG(3) << "GetKeyValueRequest: " << request->DebugString();
   auto response = std::make_shared<GetKeyValueResponse>();
   auto call_opts = std::make_shared<tsl::CallOptions>();
+  call_opts->SetTimeout(absl::ToInt64Milliseconds(absl::InfiniteDuration()));
 
   const tsl::CancellationToken token =
       cancellation_manager_.get_cancellation_token();
@@ -588,10 +589,10 @@ absl::StatusOr<int64_t> CoordinationServiceAgent::IncrementKeyValue(
             result =
                 Internal("Failed to parse increment key value: %s for key: %s",
                          response.kv().value(), key);
-            return;
+          } else {
+            result = result_value;
+            VLOG(3) << "IncrementKeyValueResponse: " << result.value();
           }
-          result = result_value;
-          VLOG(3) << "IncrementKeyValueResponse: " << result.value();
         } else {
           result = s;
           VLOG(3) << "IncrementKeyValueResponse: " << s;
@@ -807,6 +808,7 @@ void CoordinationServiceAgent::WaitAtBarrierAsync(
   }
 
   auto call_opts = std::make_shared<tsl::CallOptions>();
+  call_opts->SetTimeout(absl::ToInt64Milliseconds(absl::InfiniteDuration()));
 
   const tsl::CancellationToken token =
       cancellation_manager_.get_cancellation_token();

@@ -22,12 +22,17 @@ limitations under the License.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <variant>
+
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 #include "cub/version.cuh"
 #include "absl/algorithm/container.h"
@@ -36,8 +41,8 @@ limitations under the License.
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
-#include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -48,6 +53,8 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "third_party/gpus/cuda/include/cuda_runtime_api.h"
@@ -63,18 +70,21 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_command_buffer.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/cuda_context.h"
-#include "xla/stream_executor/cuda/cuda_core_info_table.h"
 #include "xla/stream_executor/cuda/cuda_device_allocator.h"
 #include "xla/stream_executor/cuda/cuda_event.h"
 #include "xla/stream_executor/cuda/cuda_host_allocator.h"
 #include "xla/stream_executor/cuda/cuda_kernel.h"
+#include "xla/stream_executor/cuda/cuda_memory_reservation.h"
 #include "xla/stream_executor/cuda/cuda_platform_id.h"
+#include "xla/stream_executor/cuda/cuda_raw_memory_allocation.h"
 #include "xla/stream_executor/cuda/cuda_status.h"
 #include "xla/stream_executor/cuda/cuda_stream.h"
 #include "xla/stream_executor/cuda/cuda_timer.h"
 #include "xla/stream_executor/cuda/cuda_unified_allocator.h"
 #include "xla/stream_executor/cuda/cuda_version_parser.h"
 #include "xla/stream_executor/cuda/cudnn_api_wrappers.h"
+#include "xla/stream_executor/cuda/green_context.h"
+#include "xla/stream_executor/cuda/locality_domain.h"
 #include "xla/stream_executor/cuda/tma_util.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_description.h"
@@ -85,6 +95,8 @@ limitations under the License.
 #include "xla/stream_executor/generic_memory_allocation.h"
 #include "xla/stream_executor/generic_memory_allocator.h"
 #include "xla/stream_executor/gpu/context.h"
+#include "xla/stream_executor/gpu/core_info.h"
+#include "xla/stream_executor/gpu/dma_buf.h"
 #include "xla/stream_executor/gpu/gpu_executor.h"
 #include "xla/stream_executor/gpu/multicast_memory.h"
 #include "xla/stream_executor/gpu/read_numa_node.h"
@@ -98,6 +110,7 @@ limitations under the License.
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/stream_executor/memory_allocation.h"
 #include "xla/stream_executor/memory_allocator.h"
+#include "xla/stream_executor/memory_reservation.h"
 #include "xla/stream_executor/memory_space.h"
 #include "xla/stream_executor/module_spec.h"
 #include "xla/stream_executor/platform.h"
@@ -110,8 +123,8 @@ limitations under the License.
 #include "xla/tsl/platform/logging.h"
 #include "xla/tsl/platform/macros.h"
 #include "xla/tsl/platform/threadpool.h"
+#include "xla/tsl/util/env_var.h"
 #include "xla/util.h"
-#include "tsl/platform/fingerprint.h"
 #include "tsl/platform/numa.h"
 #include "tsl/platform/numbers.h"
 
@@ -218,13 +231,13 @@ absl::StatusOr<CUmodule> LoadPtx(Context* context, const char* ptx_contents) {
 
         if (!status.ok()) {
           XLA_LOG_DEVICE(ERROR, context->device_ordinal())
-              << "failed to load PTX text as a module: " << status;
+              << "Failed to load PTX text as a module: " << status;
           // As a precaution for null termination of the API-provided value,
           // ensure that at least the last byte is null.
           error_log_buffer[error_log_buffer_bytes ? error_log_buffer_bytes - 1
                                                   : 0] = '\0';
           XLA_LOG_DEVICE(ERROR, context->device_ordinal())
-              << "error log buffer (" << error_log_buffer_bytes
+              << "Error log buffer (" << error_log_buffer_bytes
               << " bytes): " << error_log_buffer.data();
           if (absl::StrContains(error_log_buffer.data(),
                                 "Register allocation failed")) {
@@ -311,7 +324,7 @@ void UnloadCudaModule(Context* context, CUmodule module) {
   auto status = cuda::ToStatus(cuModuleUnload(module));
   if (!status.ok()) {
     XLA_LOG_DEVICE(ERROR, context->device_ordinal())
-        << "failed to unload module " << module << "; leaking: " << status;
+        << "Failed to unload module " << module << "; leaking: " << status;
   }
 }
 
@@ -385,6 +398,22 @@ absl::StatusOr<int64_t> GetMaxSharedMemoryPerBlock(CUdevice device) {
 absl::StatusOr<int64_t> GetMaxSharedMemoryPerBlockOptin(CUdevice device) {
   return GetSimpleAttribute<int64_t>(
       device, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN);
+}
+
+int64_t GetMaxOversizedSharedMemoryPerBlock(CUdevice device) {
+#if CUDA_VERSION >= 13040
+  int driver_version = 0;
+  if (cuDriverGetVersion(&driver_version) != CUDA_SUCCESS ||
+      driver_version < 13040) {
+    return 0;
+  }
+  return GetSimpleAttribute<int64_t>(
+             device, CU_DEVICE_ATTRIBUTE_MAX_OVERSIZED_SHARED_MEMORY_PER_BLOCK)
+      .value_or(0);
+#else
+  (void)device;
+  return 0;
+#endif
 }
 
 absl::StatusOr<int64_t> GetReservedSharedMemoryPerBlock(CUdevice device) {
@@ -487,7 +516,7 @@ bool GetDeviceTotalMemory(CUdevice device, uint64_t* result) {
   auto status = cuda::ToStatus(cuDeviceTotalMem(&value, device));
   if (!status.ok()) {
     XLA_LOG_DEVICE(ERROR, device)
-        << "failed to query total available memory: " << status;
+        << "Failed to query total available memory: " << status;
     return false;
   }
 
@@ -500,7 +529,7 @@ bool IsEccEnabled(CUdevice device, bool* result) {
   auto status = cuda::ToStatus(
       cuDeviceGetAttribute(&value, CU_DEVICE_ATTRIBUTE_ECC_ENABLED, device));
   if (!status.ok()) {
-    XLA_LOG_DEVICE(ERROR, device) << "failed to query ECC status: " << status;
+    XLA_LOG_DEVICE(ERROR, device) << "Failed to query ECC status: " << status;
     return false;
   }
 
@@ -517,7 +546,7 @@ std::string GetPCIBusID(CUdevice device) {
       cuDeviceGetPCIBusId(raw_pci_bus_id.data(), kBufferSize, device));
   if (!status.ok()) {
     XLA_LOG_DEVICE(ERROR, device)
-        << "failed to query PCI bus id for device: " << status;
+        << "Failed to query PCI bus id for device: " << status;
     return "";
   }
   if (!absl::c_linear_search(raw_pci_bus_id, '\0')) {
@@ -528,21 +557,19 @@ std::string GetPCIBusID(CUdevice device) {
   return absl::AsciiStrToLower(absl::string_view(raw_pci_bus_id.data()));
 }
 
-bool HostRegister(Context* context, void* location, uint64_t size) {
-  ScopedActivateContext activation(context);
+bool HostRegister(void* location, uint64_t size) {
   // "Portable" memory is visible to all CUDA contexts. Safe for our use model.
   auto status = cuda::ToStatus(
       cuMemHostRegister(location, size, CU_MEMHOSTREGISTER_PORTABLE));
   if (!status.ok()) {
-    LOG(ERROR) << "error registering host memory at " << location << ": "
+    LOG(ERROR) << "Error registering host memory at " << location << ": "
                << status;
     return false;
   }
   return true;
 }
 
-bool HostUnregister(Context* context, void* location) {
-  ScopedActivateContext activation(context);
+bool HostUnregister(void* location) {
   auto status = cuda::ToStatus(cuMemHostUnregister(location));
   if (!status.ok()) {
     LOG(ERROR) << "error unregistering host memory at " << location << ": "
@@ -550,6 +577,162 @@ bool HostUnregister(Context* context, void* location) {
     return false;
   }
   return true;
+}
+
+// Pushes a context that is not a StreamExecutor `Context` onto the calling
+// thread's CUDA context stack and pops it again on destruction.
+//
+// Only raw driver calls may run while it is pushed. `ScopedActivateContext`
+// caches the current context in a thread-local and, in an outermost scope,
+// calls cuCtxSetCurrent, which would replace this context at the top of the
+// stack, so the pop would remove the caller's context instead.
+class ScopedPushContext final {
+ public:
+  explicit ScopedPushContext(CUcontext context)
+      : context_(context), status_(cuda::ToStatus(cuCtxPushCurrent(context))) {}
+
+  ScopedPushContext(const ScopedPushContext&) = delete;
+  ScopedPushContext& operator=(const ScopedPushContext&) = delete;
+
+  ~ScopedPushContext() {
+    if (!status_.ok()) {
+      return;
+    }
+    CUcontext popped = nullptr;
+    absl::Status status = cuda::ToStatus(cuCtxPopCurrent(&popped));
+    if (!status.ok()) {
+      LOG(ERROR) << "Failed to pop CUDA context " << context_ << ": " << status;
+    } else if (popped != context_) {
+      LOG(ERROR) << "Popped CUDA context " << popped << " instead of "
+                 << context_;
+    }
+  }
+
+  const absl::Status& status() const { return status_; }
+
+ private:
+  CUcontext context_;
+  absl::Status status_;
+};
+
+// If true (the default), host memory is registered in a context shared by all
+// executors (see GetHostMemoryRegisterContext) instead of the primary contexts.
+// This avoids deadlocks when host memory is unregistered while collectives are
+// in flight. The shared context costs device memory (about 400 MiB on the
+// device it's created on), so set this to false to register host memory in
+// the primary contexts instead.
+constexpr absl::string_view kRegisterHostMemoryInSharedContextEnvVar =
+    "XLA_CUDA_REGISTER_HOST_MEMORY_IN_SHARED_CONTEXT";
+
+// Creates a context on `device` that is only used to register host memory.
+//
+// cuMemHostUnregister synchronizes the context the memory was registered in
+// while holding that context's lock: it waits for all of its streams, and no
+// other thread can launch work or enqueue copies in it meanwhile. In the
+// primary context this can deadlock with an in-flight collective whose other
+// side can't be launched until a copy in the primary context is enqueued. This
+// context has no streams, so unregistering memory registered in it waits for
+// nothing and doesn't block any primary context. The memory is registered
+// as portable, so it's still treated as pinned in all contexts.
+absl::StatusOr<CUcontext> CreateHostMemoryRegisterContext(CUdevice device) {
+  // cuCtxCreate takes different arguments in CUDA 12 and 13 headers.
+  // cuCtxCreate_v4 has the same signature in both, but needs a 12.5+ driver.
+  int driver_version = 0;
+  ABSL_RETURN_IF_ERROR(cuda::ToStatus(cuDriverGetVersion(&driver_version)));
+  if (driver_version < 12050) {
+    return absl::FailedPreconditionError(absl::StrFormat(
+        "Creating a CUDA context requires CUDA driver 12.5 or newer, found %d",
+        driver_version));
+  }
+  CUcontext context = nullptr;
+  ABSL_RETURN_IF_ERROR(cuda::ToStatus(cuCtxCreate_v4(
+      &context, /*ctxCreateParams=*/nullptr, /*flags=*/0, device)));
+
+  // No kernels run in this context, so it doesn't need the per-thread local
+  // memory that the default stack size reserves for every resident thread
+  // (about 300 MiB of device memory on GB300). cuCtxSetLimit applies to the
+  // current context, which cuCtxCreate set to the new one.
+  absl::Status limit_status =
+      cuda::ToStatus(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 0));
+  if (!limit_status.ok()) {
+    LOG(WARNING) << "Failed to set the stack size limit of the host memory "
+                    "registration context: "
+                 << limit_status;
+  }
+
+  // Pop the new context again so the caller's current context is unchanged.
+  CUcontext popped = nullptr;
+  absl::Status pop_status = cuda::ToStatus(cuCtxPopCurrent(&popped));
+  if (!pop_status.ok()) {
+    cuCtxDestroy(context);
+    return pop_status;
+  }
+  return context;
+}
+
+// Returns the context that host memory is registered in, or nullptr to register
+// it in the calling executor's primary context.
+//
+// Unless kRegisterHostMemoryInSharedContextEnvVar is false, the first call
+// creates the shared context, which all executors then use for the life of the
+// process. One context is enough: the memory is registered as portable, so
+// every context treats it as pinned, and unregistering it only waits for the
+// shared context, whichever context the caller has current. If the shared
+// context can't be created, all executors use their primary contexts.
+//
+// The shared context is created on `device`, the device of the executor making
+// the first call. In PjRt that is always the client's first device, since
+// DmaMap and the pinned host memory allocator register through it. Other
+// callers may get it on whichever device registers first. The device only
+// determines which GPU holds the context's memory, not correctness, and it's
+// never a GPU that this process doesn't use.
+CUcontext GetHostMemoryRegisterContext(CUdevice device) {
+  static const CUcontext context = [device]() -> CUcontext {
+    bool enabled = true;
+    if (absl::Status status =
+            tsl::ReadBoolFromEnvVar(kRegisterHostMemoryInSharedContextEnvVar,
+                                    /*default_val=*/true, &enabled);
+        !status.ok()) {
+      LOG(WARNING) << "Ignoring " << kRegisterHostMemoryInSharedContextEnvVar
+                   << ": " << status;
+    }
+    if (!enabled) {
+      return nullptr;
+    }
+    absl::Time start = absl::Now();
+    absl::StatusOr<CUcontext> context = CreateHostMemoryRegisterContext(device);
+    if (!context.ok()) {
+      LOG(ERROR) << "Failed to create a CUDA context for registering host "
+                    "memory, registering it in the primary contexts instead ("
+                 << kRegisterHostMemoryInSharedContextEnvVar
+                 << " is ignored): " << context.status();
+      return nullptr;
+    }
+    LOG(INFO) << "Created a CUDA context on device " << device
+              << " for registering host memory in " << absl::Now() - start;
+    return *context;
+  }();
+  return context;
+}
+
+// Runs `driver_call` with the host memory registration context (see
+// GetHostMemoryRegisterContext) pushed, if there is one. The caller must have
+// its primary context active, so the calling thread is left in the same state
+// whether or not a shared context is used. Returns false without running
+// `driver_call` if the shared context can't be pushed.
+bool RunInHostMemoryRegisterContext(CUdevice device,
+                                    absl::FunctionRef<bool()> driver_call) {
+  std::optional<ScopedPushContext> shared_context;
+  if (CUcontext context = GetHostMemoryRegisterContext(device);
+      context != nullptr) {
+    shared_context.emplace(context);
+    if (!shared_context->status().ok()) {
+      LOG(ERROR) << "Failed to push the host memory registration context: "
+                 << shared_context->status();
+      return false;
+    }
+  }
+  return driver_call();
 }
 
 absl::StatusOr<bool> IsVmmSupported(CUdevice device) {
@@ -569,11 +752,48 @@ CUmemAccessDesc GetVmmAccessDesc(int device) {
 }
 
 absl::StatusOr<bool> IsMulticastSupported(CUdevice device) {
+  int driver_version = 0;
+  ABSL_RETURN_IF_ERROR(cuda::ToStatus(cuDriverGetVersion(&driver_version)));
+  if (driver_version < 12010) {
+    return false;
+  }
   int is_multicast_supported = 0;
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(
       cuDeviceGetAttribute(&is_multicast_supported,
                            CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, device)));
   return is_multicast_supported;
+}
+
+absl::StatusOr<bool> IsDmaBufSupported(CUdevice device) {
+#if defined(__linux__)
+  constexpr bool kIsLinux = true;
+#else
+  constexpr bool kIsLinux = false;
+#endif
+  if constexpr (!kIsLinux) {
+    return false;
+  }
+  int is_supported = 0;
+  CUresult result = cuDeviceGetAttribute(
+      &is_supported, CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, device);
+  if (result == CUDA_ERROR_NOT_SUPPORTED ||
+      result == CUDA_ERROR_INVALID_VALUE) {
+    return false;
+  }
+  ABSL_RETURN_IF_ERROR(cuda::ToStatus(result));
+  return is_supported != 0;
+}
+
+absl::StatusOr<uint64_t> GetHostPageSize() {
+#if defined(__linux__)
+  const int64_t page_size_raw = sysconf(_SC_PAGESIZE);
+  if (page_size_raw <= 0) {
+    return absl::InternalError("Failed to query host page size.");
+  }
+  return static_cast<uint64_t>(page_size_raw);
+#else
+  return absl::UnimplementedError("dma-buf export is only supported on Linux.");
+#endif
 }
 
 absl::StatusOr<CUmulticastObjectProp> CreateMulticastObjectProperties(
@@ -638,11 +858,28 @@ absl::StatusOr<int64_t> GetDevicePcieBandwidth(nvmlDevice_t nvml_device) {
   return lane_speed * link_width;
 }
 
+absl::StatusOr<unsigned int> GetNvLinkCount(nvmlDevice_t nvml_device) {
+  nvmlFieldValue_t field_value = {};
+  field_value.fieldId = NVML_FI_DEV_NVLINK_LINK_COUNT;
+  ABSL_RETURN_IF_ERROR(
+      ToStatus(nvmlDeviceGetFieldValues(nvml_device, 1, &field_value)));
+  if (field_value.nvmlReturn == NVML_ERROR_NOT_SUPPORTED) {
+    return 0;
+  }
+  ABSL_RETURN_IF_ERROR(ToStatus(field_value.nvmlReturn));
+  if (field_value.valueType != NVML_VALUE_TYPE_UNSIGNED_INT) {
+    return absl::InternalError(
+        absl::StrFormat("Unexpected NVLink count value type: %d",
+                        static_cast<int>(field_value.valueType)));
+  }
+  return field_value.value.uiVal;
+}
+
 absl::StatusOr<int> GetNumberOfActiveP2PNvlinks(nvmlDevice_t nvml_device) {
   int p2p_links = 0;
 
-  constexpr int kBlackwellNvLinkCount = 18;
-  for (unsigned int i = 0; i < kBlackwellNvLinkCount; i++) {
+  ABSL_ASSIGN_OR_RETURN(unsigned int nvlink_count, GetNvLinkCount(nvml_device));
+  for (unsigned int i = 0; i < nvlink_count; i++) {
     nvmlEnableState_t is_active = NVML_FEATURE_DISABLED;
     nvmlReturn_t result = nvmlDeviceGetNvLinkState(nvml_device, i, &is_active);
     if (result == NVML_ERROR_NOT_SUPPORTED) {
@@ -825,9 +1062,12 @@ absl::StatusOr<size_t> CudaExecutor::GetVmmGranularity() const {
 absl::StatusOr<DeviceAddressBase> CudaExecutor::GetAllocationRange(
     void* ptr) const {
   uint64_t alloc_start, alloc_size;
+  // RANGE_* describes the whole VA reservation, which can include unmapped
+  // addresses and multiple physical allocations. Fabric transfers need the
+  // bounds of the mapping backed by the handle containing ptr.
   CUpointer_attribute attrs[2] = {
-      CU_POINTER_ATTRIBUTE_RANGE_START_ADDR,
-      CU_POINTER_ATTRIBUTE_RANGE_SIZE,
+      CU_POINTER_ATTRIBUTE_MAPPING_BASE_ADDR,
+      CU_POINTER_ATTRIBUTE_MAPPING_SIZE,
   };
   void* results[2] = {&alloc_start, &alloc_size};
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(cuPointerGetAttributes(
@@ -845,6 +1085,11 @@ struct __attribute__((__packed__)) FabricHandle {
 }  // namespace
 
 absl::StatusOr<std::string> CudaExecutor::ExportFabricHandle(void* ptr) const {
+  if (GetDeviceDescription().driver_version() < SemanticVersion{12, 3, 0}) {
+    return absl::UnimplementedError(
+        "ExportFabricHandle requires CUDA driver 12.3 or newer");
+  }
+
   ABSL_ASSIGN_OR_RETURN(VmmMemoryHandle handle, RetainVmmMemoryHandle(ptr));
 
   FabricHandle fabric_handle;
@@ -853,7 +1098,9 @@ absl::StatusOr<std::string> CudaExecutor::ExportFabricHandle(void* ptr) const {
       static_cast<CUmemGenericAllocationHandle>(handle.handle()),
       CU_MEM_HANDLE_TYPE_FABRIC, 0)));
 
-  CUpointer_attribute attrs[1] = {CU_POINTER_ATTRIBUTE_RANGE_SIZE};
+  // Import only the mapped allocation exported by this handle, not the larger
+  // VA reservation that a growing arena may have reserved around it.
+  CUpointer_attribute attrs[1] = {CU_POINTER_ATTRIBUTE_MAPPING_SIZE};
   void* results[1] = {&fabric_handle.size};
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(cuPointerGetAttributes(
       1, attrs, results, reinterpret_cast<CUdeviceptr>(ptr))));
@@ -865,6 +1112,11 @@ absl::StatusOr<std::string> CudaExecutor::ExportFabricHandle(void* ptr) const {
 
 absl::StatusOr<DeviceAddressBase> CudaExecutor::ImportFabricHandle(
     absl::string_view serialized) {
+  if (GetDeviceDescription().driver_version() < SemanticVersion{12, 3, 0}) {
+    return absl::UnimplementedError(
+        "ImportFabricHandle requires CUDA driver 12.3 or newer");
+  }
+
   if (serialized.size() != sizeof(FabricHandle)) {
     return absl::InvalidArgumentError(
         absl::StrFormat("Invalid fabric handle size: %d", serialized.size()));
@@ -926,6 +1178,48 @@ absl::StatusOr<DeviceAddressBase> CudaExecutor::ImportFabricHandle(
       handle));
 }
 
+absl::StatusOr<DmaBuf> CudaExecutor::ExportDmaBuf(
+    const DeviceAddressBase& address) const {
+  if (!is_dma_buf_supported_) {
+    return absl::UnimplementedError(
+        "dma-buf export is not supported on this CUDA device.");
+  }
+  if (address.opaque() == nullptr || address.size() == 0) {
+    return absl::InvalidArgumentError(
+        "Cannot export dma-buf for empty device address range.");
+  }
+
+  ABSL_ASSIGN_OR_RETURN(const uint64_t page_size, GetHostPageSize());
+  const uint64_t addr =
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(address.opaque()));
+  const uint64_t aligned_addr = xla::RoundDownTo<uint64_t>(addr, page_size);
+  const uint64_t offset = addr - aligned_addr;
+  if (address.size() >
+      std::numeric_limits<uint64_t>::max() - offset - (page_size - 1)) {
+    return absl::InvalidArgumentError("Device address range size overflow.");
+  }
+  const uint64_t aligned_size =
+      xla::RoundUpTo<uint64_t>(offset + address.size(), page_size);
+
+  ScopedActivateContext activation(cuda_context_);
+  int fd = -1;
+  CUresult result = cuMemGetHandleForAddressRange(
+      &fd, static_cast<CUdeviceptr>(aligned_addr), aligned_size,
+      CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, /*flags=*/0);
+  if (result == CUDA_ERROR_NOT_SUPPORTED) {
+    return absl::UnimplementedError(
+        absl::StrCat("cuMemGetHandleForAddressRange not supported: ",
+                     cuda::ToStatus(result).message()));
+  }
+  if (result == CUDA_ERROR_INVALID_VALUE) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("cuMemGetHandleForAddressRange invalid value: ",
+                     cuda::ToStatus(result).message()));
+  }
+  ABSL_RETURN_IF_ERROR(cuda::ToStatus(result));
+  return DmaBuf(fd, offset, aligned_size);
+}
+
 absl::StatusOr<std::unique_ptr<MemoryAllocator>>
 CudaExecutor::CreateMemoryAllocator(MemorySpace type) {
   if (type == MemorySpace::kUnified) {
@@ -933,8 +1227,7 @@ CudaExecutor::CreateMemoryAllocator(MemorySpace type) {
   }
 
   if (type == MemorySpace::kCollective) {
-    return std::make_unique<CudaDeviceAllocator>(this,
-                                                 device_allocator_options_);
+    return CudaDeviceAllocator::Create(this, device_allocator_options_);
   }
 
   if (type == MemorySpace::kHost) {
@@ -945,18 +1238,63 @@ CudaExecutor::CreateMemoryAllocator(MemorySpace type) {
       absl::StrFormat("Unsupported memory type %d", type));
 }
 
+absl::StatusOr<std::unique_ptr<MemoryReservation>>
+CudaExecutor::CreateMemoryReservation(uint64_t size) {
+  if (!device_allocator_options_.use_vmm) {
+    return absl::UnimplementedError("CUDA VMM is disabled");
+  }
+  // Use the options probed in Init() (e.g. fabric handles disabled outside a
+  // cluster) so the reservation granularity matches physical allocations.
+  return CudaMemoryReservation::Create(this, size, device_allocator_options_);
+}
+
+absl::StatusOr<std::unique_ptr<MemoryAllocation>>
+CudaExecutor::CreatePhysicalMemoryAllocation(uint64_t size) {
+  if (!device_allocator_options_.use_vmm) {
+    return absl::UnimplementedError("CUDA VMM is disabled");
+  }
+  return CudaRawMemoryAllocation::Create(this, size, device_allocator_options_);
+}
+
+absl::StatusOr<std::unique_ptr<MemoryAllocator>>
+CudaExecutor::CreateLocalityDomainMemoryAllocator(int locality_domain_id) {
+  ABSL_ASSIGN_OR_RETURN(int domain_count, GetLocalityDomainCount(device_));
+  if (domain_count <= 1) {
+    return absl::FailedPreconditionError(absl::StrFormat(
+        "Locality-domain memory placement requires a device with more than "
+        "one locality domain; device %d has %d",
+        device_ordinal(), domain_count));
+  }
+  if (locality_domain_id < 0 || locality_domain_id >= domain_count) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Invalid locality domain id %d; device %d has %d locality domains",
+        locality_domain_id, device_ordinal(), domain_count));
+  }
+  CudaDeviceAllocator::Options options = device_allocator_options_;
+  options.locality_domain_id = locality_domain_id;
+  return CudaDeviceAllocator::Create(this, options);
+}
+
 absl::Status CudaExecutor::Init() {
   ABSL_ASSIGN_OR_RETURN(device_, GetDevice(device_ordinal()));
+  const bool vmm_disabled =
+      xla::GetDebugOptionsFromFlags().xla_gpu_experimental_vmm_disabled();
 
-  ABSL_ASSIGN_OR_RETURN(bool is_vmm_supported, IsVmmSupported(device_));
-  if (!is_vmm_supported) {
-    return absl::InternalError(absl::StrFormat(
-        "Device %d does not support CUDA Virtual Memory Management (VMM). "
-        "VMM is required for device memory allocation in XLA.",
-        device_ordinal()));
+  if (!vmm_disabled) {
+    ABSL_ASSIGN_OR_RETURN(bool is_vmm_supported, IsVmmSupported(device_));
+    if (!is_vmm_supported) {
+      return absl::InternalError(absl::StrFormat(
+          "Device %d does not support CUDA Virtual Memory Management (VMM). "
+          "VMM is required for device memory allocation in XLA. "
+          "If it is expected that the VMM API is not available, use the "
+          "\"--xla_gpu_experimental_vmm_disabled\" flag. Note that this might "
+          "slow down some operations, especially cross-GPU collectives.",
+          device_ordinal()));
+    }
   }
 
   ABSL_ASSIGN_OR_RETURN(is_multicast_supported_, IsMulticastSupported(device_));
+  ABSL_ASSIGN_OR_RETURN(is_dma_buf_supported_, IsDmaBufSupported(device_));
   ABSL_ASSIGN_OR_RETURN(CudaContext * context,
                    CudaContext::Create(device_ordinal(), device_));
   cuda_context_ = context;
@@ -977,22 +1315,26 @@ absl::Status CudaExecutor::Init() {
     peer_access_cache_[i] = CanEnablePeerAccess(device_, i);
   }
 
-  ABSL_ASSIGN_OR_RETURN(device_allocator_options_,
-                   QueryDeviceAllocatorOptions(device_));
-  device_allocator_options_.enable_peer_access = absl::c_any_of(
-      peer_access_cache_, [](const auto& p) { return p.second; });
+  if (vmm_disabled) {
+    device_allocator_options_.use_vmm = false;
+  } else {
+    ABSL_ASSIGN_OR_RETURN(device_allocator_options_,
+                     QueryDeviceAllocatorOptions(device_));
+    device_allocator_options_.enable_peer_access = absl::c_any_of(
+        peer_access_cache_, [](const auto& p) { return p.second; });
 
-  // Disable fabric handle if there are no active P2P NVLinks — using
-  // FABRIC+POSIX_FD without a cluster causes allocation failures.
-  if (device_allocator_options_.enable_fabric_handle &&
-      !GetDeviceDescription().device_interconnect_info().is_in_cluster()) {
-    XLA_VLOG_DEVICE(2, device_ordinal())
-        << "Disable fabric handle on non-cluster machine.";
-    device_allocator_options_.enable_fabric_handle = false;
+    // Disable fabric handle if there are no active P2P NVLinks — using
+    // FABRIC+POSIX_FD without a cluster causes allocation failures.
+    if (device_allocator_options_.enable_fabric_handle &&
+        !GetDeviceDescription().device_interconnect_info().is_in_cluster()) {
+      XLA_VLOG_DEVICE(2, device_ordinal())
+          << "Disable fabric handle on non-cluster machine.";
+      device_allocator_options_.enable_fabric_handle = false;
+    }
   }
 
-  device_allocator_ =
-      std::make_unique<CudaDeviceAllocator>(this, device_allocator_options_);
+  ABSL_ASSIGN_OR_RETURN(device_allocator_, CudaDeviceAllocator::Create(
+                                          this, device_allocator_options_));
   host_allocator_ = std::make_unique<CudaHostAllocator>(this, numa_node_);
 
   return absl::OkStatus();
@@ -1011,45 +1353,39 @@ absl::StatusOr<bool> CudaExecutor::DelayKernelIsSupported() {
 absl::StatusOr<ModuleHandle> CudaExecutor::LoadModuleFromCuBin(
     const char* cubin) {
   ModuleHandle module_handle{cubin};
-  uint64_t module_refcount;
-  CUmodule module;
-  std::tie(module, module_refcount) = gpu_binary_to_module_[module_handle];
+  LoadedModule& loaded_module = gpu_binary_to_module_[module_handle];
 
-  if (module == nullptr) {
-    ABSL_ASSIGN_OR_RETURN(module, LoadCubin(cuda_context_, cubin));
-    module_refcount = 1;
+  if (loaded_module.module == nullptr) {
+    ABSL_ASSIGN_OR_RETURN(loaded_module.module, LoadCubin(cuda_context_, cubin));
+    loaded_module.refcount = 1;
     XLA_VLOG_DEVICE(3, device_ordinal())
         << "Loaded CUBIN " << static_cast<const void*>(cubin) << " as module "
-        << module;
+        << loaded_module.module;
   } else {
-    ++module_refcount;
+    ++loaded_module.refcount;
     XLA_VLOG_DEVICE(3, device_ordinal())
         << "CUBIN " << static_cast<const void*>(cubin)
-        << " is already loaded as module " << module;
+        << " is already loaded as module " << loaded_module.module;
   }
-  gpu_binary_to_module_[module_handle] = {module, module_refcount};
   return module_handle;
 }
 
 absl::StatusOr<ModuleHandle> CudaExecutor::LoadModuleFromPtx(const char* ptx) {
   ModuleHandle module_handle{ptx};
-  uint64_t module_refcount;
-  CUmodule module;
-  std::tie(module, module_refcount) = gpu_binary_to_module_[module_handle];
+  LoadedModule& loaded_module = gpu_binary_to_module_[module_handle];
 
-  if (module == nullptr) {
-    ABSL_ASSIGN_OR_RETURN(module, LoadPtx(cuda_context_, ptx));
+  if (loaded_module.module == nullptr) {
+    ABSL_ASSIGN_OR_RETURN(loaded_module.module, LoadPtx(cuda_context_, ptx));
+    loaded_module.refcount = 1;
     XLA_VLOG_DEVICE(3, device_ordinal())
         << "Loaded PTX " << static_cast<const void*>(ptx) << " as module "
-        << module;
-    module_refcount = 1;
+        << loaded_module.module;
   } else {
-    ++module_refcount;
+    ++loaded_module.refcount;
     XLA_VLOG_DEVICE(3, device_ordinal())
         << "PTX " << static_cast<const void*>(ptx)
-        << " is already loaded as module " << module;
+        << " is already loaded as module " << loaded_module.module;
   }
-  gpu_binary_to_module_[module_handle] = {module, module_refcount};
   return module_handle;
 }
 
@@ -1065,7 +1401,7 @@ absl::StatusOr<std::unique_ptr<Kernel>> CudaExecutor::LoadKernel(
     ABSL_ASSIGN_OR_RETURN(ModuleHandle module_handle, LoadModuleFromCuBin(cubin));
     kernel_to_gpu_binary_[cuda_kernel.get()] = module_handle;
 
-    CUmodule module = gpu_binary_to_module_.at(module_handle).first;
+    CUmodule module = gpu_binary_to_module_.at(module_handle).module;
     XLA_VLOG_DEVICE(2, device_ordinal())
         << "getting function " << kernel_name << " from module " << module;
     ABSL_ASSIGN_OR_RETURN(
@@ -1084,9 +1420,9 @@ absl::StatusOr<std::unique_ptr<Kernel>> CudaExecutor::LoadKernel(
     ABSL_ASSIGN_OR_RETURN(ModuleHandle module_handle, LoadModuleFromPtx(ptx));
     kernel_to_gpu_binary_[cuda_kernel.get()] = module_handle;
 
-    CUmodule module = gpu_binary_to_module_.at(module_handle).first;
+    CUmodule module = gpu_binary_to_module_.at(module_handle).module;
     XLA_VLOG_DEVICE(2, device_ordinal())
-        << "getting function " << kernel_name << " from module " << module;
+        << "Getting function " << kernel_name << " from module " << module;
     ABSL_ASSIGN_OR_RETURN(
         CUfunction function,
         GetModuleFunction(cuda_context_, module, kernel_name.c_str()));
@@ -1167,13 +1503,14 @@ bool CudaExecutor::UnloadGpuBinary(ModuleHandle gpu_binary) {
         << "No loaded CUDA module for " << gpu_binary;
     return false;
   }
-  auto& module = module_it->second.first;
-  auto& refcount = module_it->second.second;
+  auto& loaded_module = module_it->second;
   XLA_VLOG_DEVICE(3, device_ordinal())
-      << "Found CUDA module " << module << " with refcount " << refcount;
-  if (--refcount == 0) {
-    XLA_VLOG_DEVICE(3, device_ordinal()) << "Unloading CUDA module " << module;
-    UnloadCudaModule(cuda_context_, module);
+      << "Found CUDA module " << loaded_module.module << " with refcount "
+      << loaded_module.refcount;
+  if (--loaded_module.refcount == 0) {
+    XLA_VLOG_DEVICE(3, device_ordinal())
+        << "Unloading CUDA module " << loaded_module.module;
+    UnloadCudaModule(cuda_context_, loaded_module.module);
     gpu_binary_to_module_.erase(module_it);
   }
   return true;
@@ -1202,6 +1539,54 @@ void CudaExecutor::UnloadKernel(const Kernel* kernel) {
   kernel_to_gpu_binary_.erase(gpu_binary_it);
 }
 
+absl::Status CudaExecutor::UpdateMaxDynamicSharedMemoryBytes(
+    const Kernel* kernel, int32_t shared_memory_bytes) {
+  // This function updates the maximum dynamic shared memory bytes for a given
+  // kernel. Setting this attribute can be quite expensive which is why we
+  // only do it if the requested value is greater than the current value and we
+  // maintain a cache of previously set values.
+  // This cache lives here in CudaExecutor because we might have more than one
+  // instance of CudaKernel wrapping the same CUfunction, so they need to share
+  // the same limit.
+
+  absl::MutexLock lock(in_memory_modules_mu_);
+  auto it = loaded_kernels_.find(kernel);
+  if (it == loaded_kernels_.end()) {
+    return absl::NotFoundError("Kernel not loaded in this executor.");
+  }
+  const auto* cuda_kernel = static_cast<const CudaKernel*>(*it);
+  CUfunction gpu_function = cuda_kernel->gpu_function();
+
+  int32_t* current_max_bytes = nullptr;
+  auto gpu_binary_it = kernel_to_gpu_binary_.find(kernel);
+  if (gpu_binary_it != kernel_to_gpu_binary_.end()) {
+    auto module_it = gpu_binary_to_module_.find(gpu_binary_it->second);
+    if (module_it != gpu_binary_to_module_.end()) {
+      current_max_bytes =
+          &module_it->second.max_dynamic_shared_memory_bytes[gpu_function];
+    }
+  }
+  if (current_max_bytes == nullptr) {
+    current_max_bytes =
+        &in_process_max_dynamic_shared_memory_bytes_[gpu_function];
+  }
+
+  if (shared_memory_bytes > *current_max_bytes) {
+    XLA_VLOG_DEVICE(2, device_ordinal())
+        << "Raising max dynamic shared memory for kernel " << kernel->name()
+        << " (CUfunction " << gpu_function << ") from " << *current_max_bytes
+        << " to " << shared_memory_bytes << " bytes";
+    std::unique_ptr<ActivateContext> scoped_activation = Activate();
+    ABSL_RETURN_IF_ERROR(cuda::ToStatus(
+        cuFuncSetAttribute(gpu_function,
+                           CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                           shared_memory_bytes),
+        "Failed to set CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES"));
+    *current_max_bytes = shared_memory_bytes;
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<ModuleHandle> CudaExecutor::LoadModule(
     const MultiModuleLoaderSpec& spec) {
   // We store the pointer to the GPU binary (PTX or CUBIN) as
@@ -1225,68 +1610,6 @@ absl::StatusOr<ModuleHandle> CudaExecutor::LoadModule(
 bool CudaExecutor::UnloadModule(ModuleHandle module_handle) {
   absl::MutexLock lock{in_memory_modules_mu_};
   return UnloadGpuBinary(module_handle);
-}
-
-namespace {
-absl::uint128 Fingerprint128(const absl::string_view s) {
-  auto fp = tsl::Fingerprint128(s);
-  return absl::MakeUint128(fp.high64, fp.low64);
-}
-
-}  // namespace
-
-absl::StatusOr<std::shared_ptr<DeviceAddressBase>>
-CudaExecutor::CreateOrShareConstant(Stream* stream,
-                                    absl::Span<const uint8_t> content) {
-  absl::MutexLock lock{shared_constants_mu_};
-  // We assume all constants are uniquely identified by this hash. In the
-  // (highly unlikely) event of a hash collision, the program will likely crash
-  // (because the cached constant that will be returned by mistake is unlikely
-  // to have the correct size).
-  absl::uint128 fingerprint = Fingerprint128(absl::string_view(
-      reinterpret_cast<const char*>(content.data()), content.size()));
-  // Must insert nullptr first to get an iterator to the insertion point.
-  auto insert_result = shared_constants_.insert(
-      {fingerprint, std::weak_ptr<DeviceAddressBase>()});
-  auto it = insert_result.first;
-  bool was_already_in_cache = !insert_result.second;
-  std::shared_ptr<DeviceAddressBase> shared_constant;
-
-  if (was_already_in_cache) {
-    shared_constant = it->second.lock();
-  }
-
-  if (shared_constant == nullptr) {
-    // Either the constant wasn't found in the cache, or it was but its
-    // weak_ptr had expired.
-    auto new_constant = std::make_unique<DeviceAddressBase>(
-        Allocate(content.size(), /*memory_space=*/0));
-    if (new_constant->opaque() == nullptr) {
-      return absl::InternalError(absl::StrFormat(
-          "Failed to allocate %d bytes for new constant", content.size()));
-    }
-
-    ABSL_RETURN_IF_ERROR(
-        stream->Memcpy(new_constant.get(), content.data(), content.size()));
-    absl::Status status = stream->BlockHostUntilDone();
-    if (!status.ok()) {
-      Deallocate(new_constant.get());
-      status.Update(absl::InternalError(absl::StrFormat(
-          "Memcpy to device address %p failed", new_constant->opaque())));
-      return status;
-    }
-
-    // Capturing 'this' in the custom deleter means this executor must
-    // outlive all shared uses of this constant.
-    shared_constant = std::shared_ptr<DeviceAddressBase>(
-        new_constant.release(), [this](DeviceAddressBase* p) {
-          Deallocate(p);
-          delete p;
-        });
-    it->second = std::weak_ptr<DeviceAddressBase>(shared_constant);
-  }
-
-  return shared_constant;
 }
 
 DeviceAddressBase CudaExecutor::AllocateAndTrack(MemoryAllocator& allocator,
@@ -1369,13 +1692,17 @@ bool CudaExecutor::SynchronizeAllActivity() {
 bool CudaExecutor::HostMemoryRegister(void* location, uint64_t size) {
   XLA_VLOG_DEVICE(1, device_ordinal())
       << "Called StreamExecutor::HostMemoryRegister(data=" << location << ")";
-  return HostRegister(cuda_context_, location, size);
+  ScopedActivateContext activation(cuda_context_);
+  return RunInHostMemoryRegisterContext(
+      device_, [&] { return HostRegister(location, size); });
 }
 
 bool CudaExecutor::HostMemoryUnregister(void* location) {
   XLA_VLOG_DEVICE(1, device_ordinal())
       << "Called StreamExecutor::HostUnregister(data=" << location << ")";
-  return HostUnregister(cuda_context_, location);
+  ScopedActivateContext activation(cuda_context_);
+  return RunInHostMemoryRegisterContext(
+      device_, [&] { return HostUnregister(location); });
 }
 
 absl::Status CudaExecutor::SynchronousMemcpy(DeviceAddressBase* gpu_dst,
@@ -1390,7 +1717,7 @@ absl::Status CudaExecutor::SynchronousMemcpy(DeviceAddressBase* gpu_dst,
                       xla::XlaFormatDevice(device_ordinal()),
                       AsCudaDevicePtr(gpu_dst), host_src, size, size)));
   XLA_VLOG_DEVICE(2, device_ordinal())
-      << "successfully enqueued sync memcpy h2d of " << size << " bytes";
+      << "Successfully enqueued sync memcpy H2D of " << size << " bytes";
   return absl::OkStatus();
 }
 
@@ -1404,7 +1731,7 @@ absl::Status CudaExecutor::SynchronousMemcpy(void* host_dst,
                       "host dst: %p; GPU src: %llx; size: %u=0x%x",
                       xla::XlaFormatDevice(device_ordinal()), host_dst,
                       AsCudaDevicePtr(gpu_src), size, size)));
-  XLA_VLOG_DEVICE(2, device_ordinal()) << "successfully sync memcpy'd d2h of "
+  XLA_VLOG_DEVICE(2, device_ordinal()) << "Successfully sync memcpy'd D2H of "
                                        << size << " bytes to " << host_dst;
   return absl::OkStatus();
 }
@@ -1536,7 +1863,7 @@ absl::StatusOr<DeviceAddressBase> CudaExecutor::GetSymbol(
     auto it = gpu_binary_to_module_.find(module_handle);
     CHECK(it != gpu_binary_to_module_.end());
 
-    CUmodule gpu_module_handle = it->second.first;
+    CUmodule gpu_module_handle = it->second.module;
     CHECK(gpu_module_handle != nullptr);
     ABSL_RETURN_IF_ERROR(
         GetModuleSymbol(cuda_context_, gpu_module_handle, symbol_name.c_str(),
@@ -1577,11 +1904,57 @@ absl::StatusOr<std::unique_ptr<Stream>> CudaExecutor::CreateStream(
 
 absl::StatusOr<std::unique_ptr<CudaStream>> CudaExecutor::CreateStream(
     std::optional<std::variant<StreamPriority, int>> priority,
-    CudaStreamType type) {
-  ABSL_ASSIGN_OR_RETURN(auto stream, CudaStream::Create(this, priority, type));
+    CudaStreamType type, const GreenContext* green_context) {
+  ABSL_ASSIGN_OR_RETURN(auto stream,
+                   CudaStream::Create(this, priority, type, green_context));
   absl::MutexLock l(alive_gpu_streams_mu_);
   alive_gpu_streams_[stream->stream_handle()] = stream.get();
   return std::move(stream);
+}
+
+absl::StatusOr<std::unique_ptr<GreenContext>> CudaExecutor::CreateGreenContext(
+    int sm_count) {
+  std::unique_ptr<ActivateContext> activation = Activate();
+  return GreenContext::CreateWithSmCount(device_, sm_count);
+}
+
+absl::StatusOr<std::unique_ptr<Stream>>
+CudaExecutor::CreateStreamInGreenContext(
+    const GreenContext& green_context,
+    std::optional<std::variant<StreamPriority, int>> priority) {
+  ABSL_ASSIGN_OR_RETURN(auto stream,
+                   CudaStream::Create(this, priority, CudaStreamType::kDefault,
+                                      &green_context));
+  absl::MutexLock l(alive_gpu_streams_mu_);
+  alive_gpu_streams_[stream->stream_handle()] = stream.get();
+  return std::move(stream);
+}
+
+absl::StatusOr<absl::Span<const std::unique_ptr<LocalityDomain>>>
+CudaExecutor::GetLocalityDomains() {
+  absl::MutexLock lock{locality_domains_mu_};
+  if (!locality_domains_initialized_) {
+    std::unique_ptr<ActivateContext> activation = Activate();
+    ABSL_ASSIGN_OR_RETURN(locality_domains_, CreateLocalityDomains(device_));
+    locality_domains_initialized_ = true;
+  }
+  return absl::MakeConstSpan(locality_domains_);
+}
+
+absl::StatusOr<std::unique_ptr<Stream>>
+CudaExecutor::CreateStreamInLocalityDomain(
+    int locality_domain_id,
+    std::optional<std::variant<StreamPriority, int>> priority) {
+  ABSL_ASSIGN_OR_RETURN(absl::Span<const std::unique_ptr<LocalityDomain>> domains,
+                   GetLocalityDomains());
+  if (locality_domain_id < 0 ||
+      locality_domain_id >= static_cast<int>(domains.size())) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid locality domain id ", locality_domain_id,
+                     "; device has ", domains.size(), " locality domains"));
+  }
+  return CreateStreamInGreenContext(
+      domains[locality_domain_id]->green_context(), priority);
 }
 
 absl::StatusOr<std::unique_ptr<CommandBuffer>>
@@ -1727,9 +2100,8 @@ CudaExecutor::CreateDeviceDescription(int device_ordinal) {
     if (bandwidth.ok()) {
       desc.set_pcie_bandwidth(*bandwidth);
     } else {
-      LOG(ERROR) << bandwidth.status().message()
-                 << " Assuming PCIe gen 3 x16 bandwidth.";
-      bandwidth = 16LL * 1024 * 1024 * 1024;
+      VLOG(1) << "Unable to determine PCIe bandwidth: "
+              << bandwidth.status().message();
     }
 
     absl::StatusOr<int64_t> p2p_link_count =
@@ -1740,7 +2112,7 @@ CudaExecutor::CreateDeviceDescription(int device_ordinal) {
           << "p2p_link_count: " << *p2p_link_count;
       info.active_links = *p2p_link_count;
     } else {
-      LOG(ERROR) << p2p_link_count;
+      VLOG(1) << p2p_link_count;
     }
     // nvmlDeviceGetGpuFabricInfoV is only available in driver r545+
     if (desc.kernel_mode_driver_version().major_version() >= 545) {  // NOLINT
@@ -1755,6 +2127,22 @@ CudaExecutor::CreateDeviceDescription(int device_ordinal) {
               << desc.kernel_mode_driver_version();
     }
     desc.set_device_interconnect_info(info);
+  }
+
+  {
+    nvmlConfComputeSystemState_t cc_state{};
+    nvmlReturn_t result = nvmlSystemGetConfComputeState(&cc_state);
+    if (result == NVML_SUCCESS) {
+      desc.set_confidential_computing_enabled(cc_state.ccFeature ==
+                                              NVML_CC_SYSTEM_FEATURE_ENABLED);
+      XLA_VLOG_DEVICE(3, device_ordinal)
+          << "NVML confidential computing feature enabled: "
+          << desc.confidential_computing_enabled();
+    } else {
+      XLA_VLOG_DEVICE(3, device_ordinal)
+          << "Failed to get confidential compute state from NVML: "
+          << nvmlErrorString(result);
+    }
   }
 
   {
@@ -1780,13 +2168,16 @@ CudaExecutor::CreateDeviceDescription(int device_ordinal) {
   desc.set_shared_memory_per_block(GetMaxSharedMemoryPerBlock(device).value());
   desc.set_shared_memory_per_block_optin(
       GetMaxSharedMemoryPerBlockOptin(device).value());
+  desc.set_oversized_shared_memory_per_block(
+      GetMaxOversizedSharedMemoryPerBlock(device));
   desc.set_reserved_shared_memory_per_block(
       GetReservedSharedMemoryPerBlock(device).value());
   desc.set_max_blocks_per_multiprocessor(
       GetMaxBlocksPerMultiprocessor(device).value());
   int core_count = GetMultiprocessorCount(device).value();
   desc.set_core_count(core_count);
-  desc.set_fpus_per_core(GetFpusPerCore(cc));
+  const GpuComputeCapability gpu_cc(cc);
+  desc.set_fpus_per_core(GetFpusPerCore(gpu_cc));
   desc.set_threads_per_core_limit(
       GetMaxThreadsPerMultiprocessor(device).value());
   desc.set_registers_per_block_limit(GetMaxRegistersPerBlock(device).value());
@@ -1796,7 +2187,7 @@ CudaExecutor::CreateDeviceDescription(int device_ordinal) {
                          device)
           .value());
 
-  FillExecutionUnitDesc(cc, device_clock_rate_ghz, desc);
+  FillExecutionUnitDesc(gpu_cc, device_clock_rate_ghz, desc);
 
   auto value_or = [](const auto& status_or, auto default_val) {
     if (status_or.ok()) {
@@ -1824,8 +2215,10 @@ CudaExecutor::CreateDeviceDescription(int device_ordinal) {
     absl::StatusOr<bool> is_multicast_supported = IsMulticastSupported(device);
     if (is_multicast_supported.ok() && *is_multicast_supported) {
       CUmulticastObjectProp prop = {};
-      prop.handleTypes =
-          CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR | CU_MEM_HANDLE_TYPE_FABRIC;
+      prop.handleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+      if (desc.driver_version() >= SemanticVersion{12, 3, 0}) {
+        prop.handleTypes |= CU_MEM_HANDLE_TYPE_FABRIC;
+      }
       size_t multicast_granularity = 0;
       if (absl::Status status = cuda::ToStatus(cuMulticastGetGranularity(
               &multicast_granularity, &prop, CU_MULTICAST_GRANULARITY_MINIMUM));
@@ -1845,6 +2238,12 @@ CudaExecutor::CreateDeviceDescription(int device_ordinal) {
       desc.set_collective_memory_granularity(
           kDefaultCollectiveMemoryGranularity);
     }
+  }
+
+  if (absl::StatusOr<int> locality_domain_count =
+          GetLocalityDomainCount(device);
+      locality_domain_count.ok() && *locality_domain_count > 1) {
+    desc.set_locality_domain_count(*locality_domain_count);
   }
 
   return std::make_unique<DeviceDescription>(std::move(desc));
@@ -1880,8 +2279,8 @@ absl::StatusOr<std::string> CudaExecutor::GetInterconnectStatus() const {
   // 2. NVLink Status (as a proxy for IMEX/NVLink health)
   absl::StrAppend(&status_msg, "NVLinks: ");
   bool first = true;
-  constexpr int kMaxNvLinks = 32;
-  for (unsigned int i = 0; i < kMaxNvLinks; ++i) {
+  ABSL_ASSIGN_OR_RETURN(unsigned int nvlink_count, GetNvLinkCount(nvml_device));
+  for (unsigned int i = 0; i < nvlink_count; ++i) {
     nvmlEnableState_t isActive;
     nvmlReturn_t r = nvmlDeviceGetNvLinkState(nvml_device, i, &isActive);
     if (r == NVML_ERROR_INVALID_ARGUMENT) {
@@ -1951,7 +2350,7 @@ bool CudaExecutor::IsVmmMemory(const DeviceAddressBase& address) {
 absl::StatusOr<MemorySpace> CudaExecutor::GetPointerMemorySpace(
     const void* ptr) {
   CUdeviceptr pointer = reinterpret_cast<CUdeviceptr>(const_cast<void*>(ptr));
-  unsigned int is_managed;
+  unsigned int is_managed = 0;
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(cuPointerGetAttribute(
       &is_managed, CU_POINTER_ATTRIBUTE_IS_MANAGED, pointer)));
 
@@ -1959,7 +2358,7 @@ absl::StatusOr<MemorySpace> CudaExecutor::GetPointerMemorySpace(
     return MemorySpace::kUnified;
   }
 
-  unsigned int value;
+  unsigned int value = 0;
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(cuPointerGetAttribute(
       &value, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, pointer)));
   switch (value) {
@@ -1977,9 +2376,11 @@ bool CudaExecutor::IsHostMemoryPinned(const void* ptr, uint64_t size) {
   if (size == 0) return false;
   CUdeviceptr pointer = reinterpret_cast<CUdeviceptr>(const_cast<void*>(ptr));
 
-  uint64_t start_addr;
-  uint64_t range_size;
-  unsigned int memory_type;
+  // For pageable host memory, cuPointerGetAttributes succeeds but doesn't write
+  // RANGE_START_ADDR and RANGE_SIZE. So don't leave the results uninitialized.
+  uint64_t start_addr = 0;
+  uint64_t range_size = 0;
+  unsigned int memory_type = 0;
   CUpointer_attribute attrs[3] = {CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
                                   CU_POINTER_ATTRIBUTE_RANGE_START_ADDR,
                                   CU_POINTER_ATTRIBUTE_RANGE_SIZE};

@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -34,7 +35,6 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/layout.h"
 #include "xla/pjrt/distributed/key_value_store_interface.h"
 #include "xla/pjrt/pjrt_client.h"
@@ -69,11 +69,9 @@ namespace {
 absl::StatusOr<xla::PjRtMemorySpace*> GetMemorySpace(
     std::optional<MemoryKind> memory_kind, xla::ifrt::Device* device) {
   if (memory_kind.has_value()) {
-    xla::ifrt::MemoryKind canonical_memory_kind =
-        CanonicalizeMemoryKind(*memory_kind, device);
     xla::ifrt::Memory* memory = nullptr;
     for (xla::ifrt::Memory* ms : device->Memories()) {
-      if (ms->Kind() == canonical_memory_kind) {
+      if (ms->Kind() == *memory_kind) {
         memory = ms;
         break;
       }
@@ -81,10 +79,10 @@ absl::StatusOr<xla::PjRtMemorySpace*> GetMemorySpace(
     if (memory == nullptr) {
       return absl::InvalidArgumentError(absl::StrFormat(
           "Invalid memory kind: %s; available memory kinds: %s",
-          *canonical_memory_kind.memory_kind(),
+          memory_kind->value(),
           absl::StrJoin(device->Memories(), ", ",
                         [](std::string* out, xla::ifrt::Memory* ms) {
-                          absl::StrAppend(out, *ms->Kind().memory_kind());
+                          absl::StrAppend(out, ms->Kind().value());
                         })));
     }
     return absl::down_cast<PjRtMemory*>(memory)->pjrt_memory();
@@ -260,10 +258,9 @@ absl::Status PjRtTransferServer::CrossHostPull(
         xla::DimensionVector(shape.dims().begin(), shape.dims().end())};
     shape_specs.push_back(shape_spec);
 
-    absl::StatusOr<std::shared_ptr<const xla::PjRtLayout>> pjrt_layout =
+    std::shared_ptr<const xla::PjRtLayout> pjrt_layout =
         arrays[i]->pjrt_layout();
-    std::optional<xla::Layout> layout;
-    if (pjrt_layout.ok() && *pjrt_layout == nullptr) {
+    if (pjrt_layout == nullptr) {
       ABSL_ASSIGN_OR_RETURN(xla::ifrt::Shape shard_shape,
                        arrays[i]->sharding().GetShardShape(arrays[i]->shape()));
       ABSL_ASSIGN_OR_RETURN(pjrt_layout,
@@ -272,10 +269,7 @@ absl::Status PjRtTransferServer::CrossHostPull(
                            arrays[i]->sharding().devices()->devices().front(),
                            arrays[i]->sharding().memory_kind()));
     }
-    if (pjrt_layout.ok()) {
-      layout = (*pjrt_layout)->xla_layout();
-    }
-    layouts.push_back(layout);
+    layouts.push_back(pjrt_layout->xla_layout());
   }
 
   for (int j = 0; j < dst_device_idxs.size(); ++j) {
@@ -366,7 +360,8 @@ PjRtTransferServer::CopyArraysForCrossHost(
     ABSL_ASSIGN_OR_RETURN(auto new_sharding,
                      arrays[i]->shared_ptr_sharding()->WithDeviceAssignment(
                          dst_devices, memory_kind));
-    ABSL_ASSIGN_OR_RETURN(auto new_layout, arrays[i]->pjrt_layout());
+    std::shared_ptr<const xla::PjRtLayout> new_layout =
+        arrays[i]->pjrt_layout();
     if (new_layout == nullptr) {
       ABSL_ASSIGN_OR_RETURN(xla::ifrt::Shape shard_shape,
                        arrays[i]->sharding().GetShardShape(arrays[i]->shape()));

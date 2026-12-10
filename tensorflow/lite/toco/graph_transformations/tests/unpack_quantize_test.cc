@@ -30,7 +30,7 @@ namespace {
 
 class UnpackQuantizeTest : public ::testing::Test {
  protected:
-  UnpackQuantizeTest() {}
+  UnpackQuantizeTest() = default;
 
   // Prepare a hypothetical TOCO model with one unpack operator in it
   // together with 2 arrays as its outputs.
@@ -111,7 +111,7 @@ TEST_F(UnpackQuantizeTest, CheckUnpackPreservesQuantizationParameters) {
                   ->Run(&model, /*op_index=*/0, &modified)
                   .ok());
 
-  const std::string output_name = model.flags.output_arrays(0);
+  [[maybe_unused]] const std::string output_name = model.flags.output_arrays(0);
 
   // Quantization transformation inserts NODE_NAME_DEQUANTIZE operations,
   // effectively making them the new outputs of the array. Old outputs of the

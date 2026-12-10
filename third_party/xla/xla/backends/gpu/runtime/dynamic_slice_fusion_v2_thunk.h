@@ -24,15 +24,15 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_executor.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/runtime/while_loop.h"
-#include "xla/backends/gpu/transforms/dynamic_slice_fusion.h"
-#include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
 
@@ -40,9 +40,8 @@ namespace xla::gpu {
 
 // A dynamic slice fusion thunk that wraps an embedded thunk sequence and at
 // run time adjusts buffer slices for arguments and results based on the current
-// while loop iteration. The byte offset for each sliced buffer is computed as:
-//
-//   offset + loop_iteration[loop_index] * stride
+// while loop iteration. Each sliced buffer's byte offset is computed from a
+// linear progression or looked up in a table indexed by loop iteration.
 //
 // This allows the embedded thunks to operate on a different slice of the buffer
 // at each loop iteration without any device-to-host synchronization.

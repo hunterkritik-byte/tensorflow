@@ -22,6 +22,7 @@ limitations under the License.
 #ifndef XLA_STREAM_EXECUTOR_DNN_H_
 #define XLA_STREAM_EXECUTOR_DNN_H_
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -47,6 +48,7 @@ limitations under the License.
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/engine_options.h"
 #include "xla/stream_executor/scratch_allocator.h"
+#include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
 
@@ -945,14 +947,8 @@ class AlgorithmConfig {
     algorithm_no_scratch_ = val;
   }
   std::optional<size_t> scratch_size() const { return scratch_size_; }
-  bool operator==(const AlgorithmConfig& other) const {
-    return this->algorithm_ == other.algorithm_ &&
-           this->algorithm_no_scratch_ == other.algorithm_no_scratch_ &&
-           this->scratch_size_ == other.scratch_size_;
-  }
-  bool operator!=(const AlgorithmConfig& other) const {
-    return !(*this == other);
-  }
+  friend bool operator==(const AlgorithmConfig&,
+                         const AlgorithmConfig&) = default;
   std::string ToString() const;
 
   // TODO(ruochengw): After cl/380702564, add support for algorithm configs with
@@ -1051,21 +1047,18 @@ enum class ElementwiseOperation { kAdd, kMultiply };
 
 // A simple class representing the version of the backing library, to
 // workaround the "too perfect forwarding" issue in gcc6+ compilers.
-// See PR#16309 and issue #18402 for links discussing the issue.
+// See https://github.com/tensorflow/tensorflow/pull/16309 and
+// https://github.com/tensorflow/tensorflow/issues/18402 for links discussing
+// the issue.
+// TODO(b/539485392): Replace with SemanticVersion.
 class VersionInfo {
  public:
   explicit VersionInfo(int major = 0, int minor = 0, int patch = 0)
       : major_(major), minor_(minor), patch_(patch) {}
-  explicit VersionInfo(DnnVersionInfoProto proto)
-      : major_(proto.major()), minor_(proto.minor()), patch_(proto.patch()) {}
-
-  DnnVersionInfoProto ToProto() const {
-    DnnVersionInfoProto proto;
-    proto.set_major(major_);
-    proto.set_minor(minor_);
-    proto.set_patch(patch_);
-    return proto;
-  }
+  explicit VersionInfo(SemanticVersion version)
+      : major_(version.major_version()),
+        minor_(version.minor_version()),
+        patch_(version.patch_version()) {}
 
   int major_version() const { return major_; }
   int minor_version() const { return minor_; }
@@ -1075,24 +1068,7 @@ class VersionInfo {
     return std::make_tuple(major_, minor_, patch_);
   }
 
-  friend bool operator<(const VersionInfo& a, const VersionInfo& b) {
-    return a.as_tuple() < b.as_tuple();
-  }
-  friend bool operator>(const VersionInfo& a, const VersionInfo& b) {
-    return a.as_tuple() > b.as_tuple();
-  }
-  friend bool operator<=(const VersionInfo& a, const VersionInfo& b) {
-    return a.as_tuple() <= b.as_tuple();
-  }
-  friend bool operator>=(const VersionInfo& a, const VersionInfo& b) {
-    return a.as_tuple() >= b.as_tuple();
-  }
-  friend bool operator==(const VersionInfo& a, const VersionInfo& b) {
-    return a.as_tuple() == b.as_tuple();
-  }
-  friend bool operator!=(const VersionInfo& a, const VersionInfo& b) {
-    return a.as_tuple() != b.as_tuple();
-  }
+  std::strong_ordering operator<=>(const VersionInfo&) const = default;
 
   std::string ToString() const {
     return absl::StrCat(major_, ".", minor_, ".", patch_);
@@ -1105,6 +1081,13 @@ class VersionInfo {
 };
 
 class DnnSupport;
+
+// The device a serialized DnnGraph was compiled for.
+struct DnnGraphTargetDevice {
+  int core_count = 0;
+  // Backend-specific serialized device properties.
+  std::string serialized_device_properties;
+};
 
 class DnnGraph {
  public:
@@ -1505,7 +1488,8 @@ class DnnSupport {
       std::optional<dnn::TensorDescriptor> dbias_descriptor);
 
   virtual absl::StatusOr<std::unique_ptr<DnnGraph>> DeserializeGraph(
-      Stream& stream, absl::string_view) const {
+      Stream& stream, absl::string_view serialized_data,
+      const std::optional<DnnGraphTargetDevice>& target_device) const {
     return absl::UnimplementedError("Graph support requires cuDNN >= 8.1.");
   };
 

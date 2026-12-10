@@ -24,9 +24,9 @@ limitations under the License.
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/utility/utility.h"
-#include "xla/tsl/platform/status_macros.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/lib/gtl/iterator_range.h"
@@ -298,7 +298,6 @@ class ShapeTree {
   bool operator==(const ShapeTree<T>& other) const {
     return tuple_tree_ == other.tuple_tree_;
   }
-  bool operator!=(const ShapeTree<T>& other) const { return !(*this == other); }
 
  private:
   explicit ShapeTree(std::shared_ptr<Shape> shape) : ShapeTree(shape.get()) {

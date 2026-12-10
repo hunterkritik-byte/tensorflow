@@ -14,7 +14,6 @@
 # ==============================================================================
 
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
 load("//tensorflow:tensorflow.bzl", "py_test")
 load("//tensorflow:tensorflow.default.bzl", "cuda_py_strict_test", "tf_py_strict_test")
 load("//tensorflow/core/platform:distribute.bzl", "distribute_py_strict_test")
@@ -77,9 +76,10 @@ py_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "cross_device_utils",
     srcs = ["cross_device_utils.py"],
+    type_checking = True,
     deps = [
         ":collective_util",
         ":values",
@@ -134,6 +134,7 @@ py_library(
     srcs = ["__init__.py"],
     strict_deps = True,
     deps = [
+        ":auto_strategy",
         ":cross_device_ops",
         ":distribute_lib",
         ":merge_call_interim",
@@ -346,6 +347,18 @@ py_library(
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:ops",
         "//tensorflow/python/ops:resource_variable_ops",
+        "//tensorflow/python/tpu:tpu_replication",
+    ],
+)
+
+distribute_py_strict_test(
+    name = "tpu_util_test",
+    srcs = ["tpu_util_test.py"],
+    deps = [
+        ":tpu_util",
+        "//tensorflow/python/eager:test",
+        "//tensorflow/python/framework:ops",
+        "//tensorflow/python/ops:control_flow_ops",
         "//tensorflow/python/tpu:tpu_replication",
     ],
 )
@@ -1262,6 +1275,7 @@ tf_py_strict_test(
     exec_properties = select({
         # copybara:uncomment_begin(google-only)
         # "@bazel_tools//tools/cpp:asan_build": {"mem": "16g"},
+        # "//tools/cpp:msan_build": {"mem": "16g"},
         # copybara:uncomment_end
         "//conditions:default": None,
     }),
@@ -2512,9 +2526,10 @@ distribute_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "parameter_server_strategy_v2",
     srcs = ["parameter_server_strategy_v2.py"],
+    type_checking = True,
     visibility = ["//tensorflow:internal"],
     deps = [
         ":cross_device_ops",
@@ -2676,9 +2691,10 @@ tpu_py_strict_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "input_util",
     srcs = ["input_util.py"],
+    type_checking = True,
     deps = [
         ":input_lib",
         "//tensorflow/python:tf2",
@@ -2686,10 +2702,20 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "load_context",
     srcs = ["load_context.py"],
+    type_checking = True,
     deps = ["//tensorflow/python/util:tf_export"],
+)
+
+tf_py_strict_test(
+    name = "load_context_test",
+    srcs = ["load_context_test.py"],
+    deps = [
+        ":load_context",
+        "//tensorflow/python/eager:test",
+    ],
 )
 
 py_library(
@@ -2718,5 +2744,45 @@ cuda_py_strict_test(
         "//tensorflow/python/ops:variable_scope",
         "//tensorflow/python/ops:variables",
         "//tensorflow/python/platform:client_testlib",
+    ],
+)
+
+py_library(
+    name = "auto_strategy",
+    srcs = ["auto_strategy.py"],
+    strict_deps = True,
+    deps = [
+        ":collective_all_reduce_strategy",
+        ":distribute_lib",
+        ":mirrored_strategy",
+        ":one_device_strategy",
+        ":tpu_strategy",
+        "//tensorflow/python/distribute/cluster_resolver:tpu_cluster_resolver_py",
+        "//tensorflow/python/eager:remote",
+        "//tensorflow/python/framework:config",
+        "//tensorflow/python/framework:errors",
+        "//tensorflow/python/platform:tf_logging",
+        "//tensorflow/python/tpu:tpu_strategy_util",
+        "//tensorflow/python/util:tf_export",
+    ],
+)
+
+tf_py_strict_test(
+    name = "auto_strategy_test",
+    srcs = ["auto_strategy_test.py"],
+    deps = [
+        ":auto_strategy",
+        ":collective_all_reduce_strategy",
+        ":mirrored_strategy",
+        ":multi_process_runner",
+        ":multi_worker_test_base",
+        ":one_device_strategy",
+        ":tpu_strategy",
+        "//tensorflow/python/distribute/cluster_resolver:tpu_cluster_resolver_py",
+        "//tensorflow/python/eager:remote",
+        "//tensorflow/python/framework:config",
+        "//tensorflow/python/framework:errors",
+        "//tensorflow/python/platform:client_testlib",
+        "//tensorflow/python/tpu:tpu_strategy_util",
     ],
 )

@@ -16,60 +16,69 @@ limitations under the License.
 #include "xla/hlo/transforms/host_offload_legalize.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
-#include "xla/hlo/testlib/pattern_matcher_gmock.h"
+#include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/service/memory_annotations.h"
-#include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
-#include "xla/shape_util.h"
-#include "xla/tsl/lib/core/status_test_util.h"
-#include "xla/util.h"
-#include "tsl/platform/statusor.h"
 
 namespace xla {
 namespace {
 
+using ::testing::ElementsAre;
+
+class Compact2DTileHostOffloadLegalize : public HostOffloadLegalize {
+ public:
+  void UpdateLayout(Shape* shape) override {
+    if (!shape->IsArray() || !shape->has_layout() ||
+        shape->dimensions().size() < 2) {
+      return;
+    }
+    Layout* layout = shape->mutable_layout();
+    layout->clear_tiles();
+    const int64_t second_minor_dim =
+        shape->dimensions(layout->minor_to_major(1));
+    int64_t sublane_tile = 8;
+    if (second_minor_dim <= 1) {
+      sublane_tile = 1;
+    } else if (second_minor_dim <= 2) {
+      sublane_tile = 2;
+    } else if (second_minor_dim <= 4) {
+      sublane_tile = 4;
+    }
+    *layout->add_tiles() = Tile{{sublane_tile, 128}};
+  }
+};
+
 class HostOffloadLegalizeTest : public HloHardwareIndependentTestBase {
  protected:
-  absl::StatusOr<bool> RunHostOffloadLegalize(HloModule* module) {
-    TF_EXPECT_OK(verifier().Run(module).status());
+  absl::StatusOr<bool> RunHostOffloadLegalize(
+      HloModule* module, HostOffloadLegalize&& pass = HostOffloadLegalize()) {
+    ABSL_RETURN_IF_ERROR(verifier().Run(module).status());
     if (module->has_schedule()) {
       return absl::InternalError("Expected a non-scheduled module");
     }
-    HostOffloadLegalize host_offload_legalize;
-    return host_offload_legalize.Run(module);
-  }
-
-  void TestShapeHasMemorySpace(const Shape& shape, int64_t memory_space) {
-    ASSERT_TRUE(shape.has_layout());
-    EXPECT_EQ(shape.layout().memory_space(), memory_space);
-  }
-
-  bool HaveRemainingOffloadAnnotations(const HloModule* module) {
-    for (const HloComputation* computation : module->computations()) {
-      for (const HloInstruction* instruction : computation->instructions()) {
-        if (instruction->IsCustomCall(
-                {memory_annotations::kMoveToHostCustomCallTarget,
-                 memory_annotations::kMoveToDeviceCustomCallTarget})) {
-          return true;
-        }
-      }
-    }
-    return false;
+    return RunHloPass(pass, module);
   }
 };
 
 TEST_F(HostOffloadLegalizeTest, TestWithAsyncCall) {
-  const std::string& hlo_string = R"(
+  absl::string_view hlo_string = R"(
 HloModule jit_update, entry_computation_layout={(f32[20,3,256,133]{2,3,1,0:T(8,128)S(5)})->(f32[20,3,256,133]{2,1,0,3:T(4,128)}, f32[4096]{0:T(1024)})}
 
 %async_computation {
@@ -87,19 +96,18 @@ ENTRY main {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
-  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
   EXPECT_TRUE(changed);
   HloInstruction* custom_call =
       FindInstruction(module.get(), "custom-call.7832");
   ASSERT_NE(custom_call, nullptr);
+  ASSERT_FALSE(custom_call->users().empty());
   EXPECT_EQ(custom_call->users()[0]->opcode(), HloOpcode::kCopy);
-  XLA_VLOG_LINES(1, module->ToString());
 }
 
 TEST_F(HostOffloadLegalizeTest, TestWithAsyncCallNoMove) {
-  const std::string& hlo_string = R"(
+  absl::string_view hlo_string = R"(
 HloModule jit_update, entry_computation_layout={(f32[20,3,256,133]{2,3,1,0:T(8,128)S(5)})->(f32[20,3,256,133]{2,1,0,3:T(4,128)}, f32[4096]{0:T(1024)})}
 
 %async_computation {
@@ -117,14 +125,13 @@ ENTRY main {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
-  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
   EXPECT_FALSE(changed);
 }
 
 TEST_F(HostOffloadLegalizeTest, NoCopyWithOptBarrierMoreElaborate) {
-  const std::string& hlo_string = R"(
+  absl::string_view hlo_string = R"(
 HloModule jit_f, entry_computation_layout={(f32[16,256]{0,1})->f32[16,256]{1,0}}
 
 ENTRY main.24 {
@@ -157,14 +164,13 @@ ENTRY main.24 {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
-  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
   EXPECT_TRUE(changed);
-  XLA_VLOG_LINES(1, module->ToString());
 
   HloInstruction* custom_call = FindInstruction(module.get(), "custom-call.18");
   ASSERT_NE(custom_call, nullptr);
+  ASSERT_FALSE(custom_call->users().empty());
   EXPECT_EQ(custom_call->users()[0]->opcode(), HloOpcode::kCopy);
   EXPECT_EQ(custom_call->shape().layout(), LayoutUtil::MakeLayout({0, 1}));
   EXPECT_EQ(custom_call->users()[0]->shape().layout(),
@@ -172,7 +178,7 @@ ENTRY main.24 {
 }
 
 TEST_F(HostOffloadLegalizeTest, XposeCopyOnParameterStreaming) {
-  const std::string& hlo_string = R"(
+  absl::string_view hlo_string = R"(
 HloModule jit_f, entry_computation_layout={(f32[16,256]{0,1},f32[16,256]{0,1:T(8,128)S(5)})->f32[16,256]{1,0}}
 
 ENTRY main.24 {
@@ -204,14 +210,13 @@ ENTRY main.24 {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
-  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
   EXPECT_TRUE(changed);
-  XLA_VLOG_LINES(1, module->ToString());
 
   HloInstruction* custom_call = FindInstruction(module.get(), "custom-call.18");
   ASSERT_NE(custom_call, nullptr);
+  ASSERT_FALSE(custom_call->users().empty());
   EXPECT_EQ(custom_call->users()[0]->opcode(), HloOpcode::kCopy);
   EXPECT_EQ(custom_call->shape().layout(), LayoutUtil::MakeLayout({0, 1}));
   EXPECT_EQ(custom_call->users()[0]->shape().layout(),
@@ -219,6 +224,7 @@ ENTRY main.24 {
 
   custom_call = FindInstruction(module.get(), "custom-call.19");
   ASSERT_NE(custom_call, nullptr);
+  ASSERT_FALSE(custom_call->users().empty());
   EXPECT_EQ(custom_call->users()[0]->opcode(), HloOpcode::kCopy);
   EXPECT_EQ(custom_call->shape().layout(),
             LayoutUtil::MakeLayout({0, 1}, {Tile{{8, 128}}}));
@@ -227,7 +233,7 @@ ENTRY main.24 {
 }
 
 TEST_F(HostOffloadLegalizeTest, DUSSameLayoutForOperandAndUpdate_1) {
-  const std::string& hlo_string = R"(
+  absl::string_view hlo_string = R"(
 HloModule jit_f, entry_computation_layout={(bf16[16,512,532]{1,2,0})->bf16[1,16,512,532]{2,3,1,0}}
 
 ENTRY main.24 {
@@ -248,11 +254,9 @@ ENTRY main.24 {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
-  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
   EXPECT_TRUE(changed);
-  XLA_VLOG_LINES(1, module->ToString());
 
   HloInstruction* dus =
       FindInstruction(module.get(), "dynamic-update-slice.6830");
@@ -265,6 +269,7 @@ ENTRY main.24 {
       module->entry_computation()->root_instruction()->operand(0);
   EXPECT_TRUE(custom_call->IsCustomCall(
       memory_annotations::kMoveToDeviceCustomCallTarget));
+  ASSERT_FALSE(custom_call->users().empty());
   EXPECT_EQ(custom_call->users()[0]->opcode(), HloOpcode::kCopy);
   EXPECT_EQ(custom_call->shape().layout(),
             LayoutUtil::MakeLayout({3, 2, 1, 0}));
@@ -273,7 +278,7 @@ ENTRY main.24 {
 }
 
 TEST_F(HostOffloadLegalizeTest, DUSSameLayoutForOperandAndUpdate_2) {
-  const std::string& hlo_string = R"(
+  absl::string_view hlo_string = R"(
 HloModule jit_f, entry_computation_layout={(bf16[16,512,532]{1,2,0})->bf16[1,16,512,532]{2,3,1,0}}
 
 ENTRY main.24 {
@@ -294,11 +299,9 @@ ENTRY main.24 {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
-  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
   EXPECT_TRUE(changed);
-  XLA_VLOG_LINES(1, module->ToString());
 
   HloInstruction* dus =
       FindInstruction(module.get(), "dynamic-update-slice.6830");
@@ -311,6 +314,7 @@ ENTRY main.24 {
       module->entry_computation()->root_instruction()->operand(0);
   EXPECT_TRUE(custom_call->IsCustomCall(
       memory_annotations::kMoveToDeviceCustomCallTarget));
+  ASSERT_FALSE(custom_call->users().empty());
   EXPECT_EQ(custom_call->users()[0]->opcode(), HloOpcode::kCopy);
   EXPECT_EQ(custom_call->shape().layout(),
             LayoutUtil::MakeLayout({3, 2, 1, 0}));
@@ -319,7 +323,7 @@ ENTRY main.24 {
 }
 
 TEST_F(HostOffloadLegalizeTest, LlmActivationHostMemoryMultipleConsumers) {
-  const std::string& hlo_string = R"(
+  absl::string_view hlo_string = R"(
 HloModule llm_while
 
 producing_while_condition {
@@ -345,7 +349,8 @@ producing_while_body {
   constant_96 = s32[] constant(96)
 
   /* Create dummy data used in DUS */
-  slice_data_0 = f32[1,8,6,2048,2048]  constant({...})
+  cs_dummy = f32[] constant(0)
+  slice_data_0 = f32[1,8,6,2048,2048] broadcast(cs_dummy), dimensions={}
 
   /* Build DUS index */
   compare_result.0 = pred[] compare(current_iteration_index.0, constant_0.0), direction=LT
@@ -412,10 +417,9 @@ ENTRY main {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
-  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
 
   EXPECT_TRUE(changed);
   HloInstruction* copy = FindInstruction(module.get(), HloOpcode::kCopy);
@@ -423,14 +427,11 @@ ENTRY main {
       FindInstruction(module.get(), "consuming_while");
   ASSERT_NE(copy, nullptr);
   ASSERT_NE(consuming_while, nullptr);
-  EXPECT_NE(copy, nullptr);
-  EXPECT_NE(consuming_while, nullptr);
   EXPECT_EQ(copy->parent(), consuming_while->while_body());
-  XLA_VLOG_LINES(1, module->ToString());
 }
 
 TEST_F(HostOffloadLegalizeTest, LlmActivationHostMemoryMultipleCopies) {
-  const std::string& hlo_string = R"(
+  absl::string_view hlo_string = R"(
 HloModule llm_while
 
 producing_while_condition {
@@ -456,7 +457,8 @@ producing_while_body {
   constant_96 = s32[] constant(96)
 
   /* Create dummy data used in DUS */
-  slice_data_0 = f32[1,8,6,2048,2048]  constant({...})
+  cs_dummy = f32[] constant(0)
+  slice_data_0 = f32[1,8,6,2048,2048] broadcast(cs_dummy), dimensions={}
 
   /* Build DUS index */
   compare_result.0 = pred[] compare(current_iteration_index.0, constant_0.0), direction=LT
@@ -524,10 +526,9 @@ ENTRY main {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
-  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
 
   EXPECT_TRUE(changed);
   HloInstruction* copy_0 = FindInstruction(module.get(), "cp.2");
@@ -537,16 +538,12 @@ ENTRY main {
   ASSERT_NE(copy_0, nullptr);
   ASSERT_NE(copy_1, nullptr);
   ASSERT_NE(consuming_while, nullptr);
-  EXPECT_NE(copy_0, nullptr);
-  EXPECT_NE(copy_1, nullptr);
-  EXPECT_NE(consuming_while, nullptr);
   EXPECT_EQ(copy_0->parent(), module->entry_computation());
   EXPECT_EQ(copy_1->operand(0), copy_0);
-  XLA_VLOG_LINES(1, module->ToString());
 }
 
 TEST_F(HostOffloadLegalizeTest, MoveCopyOverBitcast) {
-  const std::string& hlo_string = R"(
+  absl::string_view hlo_string = R"(
 HloModule jit_f, entry_computation_layout={(bf16[1,1,16384,4,256]{4,3,2,1,0:T(4,128)(2,1)S(5)})->bf16[1,16384,4,256]{3,1,2,0:T(8,128)(2,1)}}
 
 ENTRY main {
@@ -558,17 +555,17 @@ ENTRY main {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
-  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
 
   EXPECT_TRUE(changed);
-  XLA_VLOG_LINES(1, module->ToString());
   HloInstruction* custom_call = FindInstruction(module.get(), "custom-call");
+  ASSERT_NE(custom_call, nullptr);
   EXPECT_EQ(
       custom_call->shape().layout(),
       LayoutUtil::MakeLayout({3, 2, 1, 0}, {Tile{{4, 128}}, Tile{{2, 1}}}));
+  ASSERT_FALSE(custom_call->users().empty());
   EXPECT_EQ(custom_call->users()[0]->opcode(), HloOpcode::kCopy);
   EXPECT_EQ(
       custom_call->users()[0]->shape().layout(),
@@ -576,7 +573,7 @@ ENTRY main {
 }
 
 TEST_F(HostOffloadLegalizeTest, MoveCopyOverBitcast_2) {
-  const std::string& hlo_string = R"(
+  absl::string_view hlo_string = R"(
 HloModule jit_f, entry_computation_layout={(bf16[1,16384,4,256]{3,2,1,0:T(4,128)(2,1)S(5)})->bf16[1,1,16384,4,256]{4,3,1,2,0:T(8,128)(2,1)}}
 
 ENTRY main {
@@ -588,17 +585,17 @@ ENTRY main {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
-  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
 
   EXPECT_TRUE(changed);
-  XLA_VLOG_LINES(1, module->ToString());
   HloInstruction* custom_call = FindInstruction(module.get(), "custom-call");
+  ASSERT_NE(custom_call, nullptr);
   EXPECT_EQ(
       custom_call->shape().layout(),
       LayoutUtil::MakeLayout({4, 3, 2, 1, 0}, {Tile{{4, 128}}, Tile{{2, 1}}}));
+  ASSERT_FALSE(custom_call->users().empty());
   EXPECT_EQ(custom_call->users()[0]->opcode(), HloOpcode::kCopy);
   EXPECT_EQ(
       custom_call->users()[0]->shape().layout(),
@@ -606,7 +603,7 @@ ENTRY main {
 }
 
 TEST_F(HostOffloadLegalizeTest, MoveCopyUp) {
-  const std::string& hlo_string = R"(
+  absl::string_view hlo_string = R"(
 HloModule jit_f, entry_computation_layout={(bf16[4,4,128,8]{2,0,1,3:T(8,128)(2,1)})->bf16[4,4,128,8]{2,3,1,0:T(8,128)(2,1)S(5)}}
 
 ENTRY main {
@@ -616,29 +613,27 @@ ENTRY main {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
-  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
 
   ASSERT_TRUE(changed);
-  XLA_VLOG_LINES(1, module->ToString());
   // Check that the custom call and copy have swapped places.
   HloInstruction* custom_call = FindInstruction(module.get(), "custom_call");
+  ASSERT_NE(custom_call, nullptr);
   EXPECT_TRUE(custom_call->IsRoot());
   EXPECT_TRUE(custom_call->IsCustomCall(
       memory_annotations::kMoveToHostCustomCallTarget));
   const HloInstruction* copy = custom_call->operand(0);
   ASSERT_EQ(copy->opcode(), HloOpcode::kCopy);
   const HloInstruction* param = copy->operand(0);
-  EXPECT_EQ(copy->opcode(), HloOpcode::kCopy);
   EXPECT_EQ(param->opcode(), HloOpcode::kParameter);
 }
 
 // Check that HostOffloadLegalize doesn't crash when the base operand of the
 // dynamic-update-slice is a parameter.
 TEST_F(HostOffloadLegalizeTest, NoCrashBaseIsStreamed) {
-  const std::string& hlo_string = R"(
+  absl::string_view hlo_string = R"(
 HloModule jit_f, entry_computation_layout={(f32[8,512,64]{1,2,0:T(8,128)S(5)}, f32[1,512,64]{1,2,0:T(8,128)}, s32[]{:T(128)})->f32[8,512,64]{1,2,0:T(8,128)S(5)}}
 
 ENTRY main {
@@ -651,16 +646,15 @@ ENTRY main {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
-  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
 
   ASSERT_FALSE(changed);
 }
 
 TEST_F(HostOffloadLegalizeTest, MoveCopyOverTransposingBitcast) {
-  const std::string& hlo_string = R"(
+  absl::string_view hlo_string = R"(
 HloModule jit_f, entry_computation_layout={(bf16[1,1,16384,8,256]{4,3,2,1,0:T(4,128)(2,1)S(5)})->bf16[1,1,16384,8,256]{4,3,2,1,0:T(8,128)(2,1)}}
 
 ENTRY main {
@@ -672,22 +666,310 @@ ENTRY main {
 }
 )";
 
-  TF_ASSERT_OK_AND_ASSIGN(auto module,
-                          ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
-  TF_ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
 
   EXPECT_TRUE(changed);
-  XLA_VLOG_LINES(1, module->ToString());
   HloInstruction* custom_call = FindInstruction(module.get(), "custom-call");
+  ASSERT_NE(custom_call, nullptr);
   EXPECT_EQ(
       custom_call->shape().layout(),
       LayoutUtil::MakeLayout({4, 2, 3, 1, 0}, {Tile{{4, 128}}, Tile{{2, 1}}}));
+  ASSERT_FALSE(custom_call->users().empty());
   HloInstruction* copy = custom_call->users()[0];
   EXPECT_EQ(copy->opcode(), HloOpcode::kCopy);
   EXPECT_EQ(
       copy->shape().layout(),
       LayoutUtil::MakeLayout({4, 3, 2, 1, 0}, {Tile{{8, 128}}, Tile{{2, 1}}}));
+}
+
+TEST_F(HostOffloadLegalizeTest, MoveCopyOverCyclicTransposingBitcast) {
+  constexpr absl::string_view kForwardCycleF32Hlo = R"hlo(
+HloModule jit_forward_cycle, entry_computation_layout={(f32[8,8,8,128]{3,0,1,2:T(8,128)S(5)})->f32[8,8,8,128]{3,2,1,0:T(8,128)}}
+
+ENTRY main {
+  param = f32[8,8,8,128]{3,0,1,2:T(8,128)} parameter(0)
+  copy = f32[8,8,8,128]{3,0,2,1:T(8,128)} copy(param)
+  bitcast = f32[8,8,8,128]{3,2,1,0:T(8,128)} bitcast(copy)
+  custom-call = f32[8,8,8,128]{3,2,1,0:T(8,128)} custom-call(bitcast), custom_call_target="MoveToDevice"
+  ROOT add = f32[8,8,8,128]{3,2,1,0:T(8,128)} add(custom-call, custom-call)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> forward_module,
+                       ParseAndReturnVerifiedModule(kForwardCycleF32Hlo));
+  ASSERT_OK_AND_ASSIGN(bool forward_changed,
+                       RunHostOffloadLegalize(forward_module.get()));
+  EXPECT_TRUE(forward_changed);
+  HloInstruction* forward_call =
+      FindInstruction(forward_module.get(), "custom-call");
+  ASSERT_NE(forward_call, nullptr);
+  EXPECT_EQ(forward_call->shape().layout(),
+            LayoutUtil::MakeLayout({3, 2, 0, 1}, {Tile{{8, 128}}}));
+  ASSERT_FALSE(forward_call->users().empty());
+  HloInstruction* forward_copy = forward_call->users()[0];
+  EXPECT_EQ(forward_copy->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(forward_copy->shape().layout(),
+            LayoutUtil::MakeLayout({3, 2, 1, 0}, {Tile{{8, 128}}}));
+
+  constexpr absl::string_view kReverseCycleBf16Hlo = R"hlo(
+HloModule jit_reverse_cycle, entry_computation_layout={(bf16[8,8,8,256]{3,0,1,2:T(4,128)(2,1)S(5)})->bf16[8,8,8,256]{3,0,1,2:T(8,128)(2,1)}}
+
+ENTRY main {
+  param = bf16[8,8,8,256]{3,0,1,2:T(4,128)(2,1)} parameter(0)
+  copy = bf16[8,8,8,256]{3,1,2,0:T(8,128)(2,1)} copy(param)
+  bitcast = bf16[8,8,8,256]{3,0,1,2:T(8,128)(2,1)} bitcast(copy)
+  custom-call = bf16[8,8,8,256]{3,0,1,2:T(8,128)(2,1)} custom-call(bitcast), custom_call_target="MoveToDevice"
+  ROOT add = bf16[8,8,8,256]{3,0,1,2:T(8,128)(2,1)} add(custom-call, custom-call)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> reverse_module,
+                       ParseAndReturnVerifiedModule(kReverseCycleBf16Hlo));
+  ASSERT_OK_AND_ASSIGN(bool reverse_changed,
+                       RunHostOffloadLegalize(reverse_module.get()));
+  EXPECT_TRUE(reverse_changed);
+  HloInstruction* reverse_call =
+      FindInstruction(reverse_module.get(), "custom-call");
+  ASSERT_NE(reverse_call, nullptr);
+  EXPECT_EQ(
+      reverse_call->shape().layout(),
+      LayoutUtil::MakeLayout({3, 2, 0, 1}, {Tile{{4, 128}}, Tile{{2, 1}}}));
+  ASSERT_FALSE(reverse_call->users().empty());
+  HloInstruction* reverse_copy = reverse_call->users()[0];
+  EXPECT_EQ(reverse_copy->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(
+      reverse_copy->shape().layout(),
+      LayoutUtil::MakeLayout({3, 0, 1, 2}, {Tile{{8, 128}}, Tile{{2, 1}}}));
+}
+
+TEST_F(HostOffloadLegalizeTest, MoveCopyDownWithSort) {
+  const std::string& hlo_string = R"(
+HloModule test_module
+
+compare {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  p2 = f32[] parameter(2)
+  p3 = f32[] parameter(3)
+  ROOT cmp = pred[] compare(p0, p1), direction=LT
+}
+
+ENTRY main {
+  p0 = f32[16,256]{0,1} parameter(0)
+  p1 = f32[16,256]{0,1} parameter(1)
+  offload = f32[16,256]{0,1} custom-call(p0), custom_call_target="MoveToHost"
+  cp = f32[16,256]{1,0} copy(offload)
+  sort = (f32[16,256]{1,0}, f32[16,256]{0,1}) sort(cp, p1), dimensions={0}, to_apply=compare
+  gte0 = f32[16,256]{1,0} get-tuple-element(sort), index=0
+  gte1 = f32[16,256]{0,1} get-tuple-element(sort), index=1
+  load = f32[16,256]{1,0} custom-call(gte0), custom_call_target="MoveToDevice"
+  ROOT root = (f32[16,256]{1,0}, f32[16,256]{0,1}) tuple(load, gte1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+  EXPECT_TRUE(changed);
+  HloInstruction* sort = FindInstruction(module.get(), "sort");
+  ASSERT_NE(sort, nullptr);
+  HloInstruction* offload = FindInstruction(module.get(), "offload");
+  ASSERT_NE(offload, nullptr);
+  EXPECT_EQ(sort->operand(0), offload);
+  EXPECT_EQ(FindInstruction(module.get(), "cp"), nullptr);
+}
+
+TEST_F(HostOffloadLegalizeTest,
+       MoveCopyOverDynamicSliceInWhileUpdatesAfterCopyTiling) {
+  absl::string_view hlo_string = R"(
+HloModule host_offload_repro, entry_computation_layout={(f32[10,103,44]{1,2,0:T(8,128)S(5)})->f32[10,1,44]{2,1,0:T(1,128)}}
+
+while_cond {
+  param = (s32[]{:T(128)}, f32[10,1,44]{2,1,0:T(1,128)}, f32[10,103,44]{2,1,0:T(8,128)}) parameter(0)
+  step = s32[]{:T(128)} get-tuple-element(param), index=0
+  limit = s32[]{:T(128)} constant(8)
+  ROOT cond = pred[] compare(step, limit), direction=LT
+}
+
+while_body {
+  param = (s32[]{:T(128)}, f32[10,1,44]{2,1,0:T(1,128)}, f32[10,103,44]{2,1,0:T(8,128)}) parameter(0)
+  step = s32[]{:T(128)} get-tuple-element(param), index=0
+  acc = f32[10,1,44]{2,1,0:T(1,128)} get-tuple-element(param), index=1
+  x = f32[10,103,44]{2,1,0:T(8,128)} get-tuple-element(param), index=2
+  c0 = s32[]{:T(128)} constant(0)
+  c1 = s32[]{:T(128)} constant(1)
+  c4 = s32[]{:T(128)} constant(4)
+  div = s32[]{:T(128)} divide(step, c4)
+  aligned_start = s32[]{:T(128)} multiply(div, c4)
+  slice_4 = f32[10,4,44]{2,1,0:T(4,128)} dynamic-slice(x, c0, aligned_start, c0), dynamic_slice_sizes={10,4,44}
+  move_to_dev = f32[10,4,44]{2,1,0:T(4,128)} custom-call(slice_4), custom_call_target="MoveToDevice"
+  rel_start = s32[]{:T(128)} subtract(step, aligned_start)
+  slice_1 = f32[10,1,44]{2,1,0:T(1,128)} dynamic-slice(move_to_dev, c0, rel_start, c0), dynamic_slice_sizes={10,1,44}
+  new_acc = f32[10,1,44]{2,1,0:T(1,128)} add(acc, slice_1)
+  next_step = s32[]{:T(128)} add(step, c1)
+  ROOT out = (s32[]{:T(128)}, f32[10,1,44]{2,1,0:T(1,128)}, f32[10,103,44]{2,1,0:T(8,128)}) tuple(next_step, new_acc, x)
+}
+
+ENTRY main {
+  x_host = f32[10,103,44]{1,2,0:T(8,128)} parameter(0)
+  copy = f32[10,103,44]{2,1,0:T(8,128)} copy(x_host)
+  c0_s32 = s32[]{:T(128)} constant(0)
+  c0_f32 = f32[]{:T(128)} constant(0)
+  init_acc = f32[10,1,44]{2,1,0:T(1,128)} broadcast(c0_f32), dimensions={}
+  init_tuple = (s32[]{:T(128)}, f32[10,1,44]{2,1,0:T(1,128)}, f32[10,103,44]{2,1,0:T(8,128)}) tuple(c0_s32, init_acc, copy)
+  loop = (s32[]{:T(128)}, f32[10,1,44]{2,1,0:T(1,128)}, f32[10,103,44]{2,1,0:T(8,128)}) while(init_tuple), condition=while_cond, body=while_body
+  ROOT res = f32[10,1,44]{2,1,0:T(1,128)} get-tuple-element(loop), index=1
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      RunHostOffloadLegalize(module.get(), Compact2DTileHostOffloadLegalize()));
+  EXPECT_TRUE(changed);
+
+  HloInstruction* slice_4 = FindInstruction(module.get(), "slice_4");
+  ASSERT_NE(slice_4, nullptr);
+  EXPECT_EQ(slice_4->shape().layout(),
+            LayoutUtil::MakeLayout({1, 2, 0}, {Tile{{8, 128}}}));
+  ASSERT_EQ(slice_4->user_count(), 1);
+  HloInstruction* move_to_dev = slice_4->users()[0];
+  EXPECT_TRUE(move_to_dev->IsCustomCall(
+      memory_annotations::kMoveToDeviceCustomCallTarget));
+  EXPECT_EQ(move_to_dev->shape().layout(),
+            LayoutUtil::MakeLayout({1, 2, 0}, {Tile{{8, 128}}}));
+  ASSERT_EQ(move_to_dev->user_count(), 1);
+  HloInstruction* sunk_copy = move_to_dev->users()[0];
+  EXPECT_EQ(sunk_copy->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(sunk_copy->shape().layout(),
+            LayoutUtil::MakeLayout({2, 1, 0}, {Tile{{4, 128}}}));
+}
+
+TEST_F(HostOffloadLegalizeTest,
+       MoveCopyOverDynamicSliceUpdatesBeforeCopyTiling) {
+  absl::string_view hlo_string = R"(
+HloModule host_offload_before_tiling, entry_computation_layout={(f32[10,103,44]{2,1,0:T(8,128)S(5)})->f32[10,4,44]{1,2,0:T(8,128)}}
+
+ENTRY main {
+  x_host = f32[10,103,44]{2,1,0:T(8,128)} parameter(0)
+  copy = f32[10,103,44]{1,2,0:T(8,128)} copy(x_host)
+  c0 = s32[]{:T(128)} constant(0)
+  slice_4 = f32[10,4,44]{1,2,0:T(8,128)} dynamic-slice(copy, c0, c0, c0), dynamic_slice_sizes={10,4,44}
+  move_to_dev = f32[10,4,44]{1,2,0:T(8,128)} custom-call(slice_4), custom_call_target="MoveToDevice"
+  ROOT res = f32[10,4,44]{1,2,0:T(8,128)} add(move_to_dev, move_to_dev)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      RunHostOffloadLegalize(module.get(), Compact2DTileHostOffloadLegalize()));
+  EXPECT_TRUE(changed);
+
+  HloInstruction* slice_4 = FindInstruction(module.get(), "slice_4");
+  ASSERT_NE(slice_4, nullptr);
+  EXPECT_EQ(slice_4->shape().layout(),
+            LayoutUtil::MakeLayout({2, 1, 0}, {Tile{{4, 128}}}));
+  ASSERT_EQ(slice_4->user_count(), 1);
+  HloInstruction* move_to_dev = slice_4->users()[0];
+  EXPECT_TRUE(move_to_dev->IsCustomCall(
+      memory_annotations::kMoveToDeviceCustomCallTarget));
+  EXPECT_EQ(move_to_dev->shape().layout(),
+            LayoutUtil::MakeLayout({2, 1, 0}, {Tile{{4, 128}}}));
+  ASSERT_EQ(move_to_dev->user_count(), 1);
+  HloInstruction* sunk_copy = move_to_dev->users()[0];
+  EXPECT_EQ(sunk_copy->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(sunk_copy->shape().layout(),
+            LayoutUtil::MakeLayout({1, 2, 0}, {Tile{{8, 128}}}));
+}
+
+TEST_F(HostOffloadLegalizeTest,
+       MoveCopyOverDynamicUpdateSliceUpdatesUpdateTiling) {
+  absl::string_view hlo_string = R"(
+HloModule host_offload_dus_update_tiling, entry_computation_layout={(f32[10,1,44]{1,2,0:T(8,128)})->f32[10,4,44]{1,2,0:T(8,128)}}
+
+ENTRY main {
+  c0 = s32[]{:T(128)} constant(0)
+  zero = f32[]{:T(128)} constant(0)
+  broadcast = f32[10,103,44]{2,1,0:T(8,128)} broadcast(zero), dimensions={}
+  buffer_host = f32[10,103,44]{2,1,0:T(8,128)} custom-call(broadcast), custom_call_target="MoveToHost"
+  copy = f32[10,103,44]{1,2,0:T(8,128)} copy(buffer_host)
+  update = f32[10,1,44]{1,2,0:T(8,128)} parameter(0)
+  update_host = f32[10,1,44]{1,2,0:T(8,128)} custom-call(update), custom_call_target="MoveToHost"
+  dus = f32[10,103,44]{1,2,0:T(8,128)} dynamic-update-slice(copy, update_host, c0, c0, c0)
+  slice_4 = f32[10,4,44]{1,2,0:T(8,128)} dynamic-slice(dus, c0, c0, c0), dynamic_slice_sizes={10,4,44}
+  ROOT move_to_dev = f32[10,4,44]{1,2,0:T(8,128)} custom-call(slice_4), custom_call_target="MoveToDevice"
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      RunHostOffloadLegalize(module.get(), Compact2DTileHostOffloadLegalize()));
+  EXPECT_TRUE(changed);
+
+  // Sinking the copy past the DUS gives the DUS the pre-copy {2,1,0} layout, so
+  // the update is re-laid out on device before its MoveToHost. In {2,1,0}, the
+  // update's 2nd-minor dimension is 1, so it needs a T(1,128) tile instead of
+  // the buffer's T(8,128).
+  HloInstruction* dus = FindInstruction(module.get(), "dus");
+  ASSERT_NE(dus, nullptr);
+  EXPECT_EQ(dus->shape().layout(),
+            LayoutUtil::MakeLayout({2, 1, 0}, {Tile{{8, 128}}}));
+  const HloInstruction* update_annotation = dus->operand(1);
+  ASSERT_TRUE(update_annotation->IsCustomCall(
+      memory_annotations::kMoveToHostCustomCallTarget));
+  EXPECT_EQ(update_annotation->shape().layout(),
+            LayoutUtil::MakeLayout({2, 1, 0}, {Tile{{1, 128}}}));
+  const HloInstruction* update_copy = update_annotation->operand(0);
+  ASSERT_EQ(update_copy->opcode(), HloOpcode::kCopy);
+  EXPECT_EQ(update_copy->shape().layout(),
+            LayoutUtil::MakeLayout({2, 1, 0}, {Tile{{1, 128}}}));
+}
+
+TEST_F(HostOffloadLegalizeTest, DeterministicAnnotationRemovalUserOrder) {
+  constexpr absl::string_view kHloString = R"hlo(
+HloModule host_offload_deterministic_removal, entry_computation_layout={(f32[10,1,44]{1,2,0:T(8,128)})->f32[10,4,44]{1,2,0:T(8,128)}}
+
+ENTRY main {
+  c0 = s32[]{:T(128)} constant(0)
+  zero = f32[]{:T(128)} constant(0)
+  broadcast = f32[10,103,44]{2,1,0:T(8,128)} broadcast(zero), dimensions={}
+  buffer_host = f32[10,103,44]{2,1,0:T(8,128)} custom-call(broadcast), custom_call_target="MoveToHost"
+  copy = f32[10,103,44]{1,2,0:T(8,128)} copy(buffer_host)
+  update = f32[10,1,44]{1,2,0:T(8,128)} parameter(0)
+  update_host_0 = f32[10,1,44]{1,2,0:T(8,128)} custom-call(update), custom_call_target="MoveToHost"
+  update_host_1 = f32[10,1,44]{1,2,0:T(8,128)} custom-call(update), custom_call_target="MoveToHost"
+  dus_0 = f32[10,103,44]{1,2,0:T(8,128)} dynamic-update-slice(copy, update_host_0, c0, c0, c0)
+  dus_1 = f32[10,103,44]{1,2,0:T(8,128)} dynamic-update-slice(dus_0, update_host_1, c0, c0, c0)
+  slice_4 = f32[10,4,44]{1,2,0:T(8,128)} dynamic-slice(dus_1, c0, c0, c0), dynamic_slice_sizes={10,4,44}
+  ROOT move_to_dev = f32[10,4,44]{1,2,0:T(8,128)} custom-call(slice_4), custom_call_target="MoveToDevice"
+}
+)hlo";
+
+  // Keep multiple modules alive simultaneously so instruction heap addresses
+  // vary across runs.
+  constexpr int kNumModules = 16;
+  std::vector<std::unique_ptr<HloModule>> modules;
+  modules.reserve(kNumModules);
+  for (int i = 0; i < kNumModules; ++i) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHloString));
+    ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloadLegalize(module.get()));
+    ASSERT_TRUE(changed);
+
+    const HloInstruction* update = FindInstruction(module.get(), "update");
+    const HloInstruction* dus_0 = FindInstruction(module.get(), "dus_0");
+    const HloInstruction* dus_1 = FindInstruction(module.get(), "dus_1");
+    ASSERT_NE(update, nullptr);
+    ASSERT_NE(dus_0, nullptr);
+    ASSERT_NE(dus_1, nullptr);
+    EXPECT_THAT(update->users(), ElementsAre(dus_1->operand(1)->operand(0),
+                                             dus_0->operand(1)->operand(0)));
+    modules.push_back(std::move(module));
+  }
 }
 
 }  // namespace

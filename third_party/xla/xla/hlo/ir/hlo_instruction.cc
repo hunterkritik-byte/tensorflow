@@ -19,7 +19,6 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <iostream>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -57,7 +56,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_clone_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
-#include "xla/hlo/ir/hlo_domain_metadata.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_module_metadata.h"
@@ -68,13 +66,11 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_payload_deduplicator.h"
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/ir/hlo_sharding.h"
-#include "xla/hlo/ir/hlo_sharding_metadata.h"
 #include "xla/hlo/ir/ptrvec.h"
 #include "xla/hlo/ir/replica_group.h"
 #include "xla/hlo/parser/hlo_lexer.h"
 #include "xla/layout.h"
 #include "xla/literal.h"
-#include "xla/map_util.h"
 #include "xla/primitive_util.h"
 #include "xla/printer.h"
 #include "xla/service/hlo.pb.h"
@@ -92,6 +88,18 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla {
+
+namespace {
+HloInstruction* FindUpstreamAsyncProducer(HloInstruction* instr) {
+  while (instr != nullptr && !instr->IsAsyncProducer()) {
+    if (instr->operand_count() == 0) {
+      return nullptr;
+    }
+    instr = instr->mutable_operand(0);
+  }
+  return instr;
+}
+}  // namespace
 
 using absl::CEscape;
 using absl::StrAppend;
@@ -113,7 +121,7 @@ void HloInstruction::Users::Clear() {
 
 bool HloInstruction::Users::Contains(const HloInstruction* instruction) const {
   if (user_map_ == nullptr) {
-    return std::find(users_.begin(), users_.end(), instruction) != users_.end();
+    return absl::c_linear_search(users_, instruction);
   }
   return user_map_->contains(instruction);
 }
@@ -139,7 +147,7 @@ void HloInstruction::Users::AddUser(HloInstruction* user) {
 
 int64_t HloInstruction::Users::UserId(HloInstruction* user) {
   if (user_map_ == nullptr) {
-    auto it = std::find(users_.begin(), users_.end(), user);
+    auto it = absl::c_find(users_, user);
     CHECK(it != users_.end());
     return it - users_.begin();
   }
@@ -221,7 +229,7 @@ void HloInstruction::AppendComputation(HloComputation* computation) {
   // In .cc file since PtrVec<T*>::push_back() wants to check the alignment
   // of T and hlo_instruction.h does not include hlo_computation.h.
   mutable_rare()->called_computations.push_back(computation);
-  if (parent()) {
+  if (parent() != nullptr) {
     parent()->AddCallee(this, computation);
   }
 }
@@ -235,11 +243,11 @@ void HloInstruction::set_called_computation(int index,
       << ToString();
   HloComputation* old_computation = computation;
   std::swap(old_computation, mutable_rare()->called_computations[index]);
-  if (parent()) {
-    if (old_computation) {
+  if (parent() != nullptr) {
+    if (old_computation != nullptr) {
       parent()->RemoveCallee(this, old_computation);
     }
-    if (computation) {
+    if (computation != nullptr) {
       parent()->AddCallee(this, computation);
     }
   }
@@ -263,9 +271,9 @@ void HloInstruction::ReplaceCalledComputations(
 
 void HloInstruction::ClearCalledComputations() {
   if (has_rare()) {
-    if (parent()) {
+    if (parent() != nullptr) {
       for (HloComputation* computation : called_computations()) {
-        if (computation) {
+        if (computation != nullptr) {
           parent()->RemoveCallee(this, computation);
         }
       }
@@ -321,7 +329,7 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
     } else if (proto.opcode() == "less-than") {
       comparison_direction = ComparisonDirection::kLt;
     }
-    if (comparison_direction) {
+    if (comparison_direction.has_value()) {
       opcode = HloOpcode::kCompare;
     } else {
       return InvalidArgument("Unknown opcode: %s", proto.opcode());
@@ -345,6 +353,7 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
   const auto output_to_operand_aliasing = [&proto]() {
     std::vector<std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
         output_to_operand_aliasing;
+    output_to_operand_aliasing.reserve(proto.output_operand_aliasing_size());
     for (const auto& aliasing : proto.output_operand_aliasing()) {
       output_to_operand_aliasing.emplace_back(
           ShapeIndex(aliasing.output_shape_index().begin(),
@@ -373,18 +382,16 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
                                     CalculateLocalId(id));
                               }))
       << proto.name() << " instruction contains invalid operand id(s)";
-  TF_RET_CHECK(absl::c_all_of(proto.called_computation_ids(),
-                              [&](int64_t id) {
-                                return computation_map.contains(
-                                    CalculateLocalId(id));
-                              }))
+  TF_RET_CHECK(
+      absl::c_all_of(proto.called_computation_ids(),
+                     [&](int64_t id) { return computation_map.contains(id); }))
       << proto.name() << " instruction references invalid computation id(s)";
 
   ABSL_ASSIGN_OR_RETURN(Shape shape, Shape::FromProto(proto.shape()));
   ABSL_RETURN_IF_ERROR(ShapeUtil::ValidateShapeWithOptionalLayout(shape));
 
   std::optional<int> arity = HloOpcodeArity(opcode);
-  if (arity) {
+  if (arity.has_value()) {
     TF_RET_CHECK(proto.operand_ids_size() == *arity)
         << proto.opcode() << " instruction should have " << *arity
         << " operands but sees " << proto.operand_ids_size();
@@ -434,47 +441,71 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
     case HloOpcode::kAsyncUpdate: {
       TF_RET_CHECK(proto.operand_ids_size() >= 1)
           << "Async update requires at least one operand";
+      TF_RET_CHECK(proto.called_computation_ids_size() <= 1)
+          << "Async update can have at most one called computation, got "
+          << proto.called_computation_ids_size();
       HloInstruction* prev_op = operands(0);
-      TF_RET_CHECK(prev_op->IsAsynchronous())
-          << "Async update requires its operand to be an asynchronous op";
-      if (!proto.async_execution_thread().empty()) {
-        TF_RET_CHECK(proto.async_execution_thread() ==
-                     prev_op->async_execution_thread())
-            << "Async update should have " << prev_op->async_execution_thread()
-            << " async_execution_thread, but sees "
-            << proto.async_execution_thread();
+      HloInstruction* async_op = prev_op->IsAsynchronous()
+                                     ? prev_op
+                                     : FindUpstreamAsyncProducer(prev_op);
+      if (async_op != nullptr) {
+        if (!proto.async_execution_thread().empty()) {
+          TF_RET_CHECK(proto.async_execution_thread() ==
+                       async_op->async_execution_thread())
+              << "Async update should have "
+              << async_op->async_execution_thread()
+              << " async_execution_thread, but sees "
+              << proto.async_execution_thread();
+        }
+        if (!proto.called_computation_ids().empty()) {
+          HloComputation* expected_comp = async_op->async_wrapped_computation();
+          TF_RET_CHECK(computations(0) == expected_comp)
+              << "Async update should have "
+              << (expected_comp != nullptr ? expected_comp->name() : "nullptr")
+              << " async_wrapped_computation, but sees "
+              << computations(0)->name();
+        }
       }
-      if (!proto.called_computation_ids().empty()) {
-        TF_RET_CHECK(computations(0) == prev_op->async_wrapped_computation())
-            << "Async update should have "
-            << prev_op->async_wrapped_computation()->name()
-            << " async_wrapped_computation, but sees "
-            << computations(0)->name();
-      }
-      instruction = CreateAsyncUpdate(shape, all_operands());
+      HloComputation* async_computation =
+          proto.called_computation_ids().empty() ? nullptr : computations(0);
+      instruction = CreateAsyncUpdate(shape, all_operands(),
+                                      /*async_wrapped_opcode=*/std::nullopt,
+                                      async_computation);
+      instruction->set_output_to_operand_aliasing(output_to_operand_aliasing());
       break;
     }
     case HloOpcode::kAsyncDone: {
       TF_RET_CHECK(proto.operand_ids_size() == 1)
           << "Async done requires one singular operand";
+      TF_RET_CHECK(proto.called_computation_ids_size() <= 1)
+          << "Async done can have at most one called computation, got "
+          << proto.called_computation_ids_size();
       HloInstruction* prev_op = operands(0);
-      TF_RET_CHECK(prev_op->IsAsynchronous())
-          << "Async done requires its operand to be an asynchronous op";
-      if (!proto.async_execution_thread().empty()) {
-        TF_RET_CHECK(proto.async_execution_thread() ==
-                     prev_op->async_execution_thread())
-            << "Async done should have " << prev_op->async_execution_thread()
-            << " async_execution_thread, but sees "
-            << proto.async_execution_thread();
+      HloInstruction* async_op = prev_op->IsAsynchronous()
+                                     ? prev_op
+                                     : FindUpstreamAsyncProducer(prev_op);
+      if (async_op != nullptr) {
+        if (!proto.async_execution_thread().empty()) {
+          TF_RET_CHECK(proto.async_execution_thread() ==
+                       async_op->async_execution_thread())
+              << "Async done should have " << async_op->async_execution_thread()
+              << " async_execution_thread, but sees "
+              << proto.async_execution_thread();
+        }
+        if (!proto.called_computation_ids().empty()) {
+          HloComputation* expected_comp = async_op->async_wrapped_computation();
+          TF_RET_CHECK(computations(0) == expected_comp)
+              << "Async done should have "
+              << (expected_comp != nullptr ? expected_comp->name() : "nullptr")
+              << " async_wrapped_computation, but sees "
+              << computations(0)->name();
+        }
       }
-      if (!proto.called_computation_ids().empty()) {
-        TF_RET_CHECK(computations(0) == prev_op->async_wrapped_computation())
-            << "Async done should have "
-            << prev_op->async_wrapped_computation()->name()
-            << " async_wrapped_computation, but sees "
-            << computations(0)->name();
-      }
-      instruction = CreateAsyncDone(shape, prev_op);
+      HloComputation* async_computation =
+          proto.called_computation_ids().empty() ? nullptr : computations(0);
+      instruction = CreateAsyncDone(shape, prev_op,
+                                    /*async_wrapped_opcode=*/std::nullopt,
+                                    async_computation);
       break;
     }
     case HloOpcode::kCopyStart: {
@@ -500,19 +531,17 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
             comparison_direction,
             StringToComparisonDirection(proto.comparison_direction()));
       }
-      auto comparison_type_str = proto.comparison_type();
-      if (!comparison_type_str.empty()) {
+      std::optional<ComparisonOrder> comparison_order;
+      if (!proto.comparison_order().empty()) {
+        ABSL_ASSIGN_OR_RETURN(comparison_order, ShortStringToComparisonOrder(
+                                               proto.comparison_order()));
+      } else if (!proto.comparison_type().empty()) {
         // If a comparison type is specified, it *must* be valid.
-        ABSL_ASSIGN_OR_RETURN(auto comparison_type,
-                         StringToComparisonType(comparison_type_str));
-        instruction = CreateCompare(shape, operands(0), operands(1),
-                                    *comparison_direction, comparison_type);
-      } else {
-        // Allow the specify of comparison type to be optional.
-        // The comparison type will be determined by the types of the operands.
-        instruction = CreateCompare(shape, operands(0), operands(1),
-                                    *comparison_direction);
+        ABSL_ASSIGN_OR_RETURN(comparison_order,
+                         ComparisonTypeToOrder(proto.comparison_type()));
       }
+      instruction = CreateCompare(shape, operands(0), operands(1),
+                                  *comparison_direction, comparison_order);
       break;
     }
     case HloOpcode::kTriangularSolve: {
@@ -528,6 +557,10 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
     case HloOpcode::kSend:
       instruction = CreateSend(operands(0), operands(1), channel_id,
                                proto.is_host_transfer());
+      // CreateSend will create an assumed layout-less u32[] in the output
+      // shape, so copy over the shape from the proto to ensure no information
+      // is lost.
+      *instruction->mutable_shape() = shape;
       break;
     case HloOpcode::kSendDone:
       TF_RET_CHECK(DynCast<HloSendInstruction>(operands(0)) != nullptr)
@@ -538,6 +571,10 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
     case HloOpcode::kRecv:
       instruction = CreateRecv(shape.tuple_shapes(0), operands(0), channel_id,
                                proto.is_host_transfer());
+      // CreateRecv will create an assumed layout-less u32[] in the output
+      // shape, so copy over the shape from the proto to ensure no information
+      // is lost.
+      *instruction->mutable_shape() = shape;
       break;
     case HloOpcode::kRecvDone:
       TF_RET_CHECK(DynCast<HloRecvInstruction>(operands(0)) != nullptr)
@@ -550,6 +587,13 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
           CreateReverse(shape, operands(0),
                         std::vector<int64_t>(proto.dimensions().begin(),
                                              proto.dimensions().end()));
+      break;
+    case HloOpcode::kShuffle:
+      instruction =
+          CreateShuffle(shape, operands(0),
+                        std::vector<int64_t>(proto.dimensions().begin(),
+                                             proto.dimensions().end()),
+                        proto.shuffle_mode());
       break;
     case HloOpcode::kConcatenate:
       TF_RET_CHECK(proto.dimensions().size() == 1)
@@ -681,6 +725,14 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
             << instruction->shape().ToString(true) << " vs "
             << shape.ToString(true);
         *instruction->mutable_shape() = shape;
+      } else if (prohibit_empty_literal) {
+        // A constant instruction with no literal is only valid when the
+        // caller explicitly opts out of this check (e.g. tooling that
+        // intentionally dumps a module with oversized constants dropped).
+        // Without this, HloEvaluator::GetEvaluatedLiteralFor() would later
+        // dereference a null literal_ and crash (b/110214922).
+        return absl::InvalidArgumentError(
+            "Constant instruction proto has no literal");
       } else {
         instruction = std::make_unique<HloConstantInstruction>(shape);
       }
@@ -705,7 +757,7 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
           << "No fusion computation with id " << fusion_id;
       instruction =
           CreateFusion(shape, fusion_kind, all_operands(), fused_computation);
-      auto fusion_instr = DynCast<HloFusionInstruction>(instruction.get());
+      auto* fusion_instr = DynCast<HloFusionInstruction>(instruction.get());
       fusion_instr->set_output_to_operand_aliasing(
           output_to_operand_aliasing());
       break;
@@ -756,16 +808,11 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
     }
     case HloOpcode::kAllGather:
     case HloOpcode::kAllGatherStart: {
-      std::optional<int64_t> channel_id;
-      if (proto.channel_id() > 0) {
-        channel_id = proto.channel_id();
-      }
-
       TF_RET_CHECK(proto.dimensions().size() == 1)
           << "AllGather cannot have more than 1 all-gather dimensions";
       int64_t all_gather_dimension = proto.dimensions(0);
-      std::unique_ptr<CollectiveDeviceListBase> device_list =
-          CollectiveDeviceListBase::DeviceListFromProto(proto);
+      ABSL_ASSIGN_OR_RETURN(std::unique_ptr<CollectiveDeviceListBase> device_list,
+                       CollectiveDeviceListBase::DeviceListFromProto(proto));
 
       if (opcode == HloOpcode::kAllGather) {
         instruction =
@@ -782,7 +829,8 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
     }
     case HloOpcode::kAllReduce:
     case HloOpcode::kAllReduceStart:
-    case HloOpcode::kReduceScatter: {
+    case HloOpcode::kReduceScatter:
+    case HloOpcode::kCollectiveReduce: {
       TF_RET_CHECK(proto.called_computation_ids_size() == 1)
           << "AllReduce should have 1 called computation but sees "
           << proto.called_computation_ids_size();
@@ -795,7 +843,8 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
       if (proto.all_reduce_id() > 0) {
         channel_id = proto.all_reduce_id();
       }
-      auto device_list = CollectiveDeviceListBase::DeviceListFromProto(proto);
+      ABSL_ASSIGN_OR_RETURN(std::unique_ptr<CollectiveDeviceListBase> device_list,
+                       CollectiveDeviceListBase::DeviceListFromProto(proto));
       if (opcode == HloOpcode::kAllReduce) {
         instruction =
             CreateAllReduce(shape, all_operands(), computations(0),
@@ -809,6 +858,11 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
             shape, all_operands(), computations(0), std::move(device_list),
             proto.constrain_layout(), channel_id, proto.use_global_device_ids(),
             scatter_dimension);
+      } else if (opcode == HloOpcode::kCollectiveReduce) {
+        instruction = CreateCollectiveReduce(
+            shape, all_operands(), computations(0), std::move(device_list),
+            proto.constrain_layout(), channel_id, proto.use_global_device_ids(),
+            proto.has_dynamic_root());
       } else {
         instruction = CreateAllReduceStart(
             shape, all_operands(), computations(0), std::move(device_list),
@@ -818,10 +872,6 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
       break;
     }
     case HloOpcode::kAllToAll: {
-      std::optional<int64_t> channel_id;
-      if (proto.channel_id() > 0) {
-        channel_id = proto.channel_id();
-      }
       std::optional<int64_t> split_dimension;
       if (!proto.dimensions().empty()) {
         TF_RET_CHECK(proto.dimensions().size() == 1)
@@ -831,30 +881,25 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
                "is specified";
         split_dimension = proto.dimensions(0);
       }
-      auto device_list = CollectiveDeviceListBase::DeviceListFromProto(proto);
+      ABSL_ASSIGN_OR_RETURN(std::unique_ptr<CollectiveDeviceListBase> device_list,
+                       CollectiveDeviceListBase::DeviceListFromProto(proto));
       instruction =
           CreateAllToAll(shape, all_operands(), std::move(device_list),
                          proto.constrain_layout(), channel_id, split_dimension);
       break;
     }
     case HloOpcode::kRaggedAllToAll: {
-      std::optional<int64_t> channel_id;
-      if (proto.channel_id() > 0) {
-        channel_id = proto.channel_id();
-      }
       TF_RET_CHECK(all_operands().size() == 6)
           << "RaggedAllToAll must have 6 operands";
-      auto device_list = CollectiveDeviceListBase::DeviceListFromProto(proto);
+      ABSL_ASSIGN_OR_RETURN(std::unique_ptr<CollectiveDeviceListBase> device_list,
+                       CollectiveDeviceListBase::DeviceListFromProto(proto));
       instruction = CreateRaggedAllToAll(shape, all_operands(),
                                          std::move(device_list), channel_id);
       break;
     }
     case HloOpcode::kCollectiveBroadcast: {
-      std::optional<int64_t> channel_id;
-      if (proto.channel_id() > 0) {
-        channel_id = proto.channel_id();
-      }
-      auto device_list = CollectiveDeviceListBase::DeviceListFromProto(proto);
+      ABSL_ASSIGN_OR_RETURN(std::unique_ptr<CollectiveDeviceListBase> device_list,
+                       CollectiveDeviceListBase::DeviceListFromProto(proto));
       bool has_dynamic_root = proto.has_dynamic_root();
       instruction = CreateCollectiveBroadcast(shape, all_operands(),
                                               std::move(device_list), false,
@@ -863,15 +908,10 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
     }
     case HloOpcode::kCollectivePermute:
     case HloOpcode::kCollectivePermuteStart: {
-      std::vector<std::pair<int64_t, int64_t>> source_target_pairs(
-          proto.source_target_pairs_size());
-      std::optional<int64_t> channel_id;
-      if (proto.channel_id() > 0) {
-        channel_id = proto.channel_id();
-      }
-      for (int i = 0; i < source_target_pairs.size(); ++i) {
-        source_target_pairs[i].first = proto.source_target_pairs(i).source();
-        source_target_pairs[i].second = proto.source_target_pairs(i).target();
+      std::vector<std::pair<int64_t, int64_t>> source_target_pairs;
+      source_target_pairs.reserve(proto.source_target_pairs_size());
+      for (const auto& pair : proto.source_target_pairs()) {
+        source_target_pairs.emplace_back(pair.source(), pair.target());
       }
       if (proto.dynamic_slice_sizes_size() == 0) {
         if (opcode == HloOpcode::kCollectivePermute) {
@@ -885,50 +925,75 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
                      << "but got " << opcode;
         }
       } else {
+        TF_RET_CHECK(proto.operand_ids_size() == 4)
+            << "In-place " << proto.opcode()
+            << " instruction should have 4 operands but sees "
+            << proto.operand_ids_size();
         std::vector<std::vector<int64_t>> slice_sizes;
         HloInstruction* input = operands(0);
         HloInstruction* input_start_indices = operands(2);
-        if (input->shape().IsTuple() &&
-            input->shape().tuple_shapes().size() > 1) {
-          slice_sizes.resize(input->shape().tuple_shapes().size());
-        } else {
-          slice_sizes.resize(1);
-        }
+        // The operand shapes determine how dynamic_slice_sizes is split into
+        // slices. Neither has been verified yet, so check them before use.
+        const auto is_nonempty_tuple = [](const Shape& shape) {
+          return shape.IsTuple() && !shape.tuple_shapes().empty();
+        };
+        TF_RET_CHECK(is_nonempty_tuple(input_start_indices->shape()))
+            << proto.name() << " instruction has invalid start indices";
         int proto_index = 0;
         if (input->shape().IsTuple()) {
+          TF_RET_CHECK(absl::c_all_of(
+              input->shape().tuple_shapes(),
+              [](const Shape& shape) { return shape.IsArray(); }))
+              << proto.name() << " instruction has invalid input buffers";
+          TF_RET_CHECK(input_start_indices->shape().tuple_shapes().size() ==
+                       input->shape().tuple_shapes().size())
+              << proto.name() << " instruction has invalid start indices";
+          TF_RET_CHECK(
+              is_nonempty_tuple(input_start_indices->shape().tuple_shapes(0)))
+              << proto.name() << " instruction has invalid start indices";
           if (input_start_indices->shape()
                   .tuple_shapes(0)
                   .tuple_shapes(0)
                   .IsArray()) {
             slice_sizes.resize(input->shape().tuple_shapes().size());
             for (int i = 0; i < input->shape().tuple_shapes().size(); ++i) {
+              TF_RET_CHECK(is_nonempty_tuple(
+                               input_start_indices->shape().tuple_shapes(i)) &&
+                           input_start_indices->shape()
+                               .tuple_shapes(i)
+                               .tuple_shapes(0)
+                               .IsArray())
+                  << proto.name() << " instruction has invalid start indices";
               slice_sizes[i].resize(
                   input->shape().tuple_shapes(i).dimensions().size());
               for (int j = 0;
                    j < input->shape().tuple_shapes(i).dimensions().size();
                    ++j) {
-                CHECK_GE(proto.dynamic_slice_sizes_size(), proto_index);
+                TF_RET_CHECK(proto_index < proto.dynamic_slice_sizes_size());
                 slice_sizes[i][j] = proto.dynamic_slice_sizes(proto_index);
                 proto_index += 1;
               }
             }
           } else {
-            slice_sizes.resize(
-                input->shape().tuple_shapes().size() *
-                ShapeUtil::TupleElementCount(
-                    input_start_indices->shape().tuple_shapes(0)));
+            const int64_t slices_per_buffer = ShapeUtil::TupleElementCount(
+                input_start_indices->shape().tuple_shapes(0));
+            slice_sizes.resize(input->shape().tuple_shapes().size() *
+                               slices_per_buffer);
             int slice_sizes_count = 0;
             for (int i = 0; i < input->shape().tuple_shapes().size(); ++i) {
-              for (int j = 0;
-                   j < ShapeUtil::TupleElementCount(
-                           input_start_indices->shape().tuple_shapes(i));
-                   ++j) {
+              TF_RET_CHECK(
+                  input_start_indices->shape().tuple_shapes(i).IsTuple() &&
+                  ShapeUtil::TupleElementCount(
+                      input_start_indices->shape().tuple_shapes(i)) ==
+                      slices_per_buffer)
+                  << proto.name() << " instruction has invalid start indices";
+              for (int j = 0; j < slices_per_buffer; ++j) {
                 slice_sizes[slice_sizes_count].resize(
                     input->shape().tuple_shapes(i).dimensions().size());
                 for (int k = 0;
                      k < input->shape().tuple_shapes(i).dimensions().size();
                      ++k) {
-                  CHECK_GE(proto.dynamic_slice_sizes_size(), proto_index);
+                  TF_RET_CHECK(proto_index < proto.dynamic_slice_sizes_size());
                   slice_sizes[slice_sizes_count][k] =
                       proto.dynamic_slice_sizes(proto_index);
                   proto_index += 1;
@@ -938,6 +1003,8 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
             }
           }
         } else {
+          TF_RET_CHECK(input->shape().IsArray())
+              << proto.name() << " instruction has an invalid input buffer";
           slice_sizes.resize(
               ShapeUtil::TupleElementCount(input_start_indices->shape()));
           if (input_start_indices->shape().tuple_shapes(0).IsTuple()) {
@@ -946,6 +1013,7 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
                  ++i) {
               slice_sizes[i].resize(input->shape().dimensions().size());
               for (int j = 0; j < input->shape().dimensions().size(); ++j) {
+                TF_RET_CHECK(proto_index < proto.dynamic_slice_sizes_size());
                 slice_sizes[i][j] = proto.dynamic_slice_sizes(proto_index);
                 proto_index += 1;
               }
@@ -954,11 +1022,14 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
             slice_sizes.resize(1);
             slice_sizes[0].resize(input->shape().dimensions().size());
             for (int j = 0; j < input->shape().dimensions().size(); ++j) {
+              TF_RET_CHECK(proto_index < proto.dynamic_slice_sizes_size());
               slice_sizes[0][j] = proto.dynamic_slice_sizes(proto_index);
               proto_index += 1;
             }
           }
         }
+        TF_RET_CHECK(proto_index == proto.dynamic_slice_sizes_size())
+            << proto.name() << " instruction has invalid dynamic slice sizes";
         if (opcode == HloOpcode::kCollectivePermute) {
           instruction = CreateCollectivePermute(
               shape, operands(0), operands(1), operands(2), operands(3),
@@ -990,12 +1061,13 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
       PrecisionConfig precision_config = proto.precision_config();
       precision_config.mutable_operand_precision()->Resize(
           proto.operand_ids_size(), PrecisionConfig::DEFAULT);
-      instruction = CreateConvolve(
-          shape, operands(0), operands(1),
-          std::max<int64_t>(proto.feature_group_count(), 1),
-          std::max<int64_t>(proto.batch_group_count(), 1), proto.window(),
-          proto.convolution_dimension_numbers(), precision_config,
-          proto.sparsity_config(), proto.conv_kind());
+      instruction =
+          CreateConvolve(shape, all_operands(),
+                         std::max<int64_t>(proto.feature_group_count(), 1),
+                         std::max<int64_t>(proto.batch_group_count(), 1),
+                         proto.window(), proto.convolution_dimension_numbers(),
+                         precision_config, proto.sparsity_config(),
+                         proto.block_scaling_config(), proto.conv_kind());
       break;
     }
     case HloOpcode::kReduceWindow:
@@ -1152,12 +1224,8 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
           << "Gather instruction should have GatherDimensionNumbers set.";
       auto gather_dimension_numbers = std::make_unique<GatherDimensionNumbers>(
           proto.gather_dimension_numbers());
-      std::vector<int64_t> gather_slice_sizes;
-      const auto& slice_sizes = proto.gather_slice_sizes();
-      gather_slice_sizes.reserve(slice_sizes.size());
-      for (int64_t bound : slice_sizes) {
-        gather_slice_sizes.push_back(bound);
-      }
+      const std::vector<int64_t> gather_slice_sizes(
+          proto.gather_slice_sizes().begin(), proto.gather_slice_sizes().end());
       instruction = CreateGather(shape, operands(0), operands(1),
                                  *gather_dimension_numbers, gather_slice_sizes,
                                  proto.indices_are_sorted());
@@ -1172,14 +1240,14 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
       auto scatter_dimension_numbers =
           std::make_unique<ScatterDimensionNumbers>(
               proto.scatter_dimension_numbers());
-      auto operands = all_operands();
-      auto operand_span = absl::MakeConstSpan(operands);
-      auto input_count = operands.size() / 2;
-      instruction =
-          CreateScatter(shape, operand_span.first(input_count),
-                        operands[input_count], operand_span.last(input_count),
-                        computations(0), *scatter_dimension_numbers,
-                        proto.indices_are_sorted(), proto.unique_indices());
+      const std::vector<HloInstruction*> scatter_operands = all_operands();
+      absl::Span<HloInstruction* const> operand_span(scatter_operands);
+      const size_t input_count = scatter_operands.size() / 2;
+      instruction = CreateScatter(
+          shape, operand_span.first(input_count), scatter_operands[input_count],
+          operand_span.last(input_count), computations(0),
+          *scatter_dimension_numbers, proto.indices_are_sorted(),
+          proto.unique_indices());
       break;
     }
     case HloOpcode::kIota:
@@ -1196,10 +1264,28 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
       PrecisionConfig precision_config = proto.precision_config();
       precision_config.mutable_operand_precision()->Resize(
           proto.operand_ids_size(), PrecisionConfig::DEFAULT);
-      auto operand_vector = all_operands();
       instruction = std::make_unique<HloDotInstruction>(
-          shape, operands(0), operands(1), proto.dot_dimension_numbers(),
-          precision_config);
+          shape, all_operands(), proto.dot_dimension_numbers(),
+          precision_config, proto.sparsity_config(),
+          proto.block_scaling_config());
+      break;
+    }
+    case HloOpcode::kDotGeneral: {
+      TF_RET_CHECK(proto.operand_ids_size() >= 2)
+          << "DotGeneral instruction should have at least 2 operands but sees "
+          << proto.operand_ids_size();
+      TF_RET_CHECK(proto.has_dot_dimension_numbers())
+          << "DotGeneral instruction should have dot_dimension_numbers.";
+      TF_RET_CHECK(absl::c_all_of(proto.precision_config().operand_precision(),
+                                  PrecisionConfig::Precision_IsValid));
+      PrecisionConfig precision_config = proto.precision_config();
+      // Only the lhs and rhs have precisions.
+      precision_config.mutable_operand_precision()->Resize(
+          2, PrecisionConfig::DEFAULT);
+      instruction = std::make_unique<HloDotGeneralInstruction>(
+          shape, all_operands(), proto.dot_dimension_numbers(),
+          precision_config, proto.sparsity_config(),
+          proto.block_scaling_config());
       break;
     }
     case HloOpcode::kRaggedDot: {
@@ -1238,25 +1324,6 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
       instruction = std::make_unique<HloScaledDotInstruction>(
           shape, operands(0), operands(1), operands(2), operands(3),
           proto.dot_dimension_numbers(), precision_config);
-      break;
-    }
-    case HloOpcode::kDomain: {
-      std::shared_ptr<const HloSharding> entry_hlo_sharding;
-      std::shared_ptr<const HloSharding> exit_hlo_sharding;
-      if (proto.has_domain_entry_sharding()) {
-        ABSL_ASSIGN_OR_RETURN(HloSharding sharding,
-                         HloSharding::FromProto(proto.domain_entry_sharding()));
-        entry_hlo_sharding = std::make_shared<const HloSharding>(sharding);
-      }
-      if (proto.has_domain_exit_sharding()) {
-        ABSL_ASSIGN_OR_RETURN(HloSharding sharding,
-                         HloSharding::FromProto(proto.domain_exit_sharding()));
-        exit_hlo_sharding = std::make_shared<const HloSharding>(sharding);
-      }
-      instruction = std::make_unique<HloDomainInstruction>(
-          shape, operands(0),
-          std::make_unique<ShardingMetadata>(entry_hlo_sharding),
-          std::make_unique<ShardingMetadata>(exit_hlo_sharding));
       break;
     }
     case HloOpcode::kGetDimensionSize:
@@ -1349,9 +1416,11 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
       case HloOpcode::kCosh:
       case HloOpcode::kErf:
       case HloOpcode::kExp:
+      case HloOpcode::kExp2:
       case HloOpcode::kExpm1:
       case HloOpcode::kLog:
       case HloOpcode::kLog1p:
+      case HloOpcode::kLog2:
       case HloOpcode::kRsqrt:
       case HloOpcode::kLogistic:
       case HloOpcode::kSin:
@@ -1398,12 +1467,13 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
 
   for (const int64_t predecessor_id : proto.control_predecessor_ids()) {
     int32_t local_predecessor_id = CalculateLocalId(predecessor_id);
-    TF_RET_CHECK(ContainsKey(instruction_map, local_predecessor_id))
+    auto predecessor_it = instruction_map.find(local_predecessor_id);
+    TF_RET_CHECK(predecessor_it != instruction_map.end())
         << "No instruction with id " << predecessor_id
         << " (local id: " << local_predecessor_id << ") in computation "
         << proto.name();
-    ABSL_RETURN_IF_ERROR(instruction_map.at(local_predecessor_id)
-                        ->AddControlDependencyTo(instruction.get()));
+    ABSL_RETURN_IF_ERROR(
+        predecessor_it->second->AddControlDependencyTo(instruction.get()));
   }
 
   TF_RET_CHECK(!proto.name().empty());
@@ -1452,8 +1522,24 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
   }
 
   if (proto.has_original_value()) {
-    instruction->set_original_value(
-        OriginalValue::FromProto(proto.original_value()));
+    const OriginalValueProto& original_value = proto.original_value();
+    // Reject shape indices that do not exist in the instruction's shape, as
+    // the size of the original value's tuple tree is otherwise unbounded. The
+    // elements of a synthetic call are ignored.
+    if (!original_value.is_synthetic_call()) {
+      for (const OriginalValueElementProto& element :
+           original_value.elements()) {
+        if (!ShapeUtil::IndexIsValid(instruction->shape(),
+                                     element.shape_index())) {
+          return InvalidArgument(
+              "Original value of instruction %s has shape index {%s} that is "
+              "invalid for shape %s",
+              proto.name(), absl::StrJoin(element.shape_index(), ","),
+              ShapeUtil::HumanString(instruction->shape()));
+        }
+      }
+    }
+    instruction->set_original_value(OriginalValue::FromProto(original_value));
   }
 
   return instruction;
@@ -1562,9 +1648,11 @@ HloInstruction::CreateRngBitGenerator(const Shape& shape, HloInstruction* state,
     case HloOpcode::kCosh:
     case HloOpcode::kErf:
     case HloOpcode::kExp:
+    case HloOpcode::kExp2:
     case HloOpcode::kExpm1:
     case HloOpcode::kLog:
     case HloOpcode::kLog1p:
+    case HloOpcode::kLog2:
     case HloOpcode::kRsqrt:
     case HloOpcode::kLogistic:
     case HloOpcode::kSin:
@@ -1626,6 +1714,7 @@ HloInstruction::CreateRngBitGenerator(const Shape& shape, HloInstruction* state,
   // instructions with no auxiliary fields.
   switch (opcode) {
     case HloOpcode::kClamp:
+    case HloOpcode::kFma:
     case HloOpcode::kSelect:
       break;
     default:
@@ -1649,14 +1738,17 @@ HloInstruction::CreateRngBitGenerator(const Shape& shape, HloInstruction* state,
 }
 
 /* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateConvolve(
-    const Shape& shape, HloInstruction* lhs, HloInstruction* rhs,
+    const Shape& shape, absl::Span<HloInstruction* const> operands,
     int64_t feature_group_count, int64_t batch_group_count,
     const Window& window, const ConvolutionDimensionNumbers& dimension_numbers,
     const PrecisionConfig& precision_config,
-    const SparsityConfig& sparsity_config, ConvolutionKind convolution_kind) {
+    const SparsityConfig& sparsity_config,
+    const BlockScalingConfig& block_scaling_config,
+    ConvolutionKind convolution_kind) {
   return std::make_unique<HloConvolutionInstruction>(
-      shape, lhs, rhs, feature_group_count, batch_group_count, window,
-      dimension_numbers, precision_config, sparsity_config, convolution_kind);
+      shape, operands, feature_group_count, batch_group_count, window,
+      dimension_numbers, precision_config, sparsity_config,
+      block_scaling_config, convolution_kind);
 }
 
 /* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateFft(
@@ -1676,24 +1768,53 @@ HloInstruction::CreateRngBitGenerator(const Shape& shape, HloInstruction* state,
 }
 
 /* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateAsyncUpdate(
-    const Shape& shape, HloInstruction* operand) {
-  return absl::WrapUnique(
-      new HloAsyncInstruction(HloOpcode::kAsyncUpdate, shape, operand));
+    const Shape& shape, HloInstruction* operand,
+    std::optional<HloOpcode> async_wrapped_opcode,
+    HloComputation* async_computation) {
+  return CreateAsyncUpdate(shape, absl::Span<HloInstruction* const>({operand}),
+                           async_wrapped_opcode, async_computation);
 }
 
 /* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateAsyncUpdate(
-    const Shape& shape, absl::Span<HloInstruction* const> operands) {
+    const Shape& shape, absl::Span<HloInstruction* const> operands,
+    std::optional<HloOpcode> async_wrapped_opcode,
+    HloComputation* async_computation) {
   CHECK_GE(operands.size(), 1);
+  CHECK_NE(operands[0], nullptr);
+  auto instruction = std::make_unique<HloAsyncUpdateInstruction>(
+      shape, operands, async_wrapped_opcode);
+
+  HloComputation* upstream_comp = nullptr;
   HloInstruction* prev_async = operands[0];
-  return absl::WrapUnique(new HloAsyncInstruction(
-      HloOpcode::kAsyncUpdate, shape, operands,
-      Cast<HloAsyncInstruction>(prev_async)->async_wrapped_opcode()));
+  if (HloInstruction* producer = FindUpstreamAsyncProducer(prev_async)) {
+    if (auto* async_inst = DynCast<HloAsyncInstruction>(producer)) {
+      upstream_comp = async_inst->async_wrapped_computation();
+    }
+  }
+  if (async_computation != nullptr && async_computation != upstream_comp) {
+    instruction->AppendComputation(async_computation);
+  }
+
+  return instruction;
 }
 
 /* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateAsyncDone(
-    const Shape& shape, HloInstruction* operand) {
-  return absl::WrapUnique(
-      new HloAsyncInstruction(HloOpcode::kAsyncDone, shape, operand));
+    const Shape& shape, HloInstruction* operand,
+    std::optional<HloOpcode> async_wrapped_opcode,
+    HloComputation* async_computation) {
+  HloComputation* upstream_comp = nullptr;
+  if (HloInstruction* producer = FindUpstreamAsyncProducer(operand)) {
+    if (auto* async_inst = DynCast<HloAsyncInstruction>(producer)) {
+      upstream_comp = async_inst->async_wrapped_computation();
+    }
+  }
+  auto instruction = absl::WrapUnique(new HloAsyncInstruction(
+      HloOpcode::kAsyncDone, shape,
+      absl::Span<HloInstruction* const>({operand}), async_wrapped_opcode));
+  if (async_computation != nullptr && async_computation != upstream_comp) {
+    instruction->AppendComputation(async_computation);
+  }
+  return instruction;
 }
 
 /* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateCopyStart(
@@ -1705,9 +1826,9 @@ HloInstruction::CreateRngBitGenerator(const Shape& shape, HloInstruction* state,
 
 /* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateCompare(
     const Shape& shape, HloInstruction* lhs, HloInstruction* rhs,
-    ComparisonDirection direction, std::optional<Comparison::Type> type) {
+    ComparisonDirection direction, std::optional<ComparisonOrder> order) {
   return std::make_unique<HloCompareInstruction>(shape, lhs, rhs, direction,
-                                                 type);
+                                                 order);
 }
 
 /* static */ std::unique_ptr<HloInstruction>
@@ -1726,8 +1847,29 @@ HloInstruction::CreateTriangularSolve(const Shape& shape, HloInstruction* a,
     const Shape& shape, HloInstruction* lhs, HloInstruction* rhs,
     const DotDimensionNumbers& dimension_numbers,
     const PrecisionConfig& precision_config) {
-  return std::make_unique<HloDotInstruction>(shape, lhs, rhs, dimension_numbers,
-                                             precision_config);
+  return CreateDot(shape, {lhs, rhs}, dimension_numbers, precision_config);
+}
+
+/* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateDot(
+    const Shape& shape, absl::Span<HloInstruction* const> operands,
+    const DotDimensionNumbers& dimension_numbers,
+    const PrecisionConfig& precision_config,
+    const SparsityConfig& sparsity_config,
+    const BlockScalingConfig& block_scaling_config) {
+  return std::make_unique<HloDotInstruction>(shape, operands, dimension_numbers,
+                                             precision_config, sparsity_config,
+                                             block_scaling_config);
+}
+
+/* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateDotGeneral(
+    const Shape& shape, absl::Span<HloInstruction* const> operands,
+    const DotDimensionNumbers& dimension_numbers,
+    const PrecisionConfig& precision_config,
+    const SparsityConfig& sparsity_config,
+    const BlockScalingConfig& block_scaling_config) {
+  return std::make_unique<HloDotGeneralInstruction>(
+      shape, operands, dimension_numbers, precision_config, sparsity_config,
+      block_scaling_config);
 }
 
 /* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateRaggedDot(
@@ -1917,6 +2059,18 @@ HloInstruction::CreateRaggedAllToAll(
 }
 
 /* static */ std::unique_ptr<HloInstruction>
+HloInstruction::CreateCollectiveReduce(
+    const Shape& shape, absl::Span<HloInstruction* const> operands,
+    HloComputation* reduce_computation,
+    std::shared_ptr<CollectiveDeviceListBase> device_list,
+    bool constrain_layout, const std::optional<int64_t>& channel_id,
+    bool use_global_device_ids, bool has_dynamic_root) {
+  return std::make_unique<HloCollectiveReduceInstruction>(
+      shape, operands, reduce_computation, std::move(device_list),
+      constrain_layout, channel_id, use_global_device_ids, has_dynamic_root);
+}
+
+/* static */ std::unique_ptr<HloInstruction>
 HloInstruction::CreateCollectiveBroadcast(
     const Shape& shape, absl::Span<HloInstruction* const> operands,
     std::shared_ptr<CollectiveDeviceListBase> device_list,
@@ -2025,7 +2179,7 @@ HloInstruction::CreateCollectivePermuteStart(
     const Shape& infeed_shape, HloInstruction* token_operand,
     absl::string_view config) {
   return std::make_unique<HloInfeedInstruction>(infeed_shape, token_operand,
-                                                config);
+                                                std::string(config));
 }
 
 /* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateOutfeed(
@@ -2067,6 +2221,13 @@ HloInstruction::CreateCollectivePermuteStart(
     const Shape& shape, HloInstruction* operand,
     absl::Span<const int64_t> dimensions) {
   return std::make_unique<HloReverseInstruction>(shape, operand, dimensions);
+}
+
+/* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateShuffle(
+    const Shape& shape, HloInstruction* operand,
+    absl::Span<const int64_t> dimensions, const ShuffleMode& mode) {
+  return std::make_unique<HloShuffleInstruction>(shape, operand, dimensions,
+                                                 mode);
 }
 
 /* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateAfterAll(
@@ -2240,9 +2401,10 @@ HloInstruction::CreateStochasticConvert(const Shape& shape,
     return CreateReduce(shape, tuple_of_instructions, init_values[0],
                         dimensions_to_reduce, reduce_computation);
   }
+  const int tuple_size = tuple_of_instructions->shape().tuple_shapes().size();
   absl::InlinedVector<HloInstruction*, 4> inputs;
-  for (int idx = 0; idx < tuple_of_instructions->shape().tuple_shapes().size();
-       idx++) {
+  inputs.reserve(tuple_size);
+  for (int idx = 0; idx < tuple_size; ++idx) {
     std::unique_ptr<HloInstruction> gte =
         HloInstruction::CreateGetTupleElement(tuple_of_instructions, idx);
     inputs.push_back(
@@ -2361,7 +2523,7 @@ HloInstruction::CreateBroadcastSequence(
   // Do explicit broadcast for degenerate broadcast.
   std::vector<int64_t> broadcast_dimensions;
   std::vector<int64_t> reshaped_dimensions;
-  for (int i = 0; i < operand->shape().dimensions().size(); i++) {
+  for (int i = 0; i < operand->shape().dimensions().size(); ++i) {
     if (operand->shape().dimensions(i) == output_shape.dimensions(i)) {
       broadcast_dimensions.push_back(i);
       reshaped_dimensions.push_back(operand->shape().dimensions(i));
@@ -2524,6 +2686,7 @@ bool HloInstruction::HasSideEffectNoRecurse() const {
     case HloOpcode::kAllGather:
     case HloOpcode::kAllReduce:
     case HloOpcode::kReduceScatter:
+    case HloOpcode::kCollectiveReduce:
       if (Cast<HloCollectiveInstruction>(this)->constrain_layout()) {
         return true;
       }
@@ -2547,12 +2710,10 @@ bool HloInstruction::HasSideEffect() const {
     return true;
   }
   // Check if any of the called computations has a side effect.
-  for (const auto& computation : called_computations()) {
-    if (computation->HasSideEffect()) {
-      return true;
-    }
-  }
-  return false;
+  return absl::c_any_of(called_computations(),
+                        [](const HloComputation* computation) {
+                          return computation->HasSideEffect();
+                        });
 }
 
 /* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateCall(
@@ -2569,8 +2730,8 @@ bool HloInstruction::HasSideEffect() const {
 /* static */ std::unique_ptr<HloInstruction>
 HloInstruction::CreateCompositeCall(const Shape& shape,
                                     HloInstruction* decomposition_root,
-                                    absl::string_view name,
-                                    absl::string_view attributes,
+                                    const std::string& name,
+                                    const std::string& attributes,
                                     int64_t version) {
   return std::make_unique<HloCallInstruction>(shape, decomposition_root, name,
                                               attributes, version);
@@ -2580,8 +2741,8 @@ HloInstruction::CreateCompositeCall(const Shape& shape,
 HloInstruction::CreateCompositeCall(const Shape& shape,
                                     absl::Span<HloInstruction* const> operands,
                                     HloComputation* decomposition,
-                                    absl::string_view name,
-                                    absl::string_view attributes,
+                                    const std::string& name,
+                                    const std::string& attributes,
                                     int64_t version) {
   return std::make_unique<HloCallInstruction>(shape, operands, decomposition,
                                               name, attributes, version);
@@ -2638,7 +2799,7 @@ HloInstruction::CreateCompositeCall(const Shape& shape,
     absl::Span<HloInstruction* const> elements) {
   std::vector<const Shape*> element_shapes;
   element_shapes.reserve(elements.size());
-  for (auto element : elements) {
+  for (const HloInstruction* element : elements) {
     element_shapes.push_back(&element->shape());
   }
   Shape tuple_shape = ShapeUtil::MakeTupleShapeWithPtrs(element_shapes);
@@ -2679,15 +2840,6 @@ HloInstruction::CreateCompositeCall(const Shape& shape,
   return std::make_unique<HloScatterInstruction>(
       shape, args, update_computation, scatter_dim_numbers, indices_are_sorted,
       unique_indices);
-}
-
-/* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateDomain(
-    const Shape& shape, HloInstruction* operand,
-    std::unique_ptr<DomainMetadata> operand_side_metadata,
-    std::unique_ptr<DomainMetadata> user_side_metadata) {
-  return std::make_unique<HloDomainInstruction>(
-      shape, operand, std::move(operand_side_metadata),
-      std::move(user_side_metadata));
 }
 
 /* static */ bool HloInstruction::IsThreadIncluded(
@@ -2738,7 +2890,7 @@ std::unique_ptr<HloInstruction> HloInstruction::CloneWithNewOperands(
 
 std::unique_ptr<HloInstruction> HloInstruction::CloneWithNewOperands(
     const Shape& shape, absl::Span<HloInstruction* const> new_operands,
-    const std::string& suffix, HloCloneContext* context) const {
+    absl::string_view suffix, HloCloneContext* context) const {
   VLOG(3) << "CloneWithNewOperands:\n  " << ToString();
   VLOG(3) << "  new operands:";
   for (const HloInstruction* new_operand : new_operands) {
@@ -2766,6 +2918,7 @@ std::unique_ptr<HloInstruction> HloInstruction::CloneWithNewOperands(
     case HloOpcode::kRecv:
     case HloOpcode::kRecvDone:
     case HloOpcode::kReverse:
+    case HloOpcode::kShuffle:
     case HloOpcode::kConcatenate:
     case HloOpcode::kReduce:
     case HloOpcode::kTranspose:
@@ -2786,6 +2939,7 @@ std::unique_ptr<HloInstruction> HloInstruction::CloneWithNewOperands(
     case HloOpcode::kAllGatherStart:
     case HloOpcode::kAllReduce:
     case HloOpcode::kReduceScatter:
+    case HloOpcode::kCollectiveReduce:
     case HloOpcode::kAllReduceStart:
     case HloOpcode::kAllToAll:
     case HloOpcode::kRaggedAllToAll:
@@ -2806,9 +2960,9 @@ std::unique_ptr<HloInstruction> HloInstruction::CloneWithNewOperands(
     case HloOpcode::kScatter:
     case HloOpcode::kIota:
     case HloOpcode::kDot:
+    case HloOpcode::kDotGeneral:
     case HloOpcode::kRaggedDot:
     case HloOpcode::kScaledDot:
-    case HloOpcode::kDomain:
     case HloOpcode::kGetDimensionSize:
     case HloOpcode::kSetDimensionSize:
     case HloOpcode::kTriangularSolve:
@@ -2838,12 +2992,14 @@ std::unique_ptr<HloInstruction> HloInstruction::CloneWithNewOperands(
     case HloOpcode::kCosh:
     case HloOpcode::kErf:
     case HloOpcode::kExp:
+    case HloOpcode::kExp2:
     case HloOpcode::kExpm1:
     case HloOpcode::kImag:
     case HloOpcode::kIsFinite:
     case HloOpcode::kFloor:
     case HloOpcode::kLog:
     case HloOpcode::kLog1p:
+    case HloOpcode::kLog2:
     case HloOpcode::kNot:
     case HloOpcode::kNegate:
     case HloOpcode::kPopulationCount:
@@ -2883,6 +3039,7 @@ std::unique_ptr<HloInstruction> HloInstruction::CloneWithNewOperands(
       break;
     // Ternary ops.
     case HloOpcode::kClamp:
+    case HloOpcode::kFma:
     case HloOpcode::kSelect:
       CHECK_EQ(new_operands.size(), 3);
       clone = CreateTernary(shape, opcode_, new_operands[0], new_operands[1],
@@ -2891,6 +3048,7 @@ std::unique_ptr<HloInstruction> HloInstruction::CloneWithNewOperands(
     // Other supported ops.
     case HloOpcode::kCall:
       clone = CreateCall(shape, new_operands, to_apply());
+      clone->set_is_composite(is_composite());
       break;
     case HloOpcode::kConvert:
       CHECK_EQ(new_operands.size(), 1);
@@ -2971,33 +3129,42 @@ std::unique_ptr<HloInstruction> HloInstruction::CloneWithNewOperands(
 }
 
 void HloInstruction::DetachFromOperandsAndUsers() {
+  DetachFromOperandsAndUsersOutside(/*computation=*/nullptr);
+}
+
+void HloInstruction::DetachFromOperandsAndUsersOutside(
+    const HloComputation* computation) {
   if (cleaned_up_) {
     return;
   }
+  DCHECK(computation == nullptr || computation == parent());
   cleaned_up_ = true;
   // Detach from operands. An instruction may be repeated as an operand. To
   // avoid calling RemoveUser twice on the same operand, check before remove.
-  for (int64_t operand_num = 0; operand_num < operand_count(); ++operand_num) {
-    HloInstruction* operand = operands_[operand_num];
-    if (operand == nullptr) {
+  for (HloInstruction*& operand : operands_) {
+    if (operand == nullptr ||
+        (computation != nullptr && operand->parent() == computation)) {
       continue;
     }
     operand->users_.MaybeRemoveUser(this);
-    operands_[operand_num] = nullptr;
+    operand = nullptr;
   }
 
   // Update users. Set `nullptr` to the corresponding operand slot for users.
-  for (auto& user : this->users()) {
-    for (int i = 0; i < user->operand_count(); ++i) {
-      if (user->operands_[i] == this) {
-        user->operands_[i] = nullptr;
+  for (HloInstruction* user : users()) {
+    if (computation != nullptr && user->parent() == computation) {
+      continue;
+    }
+    for (HloInstruction*& operand : user->operands_) {
+      if (operand == this) {
+        operand = nullptr;
       }
     }
   }
 }
 
 std::unique_ptr<HloInstruction> HloInstruction::CloneWithNewShape(
-    const Shape& shape, const std::string& suffix,
+    const Shape& shape, absl::string_view suffix,
     HloCloneContext* context) const {
   std::unique_ptr<HloInstruction> clone =
       CloneWithNewOperands(shape, operands_, context);
@@ -3010,7 +3177,7 @@ std::unique_ptr<HloInstruction> HloInstruction::CloneWithNewShape(
 }
 
 std::unique_ptr<HloInstruction> HloInstruction::Clone(
-    const std::string& suffix, HloCloneContext* context) const {
+    absl::string_view suffix, HloCloneContext* context) const {
   std::unique_ptr<HloInstruction> clone =
       CloneWithNewShape(shape(), suffix, context);
   return clone;
@@ -3049,10 +3216,9 @@ HloInstruction* HloInstruction::mutable_operand(int64_t i) {
 }
 
 int64_t HloInstruction::operand_index(const HloInstruction* target) const {
-  for (int64_t i = 0; i < operand_count(); ++i) {
-    if (target == operand(i)) {
-      return i;
-    }
+  auto it = absl::c_find(operands_, target);
+  if (it != operands_.end()) {
+    return it - operands_.begin();
   }
   LOG(FATAL) << "target was not an operand: " << target->ToString();
 }
@@ -3147,11 +3313,11 @@ absl::Status HloInstruction::RemoveControlDependencyTo(
 
 absl::Status HloInstruction::DropAllControlDeps() {
   if (has_rare()) {
-    for (auto* ctrl_succ : rare()->control_successors) {
+    for (HloInstruction* ctrl_succ : rare()->control_successors) {
       EraseElementFromVector(&ctrl_succ->mutable_rare()->control_predecessors,
                              this);
     }
-    for (auto* ctrl_pred : rare()->control_predecessors) {
+    for (HloInstruction* ctrl_pred : rare()->control_predecessors) {
       EraseElementFromVector(&ctrl_pred->mutable_rare()->control_successors,
                              this);
     }
@@ -3187,10 +3353,10 @@ bool HloInstruction::HasSuccessorControlDependencies() const {
 
 absl::Status HloInstruction::CopyAllControlDepsTo(HloInstruction* start,
                                                   HloInstruction* end) const {
-  for (auto* ctrl_pred : control_predecessors()) {
+  for (HloInstruction* ctrl_pred : control_predecessors()) {
     ABSL_RETURN_IF_ERROR(ctrl_pred->AddControlDependencyTo(start));
   }
-  for (auto* ctrl_succ : control_successors()) {
+  for (HloInstruction* ctrl_succ : control_successors()) {
     ABSL_RETURN_IF_ERROR(end->AddControlDependencyTo(ctrl_succ));
   }
   return absl::OkStatus();
@@ -3262,7 +3428,7 @@ bool HloInstruction::IdenticalInternal(
   }
 
   if (ignore_channel_id_values) {
-    if (auto channel_inst = DynCast<HloChannelInstruction>(this)) {
+    if (const auto* channel_inst = DynCast<HloChannelInstruction>(this)) {
       return channel_inst->IdenticalSlowPathIgnoringChannelIdValues(
           other, eq_computations);
     }
@@ -3271,10 +3437,8 @@ bool HloInstruction::IdenticalInternal(
 }
 
 void HloInstruction::AppendOperand(HloInstruction* operand) {
-  if (operand->parent() != nullptr) {
-    DCHECK(!operand->parent()->IsMarkedAsDead(operand))
-        << "Operand " << operand->name() << " is already marked dead";
-  }
+  DCHECK(!operand->IsMarkedAsDead())
+      << "Operand " << operand->name() << " is already marked dead";
   operands_.push_back(operand);
   operand->AddUser(this);
 }
@@ -3310,13 +3474,22 @@ void HloInstruction::RemoveOperandsAtAscendingIndices(
   operands_.resize(operands_.size() - removed_count);
 }
 
+bool HloInstruction::equal_result_accuracy(const HloInstruction* other) const {
+  return result_accuracy().has_tolerance() ==
+             other->result_accuracy().has_tolerance() &&
+         result_accuracy().tolerance().atol() ==
+             other->result_accuracy().tolerance().atol() &&
+         result_accuracy().tolerance().rtol() ==
+             other->result_accuracy().tolerance().rtol() &&
+         result_accuracy().tolerance().ulps() ==
+             other->result_accuracy().tolerance().ulps() &&
+         result_accuracy().mode() == other->result_accuracy().mode();
+}
+
 bool HloInstruction::HasConstantOperand() const {
-  for (const HloInstruction* operand : operands_) {
-    if (operand->IsConstant()) {
-      return true;
-    }
-  }
-  return false;
+  return absl::c_any_of(operands_, [](const HloInstruction* operand) {
+    return operand->IsConstant();
+  });
 }
 
 bool HloInstruction::IdenticalSlowPath(
@@ -3354,12 +3527,15 @@ bool HloInstruction::IdenticalSlowPath(
     case HloOpcode::kDynamicUpdateSlice:
     case HloOpcode::kErf:
     case HloOpcode::kExp:
+    case HloOpcode::kExp2:
     case HloOpcode::kExpm1:
     case HloOpcode::kFloor:
+    case HloOpcode::kFma:
     case HloOpcode::kImag:
     case HloOpcode::kIsFinite:
     case HloOpcode::kLog:
     case HloOpcode::kLog1p:
+    case HloOpcode::kLog2:
     case HloOpcode::kAnd:
     case HloOpcode::kNot:
     case HloOpcode::kOr:
@@ -3396,12 +3572,9 @@ bool HloInstruction::IdenticalSlowPath(
     case HloOpcode::kTan:
     case HloOpcode::kTanh:
     case HloOpcode::kTuple:
-      return true;
-
-    // This opcode has complex or special behavior so just return false.
     case HloOpcode::kAfterAll:
     case HloOpcode::kAddDependency:
-      return false;
+      return true;
 
     // Remaining instructions with special values.
     case HloOpcode::kCall:
@@ -3456,6 +3629,7 @@ bool HloInstruction::IdenticalSlowPath(
     case HloOpcode::kAllGatherStart:
     case HloOpcode::kAllReduce:
     case HloOpcode::kReduceScatter:
+    case HloOpcode::kCollectiveReduce:
     case HloOpcode::kAllReduceStart:
     case HloOpcode::kAllToAll:
     case HloOpcode::kCollectiveBroadcast:
@@ -3470,15 +3644,16 @@ bool HloInstruction::IdenticalSlowPath(
     case HloOpcode::kGather:
     case HloOpcode::kScatter:
     case HloOpcode::kDot:
+    case HloOpcode::kDotGeneral:
     case HloOpcode::kRaggedDot:
     case HloOpcode::kScaledDot:
-    case HloOpcode::kDomain:
     case HloOpcode::kGetDimensionSize:
     case HloOpcode::kRaggedAllToAll:
     case HloOpcode::kSetDimensionSize:
     case HloOpcode::kTriangularSolve:
     case HloOpcode::kCholesky:
     case HloOpcode::kTopK:
+    case HloOpcode::kShuffle:
       LOG(FATAL) << "Base class impl called for opcode with subclass: "
                  << opcode();
   }
@@ -3502,19 +3677,13 @@ absl::Status HloInstruction::ReplaceUseWithDifferentShape(
 
   RemoveUser(user);
 
-  TF_RET_CHECK(absl::c_count(user->operands_, this) >= 0);
-  std::replace(user->operands_.begin(), user->operands_.end(), this,
-               new_producer);
+  TF_RET_CHECK(absl::c_count(user->operands_, this) > 0);
+  absl::c_replace(user->operands_, this, new_producer);
   new_producer->AddUser(user);
   // Custom fusions may not be able to handle deduplicated operands.
   if (user->opcode() == HloOpcode::kFusion) {
     ABSL_RETURN_IF_ERROR(
         Cast<HloFusionInstruction>(user)->DeduplicateFusionOperands());
-  }
-  // Update the async chain if the new producer is an async instruction.
-  if (HloAsyncInstruction* async_op =
-          DynCast<HloAsyncInstruction>(new_producer)) {
-    async_op->UpdateAsyncChain();
   }
   return absl::OkStatus();
 }
@@ -3544,17 +3713,12 @@ absl::Status HloInstruction::ReplaceUseWithDifferentShape(
       << " to be equal to " << ToString();
   user->operands_[operand_number] = new_producer;
   new_producer->AddUser(user);
-  // Update the async chain if the new producer is an async instruction.
-  if (HloAsyncInstruction* async_op =
-          DynCast<HloAsyncInstruction>(new_producer)) {
-    async_op->UpdateAsyncChain();
-  }
   return absl::OkStatus();
 }
 
 absl::Status HloInstruction::ReplaceOperandWith(int64_t operand_num,
                                                 HloInstruction* new_operand) {
-  auto old_operand = operand(operand_num);
+  const HloInstruction* old_operand = operand(operand_num);
   TF_RET_CHECK(ShapeUtil::CompatibleIgnoringFpPrecision(old_operand->shape(),
                                                         new_operand->shape()))
       << old_operand->shape() << " is not compatible with "
@@ -3580,11 +3744,6 @@ absl::Status HloInstruction::ReplaceOperandWithDifferentShape(
     old_operand->RemoveUser(this);
   }
   new_operand->AddUser(this);
-  // Update the async chain if the new operand is an async instruction.
-  if (HloAsyncInstruction* async_op =
-          DynCast<HloAsyncInstruction>(new_operand)) {
-    async_op->UpdateAsyncChain();
-  }
   return absl::OkStatus();
 }
 
@@ -3602,6 +3761,7 @@ absl::Status HloInstruction::Defuse() {
   // A map from fused instruction to its defused clone.
   absl::flat_hash_map<const HloInstruction*, HloInstruction*>
       defused_instructions;
+  defused_instructions.reserve(fused_computation->instruction_count());
   // Initialize map to contain the fusion instruction parameters mapping
   // to the operands of the fusion instruction.
   for (int64_t i = 0; i < operand_count(); ++i) {
@@ -3613,23 +3773,51 @@ absl::Status HloInstruction::Defuse() {
   // computation as the fusion instruction itself.
   // TODO(b/68227302): Moving instruction to new computation rather than
   // cloning and deleting.
+  HloInstruction* first_defused = nullptr;
+  InstructionVector new_operands;
   for (HloInstruction* fused_instruction :
        fused_computation->MakeInstructionPostOrder()) {
     if (fused_instruction->opcode() == HloOpcode::kParameter) {
       continue;
     }
-    std::vector<HloInstruction*> new_operands;
+    new_operands.clear();
     for (HloInstruction* operand : fused_instruction->operands()) {
       new_operands.push_back(defused_instructions.at(operand));
     }
     HloInstruction* defused_instruction =
         parent()->AddInstruction(fused_instruction->CloneWithNewOperands(
             fused_instruction->shape(), new_operands));
+    if (first_defused == nullptr) {
+      first_defused = defused_instruction;
+    }
     defused_instructions[fused_instruction] = defused_instruction;
   }
 
-  ABSL_RETURN_IF_ERROR(
-      ReplaceAllUsesWith(defused_instructions.at(fused_expression_root())));
+  HloInstruction* defused_root =
+      defused_instructions.at(fused_expression_root());
+  ABSL_RETURN_IF_ERROR(ReplaceAllUsesWith(defused_root));
+  if (HasControlDependencies()) {
+    if (first_defused != nullptr) {
+      // Preserve ordering: control predecessors run before every defused
+      // instruction, and control successors run after the defused root.
+      for (HloInstruction* predecessor : control_predecessors()) {
+        for (HloInstruction* fused_instruction :
+             fused_computation->instructions()) {
+          if (fused_instruction->opcode() == HloOpcode::kParameter) {
+            continue;
+          }
+          ABSL_RETURN_IF_ERROR(predecessor->AddControlDependencyTo(
+              defused_instructions.at(fused_instruction)));
+        }
+      }
+      for (HloInstruction* successor : control_successors()) {
+        ABSL_RETURN_IF_ERROR(defused_root->AddControlDependencyTo(successor));
+      }
+      ABSL_RETURN_IF_ERROR(DropAllControlDeps());
+    } else {
+      ABSL_RETURN_IF_ERROR(SafelyDropAllControlDependencies());
+    }
+  }
 
   HloModule* module = GetModule();
   ABSL_RETURN_IF_ERROR(parent()->RemoveInstruction(this));
@@ -3641,10 +3829,9 @@ absl::StatusOr<HloInstruction*> HloInstruction::UnfuseInstruction(
   CHECK_EQ(opcode(), HloOpcode::kFusion);
 
   std::vector<HloInstruction*> new_operands;
+  new_operands.reserve(instruction->operand_count());
   // Gather the operands that need to be extracted from the fusion.
-  for (int64_t operand_num = 0; operand_num < instruction->operand_count();
-       ++operand_num) {
-    HloInstruction* operand = instruction->mutable_operand(operand_num);
+  for (const HloInstruction* operand : instruction->operands()) {
     if (operand->opcode() == HloOpcode::kParameter) {
       // If the operand is a parameter of the fusion, we need to extract it.
       HloInstruction* extracted_operand =
@@ -3695,13 +3882,17 @@ absl::Status HloInstruction::ReplaceUsesWith(
 
 absl::Status HloInstruction::ReplaceAllUsesWithDifferentShape(
     absl::Span<HloInstruction* const> users, HloInstruction* new_producer) {
-  // Make a copy since users span might get mutated during the loop
-  std::vector<HloInstruction*> users_vector(users.begin(), users.end());
+  // Make a copy since users span might get mutated during the loop. An inline
+  // capacity of 4 fits in a single 64-byte cache line (40 bytes on 64-bit
+  // platforms) and covers typical HLO instruction fanout (1-4 users) without
+  // heap allocation.
+  absl::InlinedVector<HloInstruction*, 4> users_vector(users.begin(),
+                                                       users.end());
   for (HloInstruction* user : users_vector) {
     ABSL_RETURN_IF_ERROR(ReplaceUseWithDifferentShape(user, new_producer));
   }
 
-  if (parent_ && parent_->root_instruction() == this) {
+  if (parent_ != nullptr && parent_->root_instruction() == this) {
     parent_->set_root_instruction(new_producer,
                                   /*accept_different_shape=*/true);
   }
@@ -3725,9 +3916,7 @@ absl::Status HloInstruction::ReplaceAllUsesWith(HloInstruction* new_producer,
 absl::Status HloInstruction::ReplaceAllUsesWithDifferentShape(
     HloInstruction* new_producer) {
   bool new_producer_is_user = false;
-  // Make a copy since users span might get mutated during the loop
-  std::vector<HloInstruction*> users_vector(users().begin(), users().end());
-  for (HloInstruction* user : users_vector) {
+  for (HloInstruction* user : users()) {
     if (user == new_producer) {
       // It's possible that new_producer is a user of this instruction as might
       // be the case when replacing an instruction with a kCopy of itself. In
@@ -3735,8 +3924,7 @@ absl::Status HloInstruction::ReplaceAllUsesWithDifferentShape(
       // graph. new_producer remains the only user of this instruction.
       new_producer_is_user = true;
     } else {
-      std::replace(user->operands_.begin(), user->operands_.end(), this,
-                   new_producer);
+      absl::c_replace(user->operands_, this, new_producer);
       new_producer->AddUser(user);
       if (user->opcode() == HloOpcode::kFusion) {
         ABSL_RETURN_IF_ERROR(
@@ -3748,18 +3936,13 @@ absl::Status HloInstruction::ReplaceAllUsesWithDifferentShape(
   if (new_producer_is_user) {
     AddUser(new_producer);
   }
-  if (parent_ && parent_->root_instruction() == this) {
+  if (parent_ != nullptr && parent_->root_instruction() == this) {
     parent_->set_root_instruction(new_producer,
                                   /*accept_different_shape=*/true);
   }
   // Copy the original value recovery table from this instruction to the new
   // producer instruction if their shapes are compatible.
   new_producer->CopyOriginalValue(/*instruction=*/this);
-  // Update the async chain if the new producer is an async instruction.
-  if (HloAsyncInstruction* async_op =
-          DynCast<HloAsyncInstruction>(new_producer)) {
-    async_op->UpdateAsyncChain();
-  }
 
   return absl::OkStatus();
 }
@@ -3799,6 +3982,7 @@ bool HloInstruction::has_to_apply() const {
     case HloOpcode::kMap:
     case HloOpcode::kReduce:
     case HloOpcode::kReduceScatter:
+    case HloOpcode::kCollectiveReduce:
     case HloOpcode::kReduceWindow:
     case HloOpcode::kScatter:
     case HloOpcode::kSort:
@@ -3870,7 +4054,7 @@ HloComputation* HloInstruction::branch_computation(int32_t b) const {
 int32_t HloInstruction::branch_index(HloComputation* computation) const {
   CHECK_EQ(HloOpcode::kConditional, opcode_);
   CHECK_NE(computation, nullptr);
-  for (int32_t idx = 0; idx < branch_count(); idx++) {
+  for (int32_t idx = 0; idx < branch_count(); ++idx) {
     if (branch_computation(idx) == computation) {
       return idx;
     }
@@ -3897,7 +4081,7 @@ absl::string_view PrintName(absl::string_view name, bool print_ids) {
   if (print_ids) {
     return name;
   }
-  auto dot_position = name.find_first_of('.');
+  size_t dot_position = name.find_first_of('.');
   return name.substr(0, dot_position);
 }
 
@@ -3931,8 +4115,8 @@ std::string PrintCycle(const HloInstruction* child, DFSStack* dfs_stack,
   while (!dfs.empty() && result.empty()) {
     bool found_next_instr = false;
     auto process_users_or_successors =
-        [&](const std::vector<HloInstruction*>& users_or_successors) {
-          for (const auto& user : users_or_successors) {
+        [&](absl::Span<HloInstruction* const> users_or_successors) {
+          for (const HloInstruction* user : users_or_successors) {
             if (user == child) {
               dfs.push_back(child);
               result = "\n\nDirected cycle:\n  " +
@@ -3943,10 +4127,9 @@ std::string PrintCycle(const HloInstruction* child, DFSStack* dfs_stack,
                            });
               return;
             }
-            if (!subgraph.contains(user) || visited.contains(user)) {
+            if (!subgraph.contains(user) || !visited.insert(user).second) {
               continue;
             }
-            visited.insert(user);
             dfs.push_back(user);
             found_next_instr = true;
           }
@@ -4004,12 +4187,14 @@ bool HloInstruction::IsOpElementwise(HloOpcode opcode) {
     case HloOpcode::kCosh:
     case HloOpcode::kErf:
     case HloOpcode::kExp:
+    case HloOpcode::kExp2:
     case HloOpcode::kExpm1:
     case HloOpcode::kFloor:
     case HloOpcode::kImag:
     case HloOpcode::kIsFinite:
     case HloOpcode::kLog:
     case HloOpcode::kLog1p:
+    case HloOpcode::kLog2:
     case HloOpcode::kNot:
     case HloOpcode::kNegate:
     case HloOpcode::kPopulationCount:
@@ -4051,6 +4236,7 @@ bool HloInstruction::IsOpElementwise(HloOpcode opcode) {
     // Ternary elementwise operations.
     case HloOpcode::kSelect:
     case HloOpcode::kClamp:
+    case HloOpcode::kFma:
       return true;
 
     default:
@@ -4078,10 +4264,20 @@ bool HloInstruction::IsCrossModuleAllReduce() const {
     return channel_id().has_value();
   }
   if (opcode() == HloOpcode::kAllReduceDone) {
-    CHECK_EQ(operand_count(), 1);
-    const HloInstruction* operand = this->operand(0);
-    CHECK_EQ(operand->opcode(), HloOpcode::kAllReduceStart);
-    return operand->channel_id().has_value();
+    if (operand_count() > 0 && operand(0) != nullptr) {
+      const HloInstruction* start = operand(0);
+      while (start != nullptr &&
+             start->opcode() != HloOpcode::kAllReduceStart) {
+        if (start->operand_count() == 0 || start->operand(0) == nullptr) {
+          return false;
+        }
+        start = start->operand(0);
+      }
+      if (start != nullptr && start->opcode() == HloOpcode::kAllReduceStart) {
+        return start->channel_id().has_value();
+      }
+    }
+    return false;
   }
   return false;
 }
@@ -4092,10 +4288,20 @@ bool HloInstruction::IsCrossReplicaAllReduce() const {
     return channel_id() == std::nullopt;
   }
   if (opcode() == HloOpcode::kAllReduceDone) {
-    CHECK_EQ(operand_count(), 1);
-    const HloInstruction* operand = this->operand(0);
-    CHECK_EQ(operand->opcode(), HloOpcode::kAllReduceStart);
-    return operand->channel_id() == std::nullopt;
+    if (operand_count() > 0 && operand(0) != nullptr) {
+      const HloInstruction* start = operand(0);
+      while (start != nullptr &&
+             start->opcode() != HloOpcode::kAllReduceStart) {
+        if (start->operand_count() == 0 || start->operand(0) == nullptr) {
+          return false;
+        }
+        start = start->operand(0);
+      }
+      if (start != nullptr && start->opcode() == HloOpcode::kAllReduceStart) {
+        return start->channel_id() == std::nullopt;
+      }
+    }
+    return false;
   }
   return false;
 }
@@ -4129,7 +4335,7 @@ void HloInstruction::PrintWithCanonicalNameMap(
 
   // Print opcode, operand(s).
   if (options.syntax_sugar_async_ops() && HloOpcodeIsAsync(opcode()) &&
-      (async_wrapped_computation() &&
+      (async_wrapped_computation() != nullptr &&
        async_wrapped_computation()->CanExpandIntoSingleInstruction())) {
     absl::string_view suffix = [&]() {
       switch (opcode()) {
@@ -4160,7 +4366,7 @@ void HloInstruction::PrintWithCanonicalNameMap(
   });
   PrintExtraAttributes(attr_printer, options);
 
-  if (options.print_original_value() && original_value_) {
+  if (options.print_original_value() && original_value_ != nullptr) {
     printer->Append(", origin={");
     printer->Append(original_value()->ToString());
     printer->Append("}");
@@ -4172,6 +4378,8 @@ void HloInstruction::PrintWithCanonicalNameMap(
         !metadata_->source_file().empty() ||
         !metadata_->scheduling_name().empty() ||
         metadata_->stack_frame_id() != 0 ||
+        metadata_->scheduler_cost_us() != 0 ||
+        !metadata_->scheduler_cost_source().empty() ||
         metadata_->has_metadata_payload()))) {
     printer->Append(", metadata={");
     if (options.print_inline_stack_frames() &&
@@ -4365,6 +4573,7 @@ void HloInstruction::PrintExtraAttributes(
                opcode() == HloOpcode::kReduce ||
                opcode() == HloOpcode::kAllReduce ||
                opcode() == HloOpcode::kReduceScatter ||
+               opcode() == HloOpcode::kCollectiveReduce ||
                opcode() == HloOpcode::kAllReduceStart ||
                opcode() == HloOpcode::kScatter ||
                opcode() == HloOpcode::kSort || opcode() == HloOpcode::kScan) {
@@ -4392,7 +4601,7 @@ void HloInstruction::PrintExtraAttributes(
     } else if (HloOpcodeIsAsync(opcode())) {
       if (opcode() == HloOpcode::kAsyncStart &&
           (!options.syntax_sugar_async_ops() ||
-           (async_wrapped_computation() &&
+           (async_wrapped_computation() != nullptr &&
             !async_wrapped_computation()->CanExpandIntoSingleInstruction()))) {
         printer.Next([this, &options](Printer* printer) {
           printer->Append("calls=");
@@ -4465,6 +4674,7 @@ void HloInstruction::PrintExtraAttributes(
       case HloOpcode::kReduce:
       case HloOpcode::kAllReduce:
       case HloOpcode::kAllReduceStart:
+      case HloOpcode::kCollectiveReduce:
       case HloOpcode::kScatter:
       case HloOpcode::kSort:
         if (!called_computations().empty()) {
@@ -4491,6 +4701,9 @@ void HloInstruction::PrintExtraAttributes(
           });
         }
         break;
+      case HloOpcode::kAsyncUpdate:
+      case HloOpcode::kAsyncDone:
+        break;
       default:
         if (!called_computations().empty()) {
           printer.Next([this, &new_options](Printer* printer) {
@@ -4512,8 +4725,7 @@ void HloInstruction::PrintExtraAttributes(
       sharding().Print(printer, options.print_metadata());
     });
   }
-  if (options.print_frontend_attributes() &&
-      !frontend_attributes().map().empty()) {
+  if (options.print_frontend_attributes() && has_frontend_attributes()) {
     printer.Next([this](Printer* printer) {
       AppendCat(printer, "frontend_attributes=",
                 FrontendAttributesToString(frontend_attributes()));
@@ -4619,6 +4831,8 @@ void HloInstruction::ToProto(HloInstructionProto* proto) const {
   proto->set_name(name_);
   *proto->mutable_opcode() = std::string(HloOpcodeString(opcode_));
   shape().ToProto(*proto->mutable_shape());
+  proto->mutable_operand_ids()->Reserve(proto->operand_ids_size() +
+                                        operands_.size());
   for (const HloInstruction* operand : operands_) {
     proto->add_operand_ids(operand->unique_id());
   }
@@ -4645,7 +4859,7 @@ void HloInstruction::ToProto(HloInstructionProto* proto) const {
 
   *proto->mutable_statistics_viz() = statistics_viz();
 
-  if (original_value_) {
+  if (original_value_ != nullptr) {
     *proto->mutable_original_value() = original_value_->ToProto();
   }
 
@@ -4657,7 +4871,9 @@ void HloInstruction::ToProto(HloInstructionProto* proto) const {
 void HloInstruction::ToProto(HloInstructionProto* proto,
                              HloProtoOptions options) const {
   ToProto(proto);
-  if (options.deduplicate_backend_config && !backend_config_->empty()) {
+  if (options.deduplicate_backend_config && !backend_config_->empty() &&
+      backend_config_->GetRawString().size() >=
+          options.min_backend_config_size) {
     if (options.payload_deduplicator == nullptr) {
       LOG_FIRST_N(WARNING, 1)
           << "Backend config deduplication requested without a payload "
@@ -4718,6 +4934,37 @@ bool HloInstruction::IsCustomCall(
          absl::c_linear_search(targets, custom_call_target());
 }
 
+bool HloInstruction::IsAllowedAsyncIntermediaryCustomCall() const {
+  static constexpr absl::string_view kMetadataTargets[] = {
+      "Sharding",
+      "LocalToGlobalShape",
+      "GlobalToLocalShape",
+      "xla.sdy.LocalToGlobalShape",
+      "xla.sdy.GlobalToLocalShape",
+      "xla.sdy.FuncResultSharding",
+  };
+  return IsCustomCall(kMetadataTargets);
+}
+
+bool HloInstruction::IsAllowedAsyncIntermediary() const {
+  switch (opcode()) {
+    case HloOpcode::kTuple:
+    case HloOpcode::kGetTupleElement:
+    case HloOpcode::kOptimizationBarrier:
+    case HloOpcode::kCopy:
+    case HloOpcode::kParameter:
+    case HloOpcode::kWhile: {
+      return true;
+    }
+    case HloOpcode::kCustomCall: {
+      return IsAllowedAsyncIntermediaryCustomCall();
+    }
+    default: {
+      return false;
+    }
+  }
+}
+
 bool HloInstruction::IsInputFusion() const {
   return opcode() == HloOpcode::kFusion && fusion_kind() == FusionKind::kInput;
 }
@@ -4737,7 +4984,6 @@ bool HloInstruction::IsCustomFusion() const {
 bool HloInstruction::IsFusible() const {
   // Some kinds of instructions don't make sense to fuse.
   switch (opcode_) {
-    case HloOpcode::kDomain:
     case HloOpcode::kParameter:
     case HloOpcode::kWhile:
     case HloOpcode::kConditional:
@@ -4854,6 +5100,8 @@ absl::Status HloInstruction::Visit(
         return visitor->HandleMulhi(this);
       case HloOpcode::kDot:
         return visitor->HandleDot(this);
+      case HloOpcode::kDotGeneral:
+        return visitor->HandleDotGeneral(this);
       case HloOpcode::kRaggedDot:
         return visitor->HandleRaggedDot(this);
       case HloOpcode::kScaledDot:
@@ -4886,6 +5134,8 @@ absl::Status HloInstruction::Visit(
         return visitor->HandleAllToAll(this);
       case HloOpcode::kRaggedAllToAll:
         return visitor->HandleRaggedAllToAll(this);
+      case HloOpcode::kCollectiveReduce:
+        return visitor->HandleCollectiveReduce(this);
       case HloOpcode::kCollectiveBroadcast:
         return visitor->HandleCollectiveBroadcast(this);
       case HloOpcode::kCollectivePermute:
@@ -4904,6 +5154,8 @@ absl::Status HloInstruction::Visit(
         return visitor->HandleMap(this);
       case HloOpcode::kClamp:
         return visitor->HandleClamp(this);
+      case HloOpcode::kFma:
+        return visitor->HandleFma(this);
       case HloOpcode::kReduce:
         return visitor->HandleReduce(this);
       case HloOpcode::kScan:
@@ -4916,6 +5168,8 @@ absl::Status HloInstruction::Visit(
         return visitor->HandleNegate(this);
       case HloOpcode::kExp:
         return visitor->HandleExp(this);
+      case HloOpcode::kExp2:
+        return visitor->HandleExp2(this);
       case HloOpcode::kExpm1:
         return visitor->HandleExpm1(this);
       case HloOpcode::kFloor:
@@ -4928,6 +5182,8 @@ absl::Status HloInstruction::Visit(
         return visitor->HandleLog(this);
       case HloOpcode::kLog1p:
         return visitor->HandleLog1p(this);
+      case HloOpcode::kLog2:
+        return visitor->HandleLog2(this);
       case HloOpcode::kTan:
         return visitor->HandleTan(this);
       case HloOpcode::kTanh:
@@ -4970,6 +5226,8 @@ absl::Status HloInstruction::Visit(
         return visitor->HandleTranspose(this);
       case HloOpcode::kReverse:
         return visitor->HandleReverse(this);
+      case HloOpcode::kShuffle:
+        return visitor->HandleShuffle(this);
       case HloOpcode::kReducePrecision:
         return visitor->HandleReducePrecision(this);
       case HloOpcode::kSlice:
@@ -5024,8 +5282,6 @@ absl::Status HloInstruction::Visit(
         return visitor->HandleGather(this);
       case HloOpcode::kScatter:
         return visitor->HandleScatter(this);
-      case HloOpcode::kDomain:
-        return visitor->HandleDomain(this);
       case HloOpcode::kAfterAll:
         return visitor->HandleAfterAll(this);
       case HloOpcode::kAddDependency:
@@ -5079,7 +5335,7 @@ inline bool PushDFSChild(Visitor* visitor, DFSStack* dfs_stack,
       return true;
 
     case Visitor::kNotVisited:
-      dfs_stack->push_back(std::make_pair(id, child));
+      dfs_stack->emplace_back(id, child);
       return true;
   }
 }
@@ -5289,6 +5545,7 @@ static UseKind OperandElementUse(const HloInstruction& instr,
     case HloOpcode::kSlice:
     case HloOpcode::kTranspose:
     case HloOpcode::kGather:
+    case HloOpcode::kShuffle:
       return UseKind::kUse;
     case HloOpcode::kPad:
       // Pad reuses the padding value but not the padded array elements.
@@ -5327,7 +5584,7 @@ static UseKind OperandElementUse(const HloInstruction& instr,
 UseKind FusionReusesParamElements::ComputeInternal(
     int64_t outer_param_num, const HloInstruction& hlo,
     absl::flat_hash_map<const HloInstruction*, UseKind>* cache) {
-  if (auto hlo_param = DynCast<HloParameterInstruction>(&hlo)) {
+  if (const auto* hlo_param = DynCast<HloParameterInstruction>(&hlo)) {
     if (hlo_param->parameter_number() == outer_param_num) {
       return UseKind::kUse;
     }
@@ -5476,6 +5733,15 @@ std::string PrecisionToString(const PrecisionConfig::Precision& precision) {
   return absl::AsciiStrToLower(PrecisionConfig::Precision_Name(precision));
 }
 
+std::string ShuffleModeToString(ShuffleMode::ModeCase shuffle_mode) {
+  switch (shuffle_mode) {
+    case ShuffleMode::kRotate:
+      return "rotate";
+    case ShuffleMode::MODE_NOT_SET:
+      return "invalid";
+  }
+}
+
 template <typename Sink>
 void AbslStringify(Sink& sink, const ResultAccuracy::Tolerance& tolerance) {
   absl::Format(&sink, "tolerance={atol=%v,rtol=%v,ulps=%v}", tolerance.atol(),
@@ -5519,9 +5785,11 @@ bool IsUnaryOpWithResultAccuracy(HloOpcode opcode) {
     opcode == HloOpcode::kCosh ||
     opcode == HloOpcode::kErf ||
     opcode == HloOpcode::kExp ||
+    opcode == HloOpcode::kExp2 ||
     opcode == HloOpcode::kExpm1 ||
     opcode == HloOpcode::kLog ||
     opcode == HloOpcode::kLog1p ||
+    opcode == HloOpcode::kLog2 ||
     opcode == HloOpcode::kLogistic ||
     opcode == HloOpcode::kRsqrt ||
     opcode == HloOpcode::kSin ||
@@ -5594,7 +5862,8 @@ std::string SparsityConfigToString(const SparsityConfig& sparsity_config) {
                      sparsity_config.lhs().block_size());
     result.push_back(StrCat("lhs={sparsity=", sparsity_str,
                             " dimension=", sparsity_config.lhs().dimension(),
-                            " stride=", sparsity_config.lhs().stride(), "}"));
+                            " stride=", sparsity_config.lhs().stride(),
+                            " idx=", sparsity_config.lhs().idx(), "}"));
   }
   if (sparsity_config.has_rhs()) {
     std::string sparsity_str =
@@ -5602,7 +5871,49 @@ std::string SparsityConfigToString(const SparsityConfig& sparsity_config) {
                      sparsity_config.rhs().block_size());
     result.push_back(StrCat("rhs={sparsity=", sparsity_str,
                             " dimension=", sparsity_config.rhs().dimension(),
-                            " stride=", sparsity_config.rhs().stride(), "}"));
+                            " stride=", sparsity_config.rhs().stride(),
+                            " idx=", sparsity_config.rhs().idx(), "}"));
+  }
+  return StrJoin(result, " ");
+}
+
+std::string BlockScalingConfigToString(
+    const BlockScalingConfig& block_scaling_config) {
+  auto format_side =
+      [](absl::string_view name,
+         const BlockScalingConfig::TensorBlockScalingConfig& config) {
+        std::string str = StrCat(name, "={scale_idx=", config.scale_idx());
+        if (config.has_zero_idx()) {
+          StrAppend(&str, " zero_idx=", config.zero_idx());
+        }
+        if (!config.strides().empty()) {
+          StrAppend(&str, " strides=", StrJoin(config.strides(), "x"));
+        }
+        if (!config.steps().empty()) {
+          StrAppend(&str, " steps=", StrJoin(config.steps(), "x"));
+        }
+        if (!config.block_sizes().empty()) {
+          StrAppend(&str, " block_sizes=", StrJoin(config.block_sizes(), "x"));
+        }
+        if (!config.scale_subdimensions().empty()) {
+          StrAppend(
+              &str, " scale_subdimensions={",
+              StrJoin(config.scale_subdimensions(), ",",
+                      [](std::string* out,
+                         const BlockScalingConfig::ScaleSubdimensions& s) {
+                        StrAppend(out, "{", StrJoin(s.dimensions(), ","), "}");
+                      }),
+              "}");
+        }
+        StrAppend(&str, "}");
+        return str;
+      };
+  std::vector<std::string> result;
+  if (block_scaling_config.has_lhs()) {
+    result.push_back(format_side("lhs", block_scaling_config.lhs()));
+  }
+  if (block_scaling_config.has_rhs()) {
+    result.push_back(format_side("rhs", block_scaling_config.rhs()));
   }
   return StrJoin(result, " ");
 }
@@ -5696,6 +6007,16 @@ absl::StatusOr<PrecisionConfig::Precision> StringToPrecision(
                                                   "precision");
 }
 
+absl::StatusOr<ShuffleMode::ModeCase> StringToShuffleMode(
+    absl::string_view mode) {
+  if (mode == "rotate") {
+    return ShuffleMode::ModeCase::kRotate;
+  }
+  return InvalidArgument("Unknown shuffle mode: %s", mode);
+  // return StringToEnum<ShuffleMode::ModeCase>(mode, ShuffleModeToString,
+  //                                            "shuffle mode");
+}
+
 absl::StatusOr<ResultAccuracy::Mode> StringToResultAccuracy(
     absl::string_view name) {
   return StringToEnum<ResultAccuracy::Mode>(name, ResultAccuracyToString,
@@ -5733,8 +6054,8 @@ bool HloPtrComparator::operator()(const HloInstruction* const& lhs,
   if (lhs == nullptr) {
     return true;
   }
-  auto lhs_module = lhs->GetModule();
-  auto rhs_module = rhs->GetModule();
+  const HloModule* lhs_module = lhs->GetModule();
+  const HloModule* rhs_module = rhs->GetModule();
   CHECK((lhs_module == nullptr && rhs_module == nullptr) ||
         (lhs_module != nullptr && rhs_module != nullptr));
   if (lhs_module != nullptr &&
@@ -5762,6 +6083,7 @@ bool HloInstruction::SupportsPrecisionConfig() const {
   switch (opcode_) {
     case HloOpcode::kConvolution:
     case HloOpcode::kDot:
+    case HloOpcode::kDotGeneral:
     // In practice, the precision config value makes no sense for `scaled_dot`
     // because it cannot produce anything better than default.
     case HloOpcode::kScaledDot:
@@ -5780,6 +6102,8 @@ const PrecisionConfig& HloInstruction::precision_config() const {
       return Cast<HloConvolutionInstruction>(this)->precision_config();
     case HloOpcode::kDot:
       return Cast<HloDotInstruction>(this)->precision_config();
+    case HloOpcode::kDotGeneral:
+      return Cast<HloDotGeneralInstruction>(this)->precision_config();
     case HloOpcode::kScaledDot:
       return Cast<HloScaledDotInstruction>(this)->precision_config();
     case HloOpcode::kRaggedDot:
@@ -5798,6 +6122,8 @@ PrecisionConfig* HloInstruction::mutable_precision_config() {
       return Cast<HloConvolutionInstruction>(this)->mutable_precision_config();
     case HloOpcode::kDot:
       return Cast<HloDotInstruction>(this)->mutable_precision_config();
+    case HloOpcode::kDotGeneral:
+      return Cast<HloDotGeneralInstruction>(this)->mutable_precision_config();
     case HloOpcode::kScaledDot:
       return Cast<HloScaledDotInstruction>(this)->mutable_precision_config();
     case HloOpcode::kRaggedDot:
@@ -5810,10 +6136,145 @@ PrecisionConfig* HloInstruction::mutable_precision_config() {
 }
 
 HloModule* HloInstruction::GetModule() const {
-  if (parent_) {
+  if (parent_ != nullptr) {
     return parent_->parent();
   }
   return nullptr;
+}
+
+Shape* HloInstruction::mutable_shape() {
+  DCHECK(shape_ != nullptr) << "Instruction shape must be set";
+  if (shape_is_canonicalized_) {
+    shape_ = std::make_shared<Shape>(*shape_);
+    shape_is_canonicalized_ = false;
+  }
+  return &*shape_;
+}
+
+void HloInstruction::set_sharding(HloSharding sharding) {
+  set_sharding(std::make_shared<HloSharding>(std::move(sharding)));
+}
+
+void HloInstruction::set_sharding(std::shared_ptr<const HloSharding> sharding) {
+  sharding_ = std::move(sharding);
+}
+
+void HloInstruction::SetAndSanitizeName(absl::string_view name) {
+  name_ = NameUniquer::GetSanitizedName(name);
+}
+
+void HloInstruction::clear_backend_config() {
+  backend_config_ = std::make_shared<BackendConfigWrapper>();
+}
+
+absl::Status HloInstruction::set_backend_config(
+    const tsl::protobuf::Message& proto) {
+  backend_config_ = std::make_shared<BackendConfigWrapper>(proto);
+  return absl::OkStatus();
+}
+
+void HloInstruction::set_raw_backend_config_string(std::string config_str) {
+  backend_config_ =
+      std::make_shared<BackendConfigWrapper>(std::move(config_str));
+}
+
+const FrontendAttributes& HloInstruction::frontend_attributes() const {
+  return rare()->frontend_attributes;
+}
+
+bool HloInstruction::has_frontend_attributes() const {
+  return has_rare() && !rare()->frontend_attributes.map().empty();
+}
+
+bool HloInstruction::has_frontend_attribute(absl::string_view key) const {
+  if (!has_frontend_attributes()) {
+    return false;
+  }
+  return frontend_attributes().map().contains(key);
+}
+
+bool HloInstruction::has_any_frontend_attribute(
+    absl::Span<const absl::string_view> keys) const {
+  if (!has_frontend_attributes()) {
+    return false;
+  }
+  const auto& map = frontend_attributes().map();
+  return absl::c_any_of(
+      keys, [&map](absl::string_view key) { return map.contains(key); });
+}
+
+std::optional<std::string> HloInstruction::get_frontend_attribute(
+    absl::string_view key) const {
+  if (!has_frontend_attributes()) {
+    return std::nullopt;
+  }
+  const auto& map = frontend_attributes().map();
+  auto it = map.find(key);
+  if (it == map.end()) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
+void HloInstruction::set_frontend_attributes(
+    FrontendAttributes frontend_attributes) {
+  if (!has_rare() && frontend_attributes.map().empty()) {
+    return;
+  }
+  mutable_rare()->frontend_attributes = std::move(frontend_attributes);
+}
+
+void HloInstruction::set_frontend_attribute(absl::string_view key,
+                                            absl::string_view value) {
+  (*mutable_rare()->frontend_attributes.mutable_map())[key] = value;
+}
+
+size_t HloInstruction::add_frontend_attributes(
+    FrontendAttributes frontend_attributes) {
+  if (frontend_attributes.map().empty()) {
+    return 0;
+  }
+  auto* map = mutable_rare()->frontend_attributes.mutable_map();
+  const size_t size_before = map->size();
+  map->insert(frontend_attributes.map().begin(),
+              frontend_attributes.map().end());
+  return map->size() - size_before;
+}
+
+bool HloInstruction::add_frontend_attribute(absl::string_view key,
+                                            absl::string_view value) {
+  auto it = mutable_rare()->frontend_attributes.mutable_map()->insert(
+      {std::string(key), std::string(value)});
+  return it.second;
+}
+
+bool HloInstruction::erase_frontend_attribute(absl::string_view key) {
+  if (!has_frontend_attributes()) {
+    return false;
+  }
+  return mutable_rare()->frontend_attributes.mutable_map()->erase(key) > 0;
+}
+
+void HloInstruction::set_metadata(const OpMetadata& metadata) {
+  if (&metadata == kEmptyMetadata) {
+    metadata_.reset();
+  } else {
+    mutable_metadata() = metadata;
+  }
+}
+
+OpMetadata& HloInstruction::mutable_metadata() {
+  if (metadata_ == nullptr) {
+    metadata_ = std::make_unique<OpMetadata>();
+  }
+  return *metadata_;
+}
+
+HloInstruction::Rare* HloInstruction::mutable_rare() {
+  if (rare_ == nullptr) {
+    rare_ = std::make_unique<Rare>();
+  }
+  return rare_.get();
 }
 
 void HloInstruction::UniquifyName(NameUniquer* name_uniquer) {
@@ -5888,7 +6349,7 @@ int64_t HloInstruction::concatenate_dimension() const {
 }
 
 int64_t HloInstruction::dimension() const {
-  if (auto set_size = DynCast<HloSetDimensionSizeInstruction>(this)) {
+  if (auto* set_size = DynCast<HloSetDimensionSizeInstruction>(this)) {
     return set_size->dimension();
   }
   return Cast<HloGetDimensionSizeInstruction>(this)->dimension();
@@ -6080,7 +6541,8 @@ std::string HloInstruction::infeed_config() const {
 }
 
 void HloInstruction::set_infeed_config(absl::string_view config) {
-  return Cast<HloInfeedInstruction>(this)->set_infeed_config(config);
+  return Cast<HloInfeedInstruction>(this)->set_infeed_config(
+      std::string(config));
 }
 
 const Shape& HloInstruction::outfeed_shape() const {
@@ -6096,7 +6558,8 @@ const std::string& HloInstruction::outfeed_config() const {
 }
 
 void HloInstruction::set_outfeed_config(absl::string_view config) {
-  return Cast<HloOutfeedInstruction>(this)->set_outfeed_config(config);
+  return Cast<HloOutfeedInstruction>(this)->set_outfeed_config(
+      std::string(config));
 }
 
 const std::vector<ReplicaGroup>& HloInstruction::replica_groups() const {
@@ -6127,10 +6590,10 @@ void HloInstruction::set_channel_id(const std::optional<int64_t>& channel_id) {
 
 const ConvolutionDimensionNumbers&
 HloInstruction::convolution_dimension_numbers() const {
-  if (auto convolution = DynCast<HloConvolutionInstruction>(this)) {
+  if (auto* convolution = DynCast<HloConvolutionInstruction>(this)) {
     return convolution->convolution_dimension_numbers();
   }
-  if (auto custom_call = DynCast<HloCustomCallInstruction>(this)) {
+  if (auto* custom_call = DynCast<HloCustomCallInstruction>(this)) {
     return custom_call->convolution_dimension_numbers();
   }
   LOG(FATAL) << "Unimplemented method.";
@@ -6138,9 +6601,9 @@ HloInstruction::convolution_dimension_numbers() const {
 
 void HloInstruction::set_convolution_dimension_numbers(
     const ConvolutionDimensionNumbers& dnums) {
-  if (auto convolution = DynCast<HloConvolutionInstruction>(this)) {
+  if (auto* convolution = DynCast<HloConvolutionInstruction>(this)) {
     convolution->set_convolution_dimension_numbers(dnums);
-  } else if (auto custom_call = DynCast<HloCustomCallInstruction>(this)) {
+  } else if (auto* custom_call = DynCast<HloCustomCallInstruction>(this)) {
     custom_call->set_convolution_dimension_numbers(dnums);
   } else {
     LOG(FATAL) << "Unimplemented method.";
@@ -6148,14 +6611,14 @@ void HloInstruction::set_convolution_dimension_numbers(
 }
 
 int64_t HloInstruction::feature_group_count() const {
-  if (auto convolution = DynCast<HloConvolutionInstruction>(this)) {
+  if (auto* convolution = DynCast<HloConvolutionInstruction>(this)) {
     return convolution->feature_group_count();
   }
   return Cast<HloCustomCallInstruction>(this)->feature_group_count();
 }
 
 void HloInstruction::set_feature_group_count(int64_t feature_group_count) {
-  if (auto convolution = DynCast<HloConvolutionInstruction>(this)) {
+  if (auto* convolution = DynCast<HloConvolutionInstruction>(this)) {
     return convolution->set_feature_group_count(feature_group_count);
   }
   Cast<HloCustomCallInstruction>(this)->set_feature_group_count(
@@ -6163,14 +6626,14 @@ void HloInstruction::set_feature_group_count(int64_t feature_group_count) {
 }
 
 int64_t HloInstruction::batch_group_count() const {
-  if (auto convolution = DynCast<HloConvolutionInstruction>(this)) {
+  if (auto* convolution = DynCast<HloConvolutionInstruction>(this)) {
     return convolution->batch_group_count();
   }
   return Cast<HloCustomCallInstruction>(this)->batch_group_count();
 }
 
 void HloInstruction::set_batch_group_count(int64_t batch_group_count) {
-  if (auto convolution = DynCast<HloConvolutionInstruction>(this)) {
+  if (auto* convolution = DynCast<HloConvolutionInstruction>(this)) {
     return convolution->set_batch_group_count(batch_group_count);
   }
   Cast<HloCustomCallInstruction>(this)->set_batch_group_count(
@@ -6240,8 +6703,11 @@ const ScatterDimensionNumbers& HloInstruction::scatter_dimension_numbers()
 }
 
 const DotDimensionNumbers& HloInstruction::dot_dimension_numbers() const {
-  if (auto scaled_dot = DynCast<HloScaledDotInstruction>(this)) {
+  if (auto* scaled_dot = DynCast<HloScaledDotInstruction>(this)) {
     return scaled_dot->dot_dimension_numbers();
+  }
+  if (auto* dot_general = DynCast<HloDotGeneralInstruction>(this)) {
+    return dot_general->dot_dimension_numbers();
   }
   return Cast<HloDotInstruction>(this)->dot_dimension_numbers();
 }
@@ -6252,56 +6718,144 @@ const RaggedDotDimensionNumbers& HloInstruction::ragged_dot_dimension_numbers()
 }
 
 const SparsityConfig& HloInstruction::sparsity_config() const {
+  if (auto* d = DynCast<HloDotInstruction>(this)) {
+    return d->sparsity_config();
+  }
+  if (auto* d = DynCast<HloDotGeneralInstruction>(this)) {
+    return d->sparsity_config();
+  }
   return Cast<HloConvolutionInstruction>(this)->sparsity_config();
 }
 
 void HloInstruction::set_sparsity_config(
     const SparsityConfig& sparsity_config) {
+  if (auto* d = DynCast<HloDotInstruction>(this)) {
+    return d->set_sparsity_config(sparsity_config);
+  }
+  if (auto* d = DynCast<HloDotGeneralInstruction>(this)) {
+    return d->set_sparsity_config(sparsity_config);
+  }
   Cast<HloConvolutionInstruction>(this)->set_sparsity_config(sparsity_config);
 }
 
-const DomainMetadata& HloInstruction::operand_side_metadata() const {
-  return Cast<HloDomainInstruction>(this)->operand_side_metadata();
+const BlockScalingConfig& HloInstruction::block_scaling_config() const {
+  if (auto* d = DynCast<HloDotInstruction>(this)) {
+    return d->block_scaling_config();
+  }
+  if (auto* d = DynCast<HloDotGeneralInstruction>(this)) {
+    return d->block_scaling_config();
+  }
+  return Cast<HloConvolutionInstruction>(this)->block_scaling_config();
 }
 
-const DomainMetadata& HloInstruction::user_side_metadata() const {
-  return Cast<HloDomainInstruction>(this)->user_side_metadata();
+void HloInstruction::set_block_scaling_config(
+    const BlockScalingConfig& block_scaling_config) {
+  if (auto* d = DynCast<HloDotInstruction>(this)) {
+    return d->set_block_scaling_config(block_scaling_config);
+  }
+  if (auto* d = DynCast<HloDotGeneralInstruction>(this)) {
+    return d->set_block_scaling_config(block_scaling_config);
+  }
+  Cast<HloConvolutionInstruction>(this)->set_block_scaling_config(
+      block_scaling_config);
 }
 
 HloInstruction* HloInstruction::async_chain_start() const {
-  return Cast<HloAsyncInstruction>(this)->async_chain_start();
+  if (auto* async_inst = DynCast<HloAsyncInstruction>(this)) {
+    return async_inst->async_chain_start();
+  }
+  return nullptr;
+}
+
+HloInstruction* HloInstruction::async_chain_next() const {
+  if (auto* async_inst = DynCast<HloAsyncInstruction>(this)) {
+    return async_inst->async_chain_next();
+  }
+  return nullptr;
 }
 
 HloInstruction* HloInstruction::async_chain_done() const {
-  return Cast<HloAsyncInstruction>(this)->async_chain_done();
+  if (auto* async_inst = DynCast<HloAsyncInstruction>(this)) {
+    return async_inst->async_chain_done();
+  }
+  return nullptr;
 }
 
 HloComputation* HloInstruction::async_wrapped_computation() const {
-  return Cast<HloAsyncInstruction>(this)->async_wrapped_computation();
+  if (auto* async_inst = DynCast<HloAsyncInstruction>(this)) {
+    return async_inst->async_wrapped_computation();
+  }
+  return nullptr;
 }
 
 HloInstruction* HloInstruction::async_wrapped_instruction() const {
-  return Cast<HloAsyncInstruction>(this)->async_wrapped_instruction();
+  if (auto* async_inst = DynCast<HloAsyncInstruction>(this)) {
+    return async_inst->async_wrapped_instruction();
+  }
+  return nullptr;
 }
 
 HloOpcode HloInstruction::async_wrapped_opcode() const {
-  return Cast<HloAsyncInstruction>(this)->async_wrapped_opcode();
+  if (auto* async_inst = DynCast<HloAsyncInstruction>(this)) {
+    return async_inst->async_wrapped_opcode();
+  }
+  return opcode();
 }
 
 absl::string_view HloInstruction::async_execution_thread() const {
-  return Cast<HloAsyncInstruction>(this)->async_execution_thread();
+  if (auto* async_inst = DynCast<HloAsyncInstruction>(this)) {
+    return async_inst->async_execution_thread();
+  }
+  return HloInstruction::kMainExecutionThread;
 }
 
 void HloInstruction::set_async_execution_thread(
     absl::string_view async_execution_thread) {
-  Cast<HloAsyncInstruction>(this)->set_async_execution_thread(
-      async_execution_thread);
+  if (auto* async_inst = DynCast<HloAsyncInstruction>(this)) {
+    async_inst->set_async_execution_thread(async_execution_thread);
+  }
 }
 
 void HloInstruction::set_called_computations_execution_thread(
     absl::string_view async_execution_thread) {
   Cast<HloCallableInstruction>(this)->RecursivelySetComputationsThreadName(
       async_execution_thread);
+}
+
+bool HloInstruction::IsAsyncStart() const {
+  switch (opcode()) {
+    case HloOpcode::kAsyncStart:
+    case HloOpcode::kAllGatherStart:
+    case HloOpcode::kAllReduceStart:
+    case HloOpcode::kCollectivePermuteStart: {
+      return true;
+    }
+    default: {
+      return false;
+    }
+  }
+}
+
+bool HloInstruction::IsAsyncDone() const {
+  switch (opcode()) {
+    case HloOpcode::kAsyncDone:
+    case HloOpcode::kAllGatherDone:
+    case HloOpcode::kAllReduceDone:
+    case HloOpcode::kCollectivePermuteDone: {
+      return true;
+    }
+    default: {
+      return false;
+    }
+  }
+}
+
+bool HloInstruction::IsAsyncProducer() const {
+  return opcode() == HloOpcode::kAsyncUpdate || IsAsyncStart();
+}
+
+bool HloInstruction::IsAsyncConsumer() const {
+  return opcode() == HloOpcode::kAsyncUpdate || IsAsyncDone();
 }
 
 std::optional<int> HloInstruction::cross_program_prefetch_index() const {
@@ -6353,7 +6907,7 @@ std::shared_ptr<OriginalValue> HloInstruction::original_value() const {
 
 void HloInstruction::set_original_value(
     std::shared_ptr<OriginalValue> original_value) {
-  original_value_ = original_value;
+  original_value_ = std::move(original_value);
 }
 
 void HloInstruction::CopyOriginalValue(const HloInstruction* instruction,

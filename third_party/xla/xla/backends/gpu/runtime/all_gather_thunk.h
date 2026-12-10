@@ -22,9 +22,9 @@ limitations under the License.
 
 #include "absl/base/call_once.h"
 #include "absl/container/node_hash_map.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
@@ -32,8 +32,9 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/core/collectives/communicator.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -42,6 +43,7 @@ namespace xla::gpu {
 
 struct AllGatherConfig {
   CollectiveConfig config;
+  bool enable_gxl = false;
 };
 
 // Thunk that performs an All-Gather among CUDA GPU-based replicas.
@@ -49,6 +51,10 @@ class AllGatherThunk : public CollectiveThunk {
  public:
   AllGatherThunk(ThunkInfo thunk_info, const HloAllGatherInstruction* inst,
                  std::vector<Buffer> buffers);
+  AllGatherThunk(ThunkInfo thunk_info, AllGatherConfig config,
+                 std::vector<Buffer> buffers,
+                 CollectivesMode collectives_mode =
+                     DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
   AllGatherThunk(ThunkInfo thunk_info, CollectiveConfig config,
                  std::vector<Buffer> buffers,
                  CollectivesMode collectives_mode =
@@ -65,11 +71,17 @@ class AllGatherThunk : public CollectiveThunk {
 
   const CollectiveConfig& config() const override { return config_.config; }
 
+  CollectiveCliqueRequests::CliqueRequirements GetCliqueRequirements(
+      const GpuCliqueKey& clique_key, const PrepareParams& params) override;
+
   static absl::StatusOr<std::unique_ptr<AllGatherThunk>> FromProto(
       ThunkInfo thunk_info, const AllGatherThunkProto& thunk_proto,
       absl::Span<const BufferAllocation> buffer_allocations);
 
   absl::StatusOr<ThunkProto> ToProto() const override;
+
+  absl::StatusOr<bool> SupportsLaunchCompletion(
+      const ExecuteParams& params) const override;
 
  protected:
   bool RequiresRendezvous() const override { return true; }
@@ -87,9 +99,12 @@ class AllGatherThunk : public CollectiveThunk {
   const AllGatherConfig config_;
 };
 
-absl::Status RunAllGather(std::vector<DeviceBufferPair>& buffers,
-                          se::Stream& stream, Communicator& comm,
-                          bool use_symmetric_buffer = false);
+// Takes the launch event only if there is at least one launch that records it.
+absl::Status RunAllGather(
+    std::vector<DeviceBufferPair>& buffers, se::Stream& stream,
+    Communicator& comm,
+    absl::FunctionRef<absl::StatusOr<se::Event*>()> take_launch_event =
+        []() -> absl::StatusOr<se::Event*> { return nullptr; });
 
 }  // namespace xla::gpu
 

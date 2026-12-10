@@ -41,7 +41,7 @@ class MasterService final {
  public:
   class StubInterface {
    public:
-    virtual ~StubInterface() {}
+    virtual ~StubInterface() = default;
     virtual ::grpc::Status CreateSession(::grpc::ClientContext* context,
                                          const CreateSessionRequest& request,
                                          CreateSessionResponse* response) = 0;
@@ -127,7 +127,7 @@ class MasterService final {
   class AsyncService : public ::grpc::Service {
    public:
     AsyncService();
-    virtual ~AsyncService();
+    ~AsyncService() override;
     void RequestCreateSession(
         ::grpc::ServerContext* context, CreateSessionRequest* request,
         ::grpc::ServerAsyncResponseWriter<CreateSessionResponse>* response,

@@ -37,6 +37,21 @@ typedef struct {
   bool consistent_arithmetic;
   // If true, enable YNN_FLAG_NO_EXCESS_PRECISION.
   bool no_excess_precision;
+  // If true, enable support for blockwise quantization on non-MoE ops (MoE
+  // ops always enable blockwise quantization).
+  bool enable_blockwise_quantization;
+  // The type of the operands of the dot products in scaled dot product
+  // attention ops. Must be one of:
+  // - kTfLiteNoType: The operands are multiplied in the more precise of their
+  //   two types. The less precise operand is dequantized or converted to that
+  //   type.
+  // - kTfLiteInt8: Quantized operands are multiplied as int8, and a floating
+  //   point operand multiplied with a quantized operand is dynamically
+  //   quantized to int8. If neither operand is quantized, the operands are
+  //   multiplied in their own type.
+  // - kTfLiteFloat32, kTfLiteFloat16, kTfLiteBFloat16: The operands are
+  //   dequantized or converted to this type before they are multiplied.
+  TfLiteType sdpa_dot_type;
 } TfLiteYNNPackDelegateOptions;
 
 // Returns a structure with the default delegate options.

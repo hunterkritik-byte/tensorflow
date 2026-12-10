@@ -76,24 +76,23 @@ limitations under the License.
 #include "tensorflow/core/distributed_runtime/worker_cache.h"
 #include "tensorflow/core/distributed_runtime/worker_env.h"
 #include "tensorflow/core/distributed_runtime/worker_interface.h"
+#include "tensorflow/core/protobuf/cluster.pb.h"
+#include "tensorflow/core/protobuf/tensorflow_server.pb.h"
 #endif  // !IS_MOBILE_PLATFORM
 
-#if (defined(PLATFORM_GOOGLE) && defined(TF_PLATFORM_LINUX_X86_64))
-#define TF_GPU_USE_PJRT
+#if (defined(GOOGLE_CUDA) && GOOGLE_CUDA) || \
+    (defined(TENSORFLOW_USE_ROCM) && TENSORFLOW_USE_ROCM)
 #include "xla/pjrt/distributed/key_value_store_interface.h"
 #include "xla/pjrt/gpu/se_gpu_pjrt_client.h"
-#include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
 #include "xla/pjrt/se/local_device_state.h"
 #include "xla/pjrt/se/pjrt_stream_executor_client.h"
-#include "xla/service/gpu/gpu_executable_run_options.h"
-#include "xla/service/gpu_topology.h"
 #include "tensorflow/core/framework/resource_base.h"
 #include "tensorflow/core/framework/resource_mgr.h"
 #include "tensorflow/core/tfrt/common/global_state.h"
 #include "tensorflow/core/tfrt/common/pjrt_state.h"
 #include "tensorflow/core/tfrt/common/pjrt_util.h"
-#endif
+#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
 namespace tensorflow {
 
@@ -113,7 +112,8 @@ namespace {
     }                                           \
   } while (0);
 
-#ifdef TF_GPU_USE_PJRT
+#if (defined(GOOGLE_CUDA) && GOOGLE_CUDA) || \
+    (defined(TENSORFLOW_USE_ROCM) && TENSORFLOW_USE_ROCM)
 // Provide a KeyValue interface to the coordination service agent for use by
 // BuildDistributedDevices.
 class XlaKeyValueStore : public xla::KeyValueStoreInterface {
@@ -149,6 +149,11 @@ class XlaKeyValueStore : public xla::KeyValueStoreInterface {
     return coordination_service_agent_->InsertKeyValue(
         absl::StrCat(key_prefix_, key), value);
   };
+
+  absl::Status Delete(absl::string_view key) override {
+    return coordination_service_agent_->DeleteKeyValue(
+        absl::StrCat(key_prefix_, key));
+  }
 
  private:
   tsl::CoordinationServiceAgent* coordination_service_agent_;
@@ -276,6 +281,19 @@ absl::Status CreateClientOnce(
     auto kv_store =
         std::make_shared<XlaKeyValueStore>(coordination_service_agent);
     xla::GpuClientOptions options;
+    // TF may simulate several workers with threads in one process (see the
+    // comment above CreateClientOnce). Only the first thread runs
+    // BuildDistributedDevices, with its own node_id; the other threads run
+    // ExchangeEmptyStreamExecutorGpuTopology, which never publishes the
+    // "topology_fingerprint" key that process 0 is expected to write. If the
+    // first thread is not node 0, fingerprint verification blocks until the
+    // 5-minute get_global_topology_timeout. The check was introduced in
+    // cl/990436201 and this path never relied on it, so disable it here.
+    // Multi-process deployments can still opt in with
+    // XLA_PJRT_GPU_VALIDATE_TOPOLOGY=true, which overrides this default.
+    // TODO(b/569388851): re-enable once the handshake also works with
+    // in-process simulated workers.
+    options.verify_topology_fingerprint = false;
     options.kv_store = kv_store;
     options.node_id = node_id;
     options.num_nodes = num_nodes;
@@ -315,19 +333,53 @@ absl::Status CreateClientOnce(
     return absl::OkStatus();
   }
 }
-#endif  // TF_GPU_USE_PJRT
+#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
 absl::Status CreatePjRtGpuClientWithDistributedDevices(
     int node_id, int num_nodes,
     tsl::CoordinationServiceAgent* coordination_service_agent) {
-#ifdef TF_GPU_USE_PJRT
+#if (defined(GOOGLE_CUDA) && GOOGLE_CUDA) || \
+    (defined(TENSORFLOW_USE_ROCM) && TENSORFLOW_USE_ROCM)
   if (num_nodes <= 1) {
     return absl::OkStatus();
   }
   return CreateClientOnce(node_id, num_nodes, coordination_service_agent);
-#else   // TF_GPU_USE_PJRT
+#else
   return absl::OkStatus();
-#endif  // TF_GPU_USE_PJRT
+#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+}
+
+// Returns a ServerDef with `populate_pjrt_gpu_client_creation_info` enabled
+// when `EnableCollectiveOps` will subsequently call
+// `CreatePjRtGpuClientWithDistributedDevices` with `num_nodes > 1` to replace
+// the process-global PJRT GPU client; otherwise returns `server_def` unchanged
+// so `BaseGPUDeviceFactory` reuses the existing GPU streams.
+ServerDef MaybePopulatePjRtGpuClientCreationInfo(const ServerDef& server_def) {
+#if (defined(GOOGLE_CUDA) && GOOGLE_CUDA) || \
+    (defined(TENSORFLOW_USE_ROCM) && TENSORFLOW_USE_ROCM)
+  if (server_def.default_session_config()
+          .experimental()
+          .coordination_config()
+          .service_type()
+          .empty()) {
+    return server_def;
+  }
+  int num_nodes = 0;
+  for (const JobDef& job : server_def.cluster().job()) {
+    num_nodes += job.tasks().size();
+  }
+  if (num_nodes <= 1) {
+    return server_def;
+  }
+  ServerDef updated_server_def = server_def;
+  updated_server_def.mutable_default_session_config()
+      ->mutable_gpu_options()
+      ->mutable_experimental()
+      ->set_populate_pjrt_gpu_client_creation_info(true);
+  return updated_server_def;
+#else
+  return server_def;
+#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 }
 
 bool AreLocalDevicesCompatible(const EagerContext* context,
@@ -833,7 +885,7 @@ absl::Status UpdateContextWithServerDef(EagerContext* context,
     if (sg.ok()) {
       // Create remote contexts on the newly added workers only if the master
       // has collected all device information from them (i.e., the
-      // GetAllRemoteDevices call returns succussfully). Note that in rare cases
+      // GetAllRemoteDevices call returns successfully). Note that in rare cases
       // GetAllRemoteDevices can still fail even with RPCs configured to wait
       // until the remote workers to become alive. If the master creates remote
       // contexts on the workers whose devices are still not collected, those
@@ -953,7 +1005,7 @@ absl::Status EagerContextDistributedManager::SetOrUpdateServerDef(
 
 absl::Status EagerContextDistributedManager::InitializeLocalOnlyContext(
     const ServerDef& server_def, int keep_alive_secs) {
-  std::string worker_name =
+  [[maybe_unused]] std::string worker_name =
       absl::StrCat("/job:", server_def.job_name(),
                    "/replica:0/task:", server_def.task_index());
   // New server created for new server_def. Unused if updating server_def.
@@ -1024,7 +1076,8 @@ absl::Status EagerContextDistributedManager::EnableCollectiveOps(
   ServerInterface* server = context_->GetServer();
   if (server == nullptr) {
     std::unique_ptr<ServerInterface> new_server;
-    LOG_AND_RETURN_IF_ERROR(NewServer(server_def, &new_server));
+    LOG_AND_RETURN_IF_ERROR(NewServer(
+        MaybePopulatePjRtGpuClientCreationInfo(server_def), &new_server));
     server = new_server.get();
     if (server == nullptr) {
       LOG_AND_RETURN_IF_ERROR(absl::InternalError(
@@ -1142,9 +1195,27 @@ absl::Status EagerContextDistributedManager::EnableCollectiveOps(
 absl::Status EagerContextDistributedManager::CheckRemoteAlive(
     const std::string& remote_task_name, bool* is_alive) {
   *is_alive = false;
-  WorkerInterface* wi =
-      context_->GetServer()->master_env()->worker_cache->GetOrCreateWorker(
-          remote_task_name);
+  ServerInterface* server = context_->GetServer();
+  if (server == nullptr) {
+    return absl::FailedPreconditionError(
+        "CheckRemoteAlive requires a server; call SetServerDef first.");
+  }
+  WorkerEnv* worker_env = server->worker_env();
+  SessionMgr* session_mgr =
+      worker_env != nullptr ? worker_env->session_mgr : nullptr;
+  // Read under SessionMgr::mu_ so a concurrent UpdateServerDef cannot race
+  // with this load. Servers without a SessionMgr fall back to MasterEnv.
+  WorkerCacheInterface* worker_cache = nullptr;
+  if (session_mgr != nullptr) {
+    worker_cache = session_mgr->DefaultWorkerCache();
+  } else if (MasterEnv* master_env = server->master_env();
+             master_env != nullptr) {
+    worker_cache = master_env->worker_cache;
+  }
+  if (worker_cache == nullptr) {
+    return absl::FailedPreconditionError("Worker cache is not initialized.");
+  }
+  WorkerInterface* wi = worker_cache->GetOrCreateWorker(remote_task_name);
   if (wi == nullptr) {
     return absl::InvalidArgumentError(
         absl::StrCat("Unable to find worker interface corresponding to task ",
@@ -1161,6 +1232,7 @@ absl::Status EagerContextDistributedManager::CheckRemoteAlive(
                        done.Notify();
                      });
   done.WaitForNotification();
+  worker_cache->ReleaseWorker(remote_task_name, wi);
 
   if (remote_status.ok()) {
     *is_alive = true;

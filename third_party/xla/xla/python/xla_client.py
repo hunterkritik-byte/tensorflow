@@ -59,6 +59,7 @@ XLA_ELEMENT_TYPE_TO_DTYPE = {
     PrimitiveType.F8E4M3FNUZ: np.dtype(ml_dtypes.float8_e4m3fnuz),
     PrimitiveType.F8E5M2: np.dtype(ml_dtypes.float8_e5m2),
     PrimitiveType.F8E5M2FNUZ: np.dtype(ml_dtypes.float8_e5m2fnuz),
+    PrimitiveType.F8E5M3FNU: np.dtype(ml_dtypes.float8_e5m3fnu),
     PrimitiveType.F8E8M0FNU: np.dtype(ml_dtypes.float8_e8m0fnu),
     PrimitiveType.BF16: np.dtype(ml_dtypes.bfloat16),
     PrimitiveType.F16: np.dtype('float16'),
@@ -133,7 +134,7 @@ def current_source_info_metadata(op_type=None, op_name=None, skip_frames=1):
   frame = inspect.stack()[skip_frames]
   filename = os.path.basename(frame.filename)
   if hasattr(frame, 'positions'):
-    lineno, end_lineno, column, end_column = frame.positions
+    lineno, end_lineno, column, end_column = frame.positions  # pyrefly: ignore[not-iterable]
     return OpMetadata(op_type=op_type, op_name=op_name, source_file=filename,
                       source_line=lineno, source_end_line=end_lineno,
                       source_column=column, source_end_column=end_column)

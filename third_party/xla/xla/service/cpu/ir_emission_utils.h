@@ -17,12 +17,12 @@ limitations under the License.
 #define XLA_SERVICE_CPU_IR_EMISSION_UTILS_H_
 
 #include <cstdint>
-#include <utility>
-#include <vector>
 
-#include "llvm/IR/Value.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
+#include "xla/codegen/device_spec.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/shape.h"
 
 namespace xla {
 namespace cpu {
@@ -31,22 +31,49 @@ bool PotentiallyImplementedAsEigenConvolution(
     const HloInstruction& convolution,
     const TargetMachineFeatures& target_machine_features);
 
+bool CanUseEigenConvolution(
+    const HloInstruction& convolution,
+    const TargetMachineFeatures& target_machine_features);
+
 // Computes the minimum alignment guaranteed for a tensor of shape `shape` on
 // the target machine.
 int64_t GetMinimumAlignmentForArray(
     const Shape& shape, const TargetMachineFeatures& target_machine_features);
 
-// Dynamic loop bounds are specified as an array of dimension index
-// [start, limit) pairs of ir values (one for each partitioned outer dimension).
-//
-// EX: Let 'shape' = [8, 16, 32], with the loop bounds of the two-most major
-//     dimensions dynamic. Then 'dynamic_loop_bounds' will contain the
-//     following ir values for the two most-major dimensions:
-//       [dim0_index_start_ir_value, dim0_index_limit_ir_value]
-//       [dim1_index_start_ir_value, dim1_index_limit_ir_value]
-//
-// See IrFunction and ParallelLoopEmitter for details.
-using DynamicLoopBounds = std::vector<std::pair<llvm::Value*, llvm::Value*>>;
+// Returns true if no thunks are emitted for `hlo`: its semantics are encoded by
+// buffer assignment, by the schedule, or by constants owned by the executable.
+bool EmitsNoThunks(const HloInstruction& hlo);
+
+// Returns true if `instruction` is a fusion whose root is `kScatter` (routed to
+// `CpuScatterFusion` in CPU thunk emission).
+bool IsCpuScatterFusion(const HloInstruction& instruction);
+
+// Returns true if `scatter`'s `to_apply` computation ignores all destination
+// accumulator parameters and purely overwrites each target element.
+bool IsCpuScatterOverwrite(const HloScatterInstruction& scatter);
+
+// Returns true if multi workgroup execution of non unique `scatter` lowers to a
+// direct integer `llvm.atomicrmw` instruction rather than a compare and swap
+// loop.
+bool IsCpuScatterDirectAtomicRmw(const HloScatterInstruction& scatter);
+
+// Returns the maximum deterministic workgroup count in `[1, max(1,
+// num_updates)]` that `ParallelTaskAssigner` may assign to `fusion` before
+// `CopyInsertion` and `BufferAssignment` (via `IsScatterDeterministic`, while
+// keeping non unique floating point scatters on one workgroup) so CPU scatter
+// execution stays bitwise reproducible across runs.
+int64_t GetCpuScatterMaxWorkGroups(const HloFusionInstruction& fusion,
+                                   int64_t requested_workgroups,
+                                   const CpuDeviceSpec& cpu_device_spec);
+
+// Returns the active workgroup count in `[1, max(1, num_updates)]` for a CPU
+// scatter fusion, checking simplified scatter layout, exclusive operand
+// parameters, byte addressable operand types, variadic index uniqueness, and
+// target atomic bit widths. Assumes non overlapping buffer assignment slices
+// from `CopyInsertion`, and returns 1 when multi workgroup emission is
+// unsupported.
+int64_t GetCpuScatterEffectiveWorkGroups(const HloFusionInstruction& fusion,
+                                         const CpuDeviceSpec& cpu_device_spec);
 
 }  // namespace cpu
 }  // namespace xla

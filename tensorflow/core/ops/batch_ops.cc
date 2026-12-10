@@ -108,6 +108,13 @@ REGISTER_OP("BatchFunction")
     // If true, the queue implementation will re-split tasks into subtasks with
     // priority aware batch scheduler.
     .Attr("enable_priority_aware_batch_scheduler_resplit: bool = false")
+    // A list of batch timeouts in microseconds, corresponding
+    // to the criticality levels in decreasing order.
+    // e.g. [1000, 2000, 5000, 10000] will map per-criticality timeouts of
+    // 1000us to C+, 2000us to C, 5000us to S+, and 10000us to S.
+    // If non-empty, one timeout must be specified for each of four
+    // criticalities.
+    .Attr("per_criticality_batch_timeout_micros: list(int) = []")
     // If true, the priority aware batch scheduler will lazily filter out and
     // cancel tasks that have been cancelled or have exceeded their deadline
     // before batch formation.
@@ -163,9 +170,18 @@ REGISTER_OP("Unbatch")
     .Attr("shared_name: string = ''")
     .Attr("T: type")
     .SetShapeFn([](shape_inference::InferenceContext* c) {
+      shape_inference::ShapeHandle batched_tensor;
+      TF_RETURN_IF_ERROR(c->WithRankAtLeast(c->input(0), 1, &batched_tensor));
+      shape_inference::ShapeHandle batch_index;
+      TF_RETURN_IF_ERROR(c->WithRank(c->input(1), 2, &batch_index));
+      shape_inference::DimensionHandle unused_dim;
+      TF_RETURN_IF_ERROR(c->WithValue(c->Dim(batch_index, 1), 3, &unused_dim));
+      shape_inference::ShapeHandle id;
+      TF_RETURN_IF_ERROR(c->WithRank(c->input(2), 0, &id));
+
       shape_inference::ShapeHandle out_shape;
       TF_RETURN_IF_ERROR(
-          c->ReplaceDim(c->input(0), 0, c->UnknownDim(), &out_shape));
+          c->ReplaceDim(batched_tensor, 0, c->UnknownDim(), &out_shape));
       c->set_output(0, out_shape);
       return absl::OkStatus();
     });
@@ -180,7 +196,15 @@ REGISTER_OP("UnbatchGrad")
     .Attr("shared_name: string = ''")
     .Attr("T: type")
     .SetShapeFn([](shape_inference::InferenceContext* c) {
-      c->set_output(0, c->UnknownShapeOfRank(c->Rank(c->input(2))));
+      shape_inference::ShapeHandle grad_shape;
+      TF_RETURN_IF_ERROR(c->WithRankAtLeast(c->input(2), 1, &grad_shape));
+      shape_inference::ShapeHandle batch_index;
+      TF_RETURN_IF_ERROR(c->WithRank(c->input(1), 2, &batch_index));
+      shape_inference::DimensionHandle unused;
+      TF_RETURN_IF_ERROR(c->WithValue(c->Dim(batch_index, 1), 3, &unused));
+      shape_inference::ShapeHandle id;
+      TF_RETURN_IF_ERROR(c->WithRank(c->input(3), 0, &id));
+      c->set_output(0, c->UnknownShapeOfRank(c->Rank(grad_shape)));
       return absl::OkStatus();
     });
 

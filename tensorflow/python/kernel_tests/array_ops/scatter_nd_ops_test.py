@@ -19,6 +19,7 @@ import functools
 from absl.testing import parameterized
 import numpy as np
 
+from tensorflow.python.eager import backprop
 from tensorflow.python.eager import context
 from tensorflow.python.eager import def_function
 from tensorflow.python.framework import config
@@ -26,6 +27,7 @@ from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors
 from tensorflow.python.framework import ops
+from tensorflow.python.framework import tensor_spec
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import gradient_checker_v2
@@ -153,7 +155,11 @@ class StatefulScatterNdTest(test.TestCase):
         self.evaluate(tf_scatter(ref_var, indices, updates))
 
         # Compare
-        tol = 1e-6 if vtype != dtypes.bfloat16.as_numpy_dtype else 1e-2
+        tol = (
+            1e-2
+            if vtype in (np.float16, dtypes.bfloat16.as_numpy_dtype)
+            else 1e-6
+        )
         self.assertAllClose(new, self.evaluate(ref_var), rtol=tol, atol=tol)
 
   def _VariableRankTests(self, np_scatter, tf_scatter):
@@ -202,6 +208,76 @@ class StatefulScatterNdTest(test.TestCase):
         self.evaluate(ref.initializer)
         self.evaluate(scatter)
         self.assertAllClose(ref, expected)
+
+  def testScatterNdUpdateEmptyIndices(self):
+    for dtype in (dtypes.int32, dtypes.float32):
+      # Test resource variable update with 2D empty indices
+      ref2 = resource_variable_ops.ResourceVariable([1, 2, 3, 4], dtype=dtype)
+      indices2 = constant_op.constant([], shape=[0, 1], dtype=dtypes.int32)
+      updates2 = constant_op.constant([], dtype=dtype)
+      scatter2 = state_ops.scatter_nd_update(ref2, indices2, updates2)
+      self.evaluate(ref2.initializer)
+      self.evaluate(scatter2)
+      self.assertAllClose(self.evaluate(ref2), [1, 2, 3, 4])
+
+      # Test scatter_nd with empty indices
+      indices_nd = constant_op.constant([], shape=[0, 1], dtype=dtypes.int32)
+      updates_nd = constant_op.constant([], dtype=dtype)
+      shape_nd = constant_op.constant([4], dtype=dtypes.int32)
+      scatter_nd = array_ops.scatter_nd(indices_nd, updates_nd, shape_nd)
+      self.assertAllClose(self.evaluate(scatter_nd), [0, 0, 0, 0])
+
+      # Test that invalid empty indices (rank 2 but inner dim 0) raise
+      # InvalidArgumentError
+      ref_invalid = resource_variable_ops.ResourceVariable(
+          [1, 2, 3, 4], dtype=dtype
+      )
+      indices_invalid = constant_op.constant(
+          [], shape=[0, 0], dtype=dtypes.int32
+      )
+      updates_invalid = constant_op.constant([], dtype=dtype)
+      self.evaluate(ref_invalid.initializer)
+      with self.assertRaises((ValueError, errors.InvalidArgumentError)):
+        self.evaluate(
+            state_ops.scatter_nd_update(
+                ref_invalid, indices_invalid, updates_invalid
+            )
+        )
+
+      # Test that empty indices but non-empty updates raise
+      # InvalidArgumentError
+      ref_mismatch = resource_variable_ops.ResourceVariable(
+          [1, 2, 3, 4], dtype=dtype
+      )
+      indices_mismatch = constant_op.constant(
+          [], shape=[0, 1], dtype=dtypes.int32
+      )
+      updates_mismatch = constant_op.constant([5], dtype=dtype)
+      self.evaluate(ref_mismatch.initializer)
+      with self.assertRaises((ValueError, errors.InvalidArgumentError)):
+        self.evaluate(
+            state_ops.scatter_nd_update(
+                ref_mismatch, indices_mismatch, updates_mismatch
+            )
+        )
+
+  @test_util.run_deprecated_v1
+  def testEmptyRankOneIndices(self):
+    ref = resource_variable_ops.ResourceVariable([1.0])
+    indices = array_ops.placeholder(dtypes.int32, shape=None)
+    updates = array_ops.placeholder(dtypes.float32, shape=None)
+    update = state_ops.scatter_nd_update(ref, indices, updates)
+
+    with self.cached_session(use_gpu=True) as sess:
+      sess.run(ref.initializer)
+      sess.run(
+          update,
+          feed_dict={
+              indices: np.empty(0, dtype=np.int32),
+              updates: np.empty(0, dtype=np.float32),
+          },
+      )
+      self.assertAllEqual(sess.run(ref), [1.0])
 
   def testSimple2(self):
     indices = constant_op.constant([[1, 0], [1, 1]], dtype=dtypes.int32)
@@ -650,6 +726,24 @@ class ScatterNdTest(test.TestCase, parameterized.TestCase):
         r"Dimensions \[\d\,\d\) of input\[shape="):
       self.scatter_nd(indices, updates, shape)
 
+  @test_util.run_in_graph_and_eager_modes
+  def testUpdatesRankSmallerThanIndicesOuterDimsInvalid(self):
+    # Regression test for
+    # https://github.com/tensorflow/tensorflow/issues/93680: updates with
+    # rank smaller than the number of outer dimensions of indices used to
+    # crash with a CHECK failure instead of raising an error.
+    indices = array_ops.zeros([4, 1, 1], dtypes.int32)
+    updates = array_ops.zeros([4], dtypes.int32)
+    shape = np.array([8])
+    # The message differs per path: the CPU/GPU kernel reports "rank at
+    # least", graph-mode shape inference reports "must match", and the
+    # tf2xla lowering reports "Must have updates.shape = ...".
+    with self.assertRaisesWithPredicateMatch(
+        (errors.InvalidArgumentError, ValueError),
+        r"rank at least|must match|Must have updates\.shape",
+    ):
+      self.scatter_nd(indices, updates, shape)
+
   @parameterized.parameters(set((True, context.executing_eagerly())))
   def testGradientsRank2ElementUpdate(self, use_tape):
     for dtype in GRADIENT_TESTS_DTYPES:
@@ -831,6 +925,24 @@ class ScatterNdNonAliasingAddDeterminismTest(ScatterNdDeterminismTest,
 class ScatterNdTensorTest(test.TestCase):
 
   @test_util.run_in_graph_and_eager_modes
+  def testUpdatesRankSmallerThanIndicesOuterDimsInvalid(self):
+    # Regression test for
+    # https://github.com/tensorflow/tensorflow/issues/93680: updates with
+    # rank smaller than the number of outer dimensions of indices used to
+    # crash with a CHECK failure instead of raising an error.
+    indices = constant_op.constant([[[4]], [[3]], [[1]], [[7]]])
+    updates = constant_op.constant([9, 10, 11, 12])
+    t = array_ops.ones([8], dtype=dtypes.int32)
+    # The message differs per path: the CPU/GPU kernel reports "rank at
+    # least", graph-mode shape inference reports "must match", and the
+    # tf2xla lowering reports "Must have updates.shape = ...".
+    with self.assertRaisesWithPredicateMatch(
+        (errors.InvalidArgumentError, ValueError),
+        r"rank at least|must match|Must have updates\.shape",
+    ):
+      self.evaluate(array_ops.tensor_scatter_update(t, indices, updates))
+
+  @test_util.run_in_graph_and_eager_modes
   def testUpdateAddSub(self):
     for dtype in (dtypes.int32, dtypes.float32):
       indices = constant_op.constant([[4], [3], [1], [7]])
@@ -846,6 +958,201 @@ class ScatterNdTensorTest(test.TestCase):
                           constant_op.constant([1, 12, 1, 11, 10, 1, 1, 13]))
       self.assertAllEqual(subbed,
                           constant_op.constant([1, -10, 1, -9, -8, 1, 1, -11]))
+
+  @test_util.run_in_graph_and_eager_modes
+  def testScalarUpdate(self):
+    for dtype in (
+        dtypes.int32,
+        dtypes.float16,
+        dtypes.bfloat16,
+        dtypes.float32,
+    ):
+      indices = constant_op.constant([[4], [3], [1], [7]])
+      updates = constant_op.constant(9, dtype=dtype)
+      t = array_ops.ones([8], dtype=dtype)
+      assigned = array_ops.tensor_scatter_update(t, indices, updates)
+      added = array_ops.tensor_scatter_add(t, indices, updates)
+      subbed = array_ops.tensor_scatter_sub(t, indices, updates)
+      min_result = array_ops.tensor_scatter_min(t, indices, updates)
+      max_result = array_ops.tensor_scatter_max(t, indices, updates)
+
+      self.assertAllEqual(
+          assigned, constant_op.constant([1, 9, 1, 9, 9, 1, 1, 9], dtype=dtype)
+      )
+      self.assertAllEqual(
+          added, constant_op.constant([1, 10, 1, 10, 10, 1, 1, 10], dtype=dtype)
+      )
+      self.assertAllEqual(
+          subbed,
+          constant_op.constant([1, -8, 1, -8, -8, 1, 1, -8], dtype=dtype),
+      )
+      self.assertAllEqual(
+          min_result,
+          constant_op.constant([1, 1, 1, 1, 1, 1, 1, 1], dtype=dtype),
+      )
+      self.assertAllEqual(
+          max_result,
+          constant_op.constant([1, 9, 1, 9, 9, 1, 1, 9], dtype=dtype),
+      )
+
+      # Also test broadcasting a scalar update into 2D slices.
+      t_2d = array_ops.ones([3, 4], dtype=dtype)
+      indices_2d = constant_op.constant([[0], [2]])
+      updates_2d = constant_op.constant(7, dtype=dtype)
+      self.assertAllEqual(
+          array_ops.tensor_scatter_update(t_2d, indices_2d, updates_2d),
+          constant_op.constant(
+              [[7, 7, 7, 7], [1, 1, 1, 1], [7, 7, 7, 7]], dtype=dtype
+          ),
+      )
+      self.assertAllEqual(
+          array_ops.tensor_scatter_add(t_2d, indices_2d, updates_2d),
+          constant_op.constant(
+              [[8, 8, 8, 8], [1, 1, 1, 1], [8, 8, 8, 8]], dtype=dtype
+          ),
+      )
+      self.assertAllEqual(
+          array_ops.tensor_scatter_sub(t_2d, indices_2d, updates_2d),
+          constant_op.constant(
+              [[-6, -6, -6, -6], [1, 1, 1, 1], [-6, -6, -6, -6]], dtype=dtype
+          ),
+      )
+      self.assertAllEqual(
+          array_ops.tensor_scatter_min(t_2d, indices_2d, updates_2d),
+          constant_op.constant(
+              [[1, 1, 1, 1], [1, 1, 1, 1], [1, 1, 1, 1]], dtype=dtype
+          ),
+      )
+      self.assertAllEqual(
+          array_ops.tensor_scatter_max(t_2d, indices_2d, updates_2d),
+          constant_op.constant(
+              [[7, 7, 7, 7], [1, 1, 1, 1], [7, 7, 7, 7]], dtype=dtype
+          ),
+      )
+
+      # Test a 45-element slice updated at row 1 to cover vectorized SIMD
+      # packet loops and scalar tail at an unaligned row offset.
+      t_wide = array_ops.ones([3, 45], dtype=dtype)
+      indices_wide = constant_op.constant([[1]])
+      row_one = [1] * 45
+      for op, expected_val in (
+          (array_ops.tensor_scatter_update, 7),
+          (array_ops.tensor_scatter_add, 8),
+          (array_ops.tensor_scatter_sub, -6),
+          (array_ops.tensor_scatter_min, 1),
+          (array_ops.tensor_scatter_max, 7),
+      ):
+        with self.subTest(dtype=dtype, op=op.__name__, slice_size=45):
+          self.assertAllEqual(
+              op(t_wide, indices_wide, updates_2d),
+              constant_op.constant(
+                  [row_one, [expected_val] * 45, row_one], dtype=dtype
+              ),
+          )
+
+      # Test 1D indices (outer_dims == 0) with a scalar update.
+      t_2d_zeros = array_ops.zeros([3, 4], dtype=dtype)
+      indices_1d = constant_op.constant([1, 2])
+      assigned_1d = array_ops.tensor_scatter_update(
+          t_2d_zeros, indices_1d, updates_2d
+      )
+      self.assertAllEqual(
+          assigned_1d,
+          constant_op.constant(
+              [[0, 0, 0, 0], [0, 0, 7, 0], [0, 0, 0, 0]], dtype=dtype
+          ),
+      )
+
+      # Test empty indices (shape [0, 1]) with a scalar update.
+      empty_indices = array_ops.zeros([0, 1], dtype=dtypes.int32)
+      for op in (
+          array_ops.tensor_scatter_update,
+          array_ops.tensor_scatter_add,
+          array_ops.tensor_scatter_sub,
+          array_ops.tensor_scatter_min,
+          array_ops.tensor_scatter_max,
+      ):
+        with self.subTest(dtype=dtype, op=op.__name__):
+          self.assertAllEqual(op(t, empty_indices, updates), t)
+
+    # Test 2D slice (slice_size > 1) scalar updates on string and bool dtypes.
+    t_str = constant_op.constant([["a", "b"], ["c", "d"]], dtype=dtypes.string)
+    self.assertAllEqual(
+        array_ops.tensor_scatter_update(
+            t_str, constant_op.constant([[1]]), constant_op.constant("z")
+        ),
+        constant_op.constant([["a", "b"], ["z", "z"]], dtype=dtypes.string),
+    )
+    t_bool = constant_op.constant(
+        [[False, False], [False, True]], dtype=dtypes.bool
+    )
+    self.assertAllEqual(
+        array_ops.tensor_scatter_update(
+            t_bool, constant_op.constant([[0]]), constant_op.constant(True)
+        ),
+        constant_op.constant([[True, True], [False, True]], dtype=dtypes.bool),
+    )
+
+  @test_util.run_in_graph_and_eager_modes
+  def testScalarUpdateInvalidIndexDepth(self):
+    t = array_ops.ones([4], dtype=dtypes.float32)
+    scalar_update = constant_op.constant(9.0, dtype=dtypes.float32)
+    # indices.shape[-1] == 2 > t.shape.rank == 1, and indices.shape[-1] == 0 < 1
+    for invalid_indices in (
+        constant_op.constant([[0, 0], [1, 1]], dtype=dtypes.int32),
+        array_ops.zeros([2, 0], dtype=dtypes.int32),
+    ):
+      for op in (
+          array_ops.tensor_scatter_update,
+          array_ops.tensor_scatter_add,
+          array_ops.tensor_scatter_sub,
+          array_ops.tensor_scatter_min,
+          array_ops.tensor_scatter_max,
+      ):
+        with self.subTest(op=op.__name__, indices_shape=invalid_indices.shape):
+          with self.assertRaisesRegex(
+              (errors.InvalidArgumentError, ValueError),
+              r"Inner dimensions of output shape must match|"
+              r"Must have updates\.shape",
+          ):
+            self.evaluate(op(t, invalid_indices, scalar_update))
+
+  @test_util.run_in_graph_and_eager_modes
+  def testScalarUpdateEmptyInput(self):
+    t = array_ops.zeros([0], dtype=dtypes.float32)
+    empty_indices = array_ops.zeros([0, 1], dtype=dtypes.int32)
+    with self.assertRaisesRegex(
+        (errors.InvalidArgumentError, ValueError),
+        r"Indices and updates specified for empty (input|output)",
+    ):
+      self.evaluate(
+          array_ops.tensor_scatter_update(
+              t, empty_indices, constant_op.constant(1.0)
+          )
+      )
+
+  @test_util.run_in_graph_and_eager_modes
+  def testRankZeroIndicesInvalid(self):
+    t = array_ops.ones([4], dtype=dtypes.float32)
+    scalar_indices = constant_op.constant(0, dtype=dtypes.int32)
+    updates = constant_op.constant([1.0], dtype=dtypes.float32)
+    with self.assertRaisesRegex(
+        (errors.InvalidArgumentError, ValueError),
+        r"Indices shape must have rank at least one|"
+        r"Shape must be at least rank 1",
+    ):
+      self.evaluate(array_ops.tensor_scatter_update(t, scalar_indices, updates))
+
+  @test_util.run_in_graph_and_eager_modes
+  def testNonScalarUpdateEmptyInput(self):
+    t = array_ops.zeros([0], dtype=dtypes.float32)
+    indices = constant_op.constant([[0]], dtype=dtypes.int32)
+    updates = constant_op.constant([1.0], dtype=dtypes.float32)
+    with self.assertRaisesRegex(
+        (errors.InvalidArgumentError, ValueError),
+        r"Indices and updates specified for empty (input|output)",
+    ):
+      self.evaluate(array_ops.tensor_scatter_update(t, indices, updates))
 
   def testUpdateAddSubGradients(self):
     with self.cached_session():
@@ -874,6 +1181,39 @@ class ScatterNdTensorTest(test.TestCase):
       theoretical, numerical = gradient_checker_v2.compute_gradient(
           lambda updates: array_ops.tensor_scatter_sub(x, indices, updates),
           [updates])
+      self.assertAllClose(theoretical, numerical, 5e-4, 5e-4)
+
+      scalar_update = constant_op.constant(9.0, dtype=dtypes.float32)
+      theoretical, numerical = gradient_checker_v2.compute_gradient(
+          lambda x: array_ops.tensor_scatter_update(x, indices, scalar_update),
+          [x],
+      )
+      self.assertAllClose(theoretical, numerical, 5e-4, 5e-4)
+      theoretical, numerical = gradient_checker_v2.compute_gradient(
+          lambda x: array_ops.tensor_scatter_add(x, indices, scalar_update),
+          [x],
+      )
+      self.assertAllClose(theoretical, numerical, 5e-4, 5e-4)
+      theoretical, numerical = gradient_checker_v2.compute_gradient(
+          lambda x: array_ops.tensor_scatter_sub(x, indices, scalar_update),
+          [x],
+      )
+      self.assertAllClose(theoretical, numerical, 5e-4, 5e-4)
+
+      theoretical, numerical = gradient_checker_v2.compute_gradient(
+          lambda u: array_ops.tensor_scatter_update(x, indices, u),
+          [scalar_update],
+      )
+      self.assertAllClose(theoretical, numerical, 5e-4, 5e-4)
+      theoretical, numerical = gradient_checker_v2.compute_gradient(
+          lambda u: array_ops.tensor_scatter_add(x, indices, u),
+          [scalar_update],
+      )
+      self.assertAllClose(theoretical, numerical, 5e-4, 5e-4)
+      theoretical, numerical = gradient_checker_v2.compute_gradient(
+          lambda u: array_ops.tensor_scatter_sub(x, indices, u),
+          [scalar_update],
+      )
       self.assertAllClose(theoretical, numerical, 5e-4, 5e-4)
 
   @test_util.run_in_graph_and_eager_modes
@@ -934,6 +1274,54 @@ class ScatterNdTensorTest(test.TestCase):
           dtype=dtypes.float32)
       self.assertAllClose(theoretical, manual, 5e-4, 5e-4)
 
+      scalar_update = constant_op.constant(1.0, dtype=dtypes.float32)
+      theoretical, _ = gradient_checker_v2.compute_gradient(
+          lambda u: array_ops.tensor_scatter_max(x, indices, u),
+          [scalar_update],
+      )
+      manual = constant_op.constant(
+          [[[0.0], [0.5], [0.5], [0.6667]]], dtype=dtypes.float32
+      )
+      self.assertAllClose(theoretical, manual, 5e-4, 5e-4)
+
+      theoretical, _ = gradient_checker_v2.compute_gradient(
+          lambda u: array_ops.tensor_scatter_min(x, indices, u),
+          [scalar_update],
+      )
+      manual = constant_op.constant(
+          [[[0.0], [0.5], [0.5], [0.6667]]], dtype=dtypes.float32
+      )
+      self.assertAllClose(theoretical, manual, 5e-4, 5e-4)
+
+      indices_1d = constant_op.constant([1], dtype=dtype)
+      theoretical, _ = gradient_checker_v2.compute_gradient(
+          lambda u: array_ops.tensor_scatter_max(x, indices_1d, u),
+          [scalar_update],
+      )
+      manual = constant_op.constant(
+          [[[0.0], [0.5], [0.0], [0.0]]], dtype=dtypes.float32
+      )
+      self.assertAllClose(theoretical, manual, 5e-4, 5e-4)
+
+      @def_function.function(
+          input_signature=[
+              tensor_spec.TensorSpec(shape=None, dtype=dtype),
+              tensor_spec.TensorSpec(shape=None, dtype=dtypes.float32),
+          ]
+      )
+      def _DynamicRankGrad(idx, u):
+        with backprop.GradientTape() as tape:
+          tape.watch(u)
+          out = array_ops.tensor_scatter_max(x, idx, u)
+        return tape.gradient(out, u)
+
+      self.assertAllClose(
+          self.evaluate(_DynamicRankGrad(indices_1d, scalar_update)),
+          0.5,
+          5e-4,
+          5e-4,
+      )
+
     with self.cached_session():
       for dtype in (dtypes.int32, dtypes.int64):
         _TestFn(dtype)
@@ -944,8 +1332,12 @@ class ScatterNdTensorTest(test.TestCase):
       @def_function.function
       def _TestFn():
         indices = constant_op.constant([[4], [3], [1], [7]])
-        updates = constant_op.constant([9, 10, 11, 12], dtype=dtype)  # pylint: disable=cell-var-from-loop
-        t = array_ops.ones([8], dtype=dtype)  # pylint: disable=cell-var-from-loop
+        updates = constant_op.constant(
+            [9, 10, 11, 12], dtype=dtype
+        )  # pylint: disable=cell-var-from-loop
+        t = array_ops.ones(
+            [8], dtype=dtype
+        )  # pylint: disable=cell-var-from-loop
 
         return array_ops.tensor_scatter_update(t, indices, updates)
 

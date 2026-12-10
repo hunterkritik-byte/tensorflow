@@ -18,10 +18,8 @@
 load("//third_party:repo.bzl", "tf_http_archive", "tf_mirror_urls")
 
 def repo():
-    # LINT.IfChange
-    STABLEHLO_COMMIT = "c2ceaecc9eddccd090db51ed609454f34fa6157d"
-    STABLEHLO_SHA256 = "f193c0167be8a2ced988fcaf6dd8a8a09fc97c5e0c93bdbb6088bce3c653226c"
-    # LINT.ThenChange(Google-internal path)
+    STABLEHLO_COMMIT = "93739fefb7f363059f0c4fe8a017a4eefe948e2f"
+    STABLEHLO_SHA256 = "e10566e723bf6f4c4ae1cf072d9b3a1d2ed6e642875c2c297bdc805052c5a0ef"
 
     tf_http_archive(
         name = "stablehlo",
